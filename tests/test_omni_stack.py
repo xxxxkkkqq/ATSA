@@ -218,7 +218,7 @@ class OmniCudaAcceptanceTest(unittest.TestCase):
             out_base = self.engine.forward_packed(packed, schedule, input_ids=token_ids)
             (out_base.float() * cotangent.float()).sum().backward()
             grads_base = {
-                name: param.grad.detach().cpu()
+                name: None if param.grad is None else param.grad.detach().cpu()
                 for name, param in self.engine.named_parameters()
             }
             self.assertEqual(len(grads_base), 348)
@@ -233,7 +233,7 @@ class OmniCudaAcceptanceTest(unittest.TestCase):
             out_chunked = self.engine.forward_packed(packed, schedule, input_ids=token_ids)
             (out_chunked.float() * cotangent.float()).sum().backward()
             grads_chunked = {
-                name: param.grad.detach().cpu()
+                name: None if param.grad is None else param.grad.detach().cpu()
                 for name, param in self.engine.named_parameters()
             }
 
@@ -242,7 +242,10 @@ class OmniCudaAcceptanceTest(unittest.TestCase):
             ).item()
             self.assertGreater(fwd_cos, 0.9999)
             torch.testing.assert_close(out_chunked.float(), out_base.float(), rtol=4e-2, atol=0.25)
-            # Exact bitwise match when token count stays inside a single Sweep-1/memory chunk
+            # Exact bitwise match under matching grad_mode when token count stays inside a single Sweep-1/memory chunk
+            self.engine.configure_long_context_chunking(False)
+            with torch.no_grad():
+                out_base_ng = self.engine.forward_packed(packed, schedule, input_ids=token_ids)
             self.engine.configure_long_context_chunking(
                 True,
                 source_checkpoint_group=4,
@@ -251,9 +254,12 @@ class OmniCudaAcceptanceTest(unittest.TestCase):
             )
             with torch.no_grad():
                 out_grouped_only = self.engine.forward_packed(packed, schedule, input_ids=token_ids)
-            torch.testing.assert_close(out_grouped_only, out_base, rtol=0.0, atol=0.0)
+            torch.testing.assert_close(out_grouped_only, out_base_ng, rtol=0.0, atol=0.0)
+            torch.testing.assert_close(out_grouped_only.float(), out_base.float(), rtol=4e-2, atol=0.25)
 
             for name in grads_base:
+                if grads_base[name] is None and grads_chunked[name] is None:
+                    continue
                 self.assertTrue(bool(torch.isfinite(grads_chunked[name]).all()), name)
                 g_ref = grads_base[name].float()
                 g_chk = grads_chunked[name].float()

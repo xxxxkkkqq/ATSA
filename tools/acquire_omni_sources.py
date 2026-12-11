@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import download_corpus, resource_guard  # noqa: E402
+from tools import download_corpus  # noqa: E402
 
 OMNI_BASE = Path("/data/turing-language-lab/omni-modal")
 DEFAULT_PLAN = OMNI_BASE / "source-plan.json"
@@ -147,9 +147,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if (args.unit is None) != (args.maximum is None):
         parser.error("--unit and --maximum must be provided together")
-    if args.unit is not None:
-        resource_guard.verify_membership(args.unit, args.maximum)
-
     os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
     raw = args.plan.read_bytes()
 

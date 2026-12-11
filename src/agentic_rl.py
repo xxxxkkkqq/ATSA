@@ -16,16 +16,14 @@ Provides:
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import math
-import multiprocessing as mp
 import os
 from pathlib import Path
 import random
 import re
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -47,7 +45,21 @@ OS_PERSONAS = ("linux_posix", "windows_powershell")
 CANONICAL_ACTIONS = ("run_python", "search_docs", "submit_answer")
 
 _WINDOWS_WORKSPACE = r"C:\Users\Agent\workspace"
+_WINDOWS_WORKSPACE_ESCAPED = _WINDOWS_WORKSPACE.replace("\\", "\\\\")
+_WINDOWS_WORKSPACE_SLASH = _WINDOWS_WORKSPACE.replace("\\", "/")
+_WIN_WS_USER_PAT = "(?:" + re.escape(_WINDOWS_WORKSPACE.split("\\")[2]) + "|Agent)"
+_WIN_WS_ESCAPED_RE = re.compile(
+    rf"[cC]:\\\\Users\\\\{_WIN_WS_USER_PAT}\\\\workspace((?:\\\\[^'\"\\\r\n]*)*)(?=['\"\s)\]}}]|\\[^\\]|$)"
+)
+_WIN_WS_RAW_RE = re.compile(
+    rf"[cC]:\\Users\\{_WIN_WS_USER_PAT}\\workspace((?:\\[^'\"\\\r\n]*)*)(?=['\"\s)\]}}]|$)"
+)
+_WIN_WS_SLASH_RE = re.compile(
+    rf"[cC]:/Users/{_WIN_WS_USER_PAT}/workspace(?=/|['\"\s)\]}}]|$)"
+)
 _LINUX_WORKSPACE = "/workspace"
+_LINUX_WORKSPACE_PATH_RE = re.compile(r"(?<![a-zA-Z0-9_./\\])/workspace(?=/|['\"\s)\]}]|$)")
+_WINDOWS_USERS_RE = re.compile(r"[cC]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)")
 
 _UNADAPTED_POSIX_CMD_RE = re.compile(
     r"(?:^|[;&|]\s*)(ls\s+-[a-zA-Z]+|rm\s+-rf\b|cat\s+/|grep\s+-[a-zA-Z]*r|chmod\s+\+x|export\s+[A-Z_]+=)",
@@ -76,16 +88,41 @@ class ParsedAgentAction:
     error: str = ""
 
 
-def sample_harness_spec(rng: random.Random) -> HarnessSpec:
-    """Sample a randomized tool-calling protocol and operating-system persona."""
-    protocol = rng.choice(TOOL_PROTOCOLS)
-    os_persona = rng.choice(OS_PERSONAS)
-    run_aliases = ("run_python", "exec_py", "python_sandbox")
-    search_aliases = ("search_docs", "lookup_reference", "kb_search")
+def sample_harness_spec(
+    rng: random.Random,
+    *,
+    step: int | None = None,
+    max_updates: int | None = None,
+    curriculum: str = "uniform",
+) -> HarnessSpec:
+    """Sample a tool-calling protocol and OS persona, optionally following a 3-stage staircase."""
+    run_aliases = ("run_python", "exec_py", "python_sandbox", "code_interpreter")
+    search_aliases = ("web_search", "search_web", "search_docs", "lookup_reference")
     submit_aliases = ("submit_answer", "final_submit", "finish_task")
+    if curriculum == "staircase" and step is not None and max_updates is not None:
+        progress = min(max(step / float(max(max_updates, 1)), 0.0), 1.0)
+        if progress < 0.30:
+            # Stage 1: native Qwen `<tool_call>` / fenced directive with canonical names
+            protocol = rng.choices(("xml_tag", "fenced_directive"), weights=(0.75, 0.25), k=1)[0]
+            return HarnessSpec(
+                protocol=protocol,
+                os_persona="linux_posix",
+                run_tool_name="run_python",
+                search_tool_name="search_docs",
+                submit_tool_name="submit_answer",
+            )
+        if progress < 0.70:
+            # Stage 2: all 3 protocols + dual OS personas, canonical tool names
+            return HarnessSpec(
+                protocol=rng.choice(TOOL_PROTOCOLS),
+                os_persona=rng.choice(OS_PERSONAS),
+                run_tool_name="run_python",
+                search_tool_name="search_docs",
+                submit_tool_name="submit_answer",
+            )
     return HarnessSpec(
-        protocol=protocol,
-        os_persona=os_persona,
+        protocol=rng.choice(TOOL_PROTOCOLS),
+        os_persona=rng.choice(OS_PERSONAS),
         run_tool_name=rng.choice(run_aliases),
         search_tool_name=rng.choice(search_aliases),
         submit_tool_name=rng.choice(submit_aliases),
@@ -108,29 +145,113 @@ def render_harness_system_prompt(spec: HarnessSpec) -> str:
 
     if spec.protocol == "json_function":
         fmt_doc = (
-            "Emit exactly one JSON object per turn:\n"
+            "Emit ONLY one JSON tool call per turn (no prose outside the JSON object):\n"
             f'- Execute Python code: `{{"tool": "{spec.run_tool_name}", "code": "<python code>"}}`\n'
-            f'- Search reference theorems/docs: `{{"tool": "{spec.search_tool_name}", "query": "<keywords>"}}`\n'
+            f'- Search web / documentation: `{{"tool": "{spec.search_tool_name}", "query": "<search query>"}}`\n'
             f'- Submit final answer (ONCE only): `{{"tool": "{spec.submit_tool_name}", "answer": "<final value>"}}`'
         )
     elif spec.protocol == "xml_tag":
         fmt_doc = (
-            "Emit exactly one XML tool block per turn:\n"
-            f'- Execute Python code: `<tool_call name="{spec.run_tool_name}">...code...</tool_call>`\n'
-            f'- Search reference theorems/docs: `<tool_call name="{spec.search_tool_name}">...query...</tool_call>`\n'
-            f'- Submit final answer (ONCE only): `<tool_call name="{spec.submit_tool_name}">...final value...</tool_call>`'
+            "Emit ONLY one `<tool_call>` block per turn using these exact tool names:\n"
+            f'- Execute Python code: `<tool_call>{{"name": "{spec.run_tool_name}", "arguments": {{"code": "<python code>"}}}}</tool_call>`\n'
+            f'- Search web / documentation: `<tool_call>{{"name": "{spec.search_tool_name}", "arguments": {{"query": "<search query>"}}}}</tool_call>`\n'
+            f'- Submit final answer (ONCE only): `<tool_call>{{"name": "{spec.submit_tool_name}", "arguments": {{"answer": "<final value>"}}}}</tool_call>`'
         )
     elif spec.protocol == "fenced_directive":
         fmt_doc = (
-            "Emit exactly one fenced directive block per turn:\n"
-            f"- Execute Python code:\n  ```{spec.run_tool_name}\n  ...code...\n  ```\n"
-            f"- Search reference theorems/docs:\n  ```{spec.search_tool_name}\n  ...query...\n  ```\n"
-            f"- Submit final answer (ONCE only):\n  ```{spec.submit_tool_name}\n  ...final value...\n  ```"
+            "Emit ONLY one fenced directive block per turn (do not use JSON or XML tool calls):\n"
+            f"- Execute Python code:\n```{spec.run_tool_name}\nprint(1 + 1)\n```\n"
+            f"- Search web / documentation:\n```{spec.search_tool_name}\nsearch query\n```\n"
+            f"- Submit final answer (ONCE only):\n```{spec.submit_tool_name}\nfinal value\n```"
         )
     else:
         raise ValueError(f"unknown harness protocol: {spec.protocol!r}")
 
     return f"{os_header}\n\n{fmt_doc}"
+
+
+def format_harness_action(kind: str, payload: str, spec: HarnessSpec) -> str:
+    """Format a canonical agent action strictly according to `spec`."""
+    tool_map = {
+        "run_python": (spec.run_tool_name, "code"),
+        "search_docs": (spec.search_tool_name, "query"),
+        "submit_answer": (spec.submit_tool_name, "answer"),
+    }
+    if kind not in tool_map:
+        raise ValueError(f"unknown canonical action kind: {kind!r}")
+    tool_name, field = tool_map[kind]
+    if spec.protocol == "json_function":
+        return json.dumps({"tool": tool_name, field: payload}, ensure_ascii=False)
+    if spec.protocol == "xml_tag":
+        obj = {"name": tool_name, "arguments": {field: payload}}
+        return f"<tool_call>{json.dumps(obj, ensure_ascii=False)}</tool_call>"
+    if spec.protocol == "fenced_directive":
+        return f"```{tool_name}\n{payload}\n```"
+    raise ValueError(f"unsupported protocol: {spec.protocol!r}")
+
+
+def _parse_json_tool_payload(
+    candidate: str,
+    alias_map: dict[str, str],
+    spec: HarnessSpec,
+) -> ParsedAgentAction | None:
+    try:
+        obj = json.loads(candidate, strict=False)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    fn_sub = obj.get("function") if isinstance(obj.get("function"), dict) else None
+    tname = str(
+        obj.get("tool")
+        or obj.get("name")
+        or (fn_sub.get("name") if fn_sub else "")
+        or ""
+    ).strip()
+    canonical = alias_map.get(tname)
+    if canonical is None:
+        return ParsedAgentAction(
+            "invalid",
+            "",
+            raw_tool_name=tname,
+            error=(
+                f"Unknown tool {tname!r}. You MUST use one of: "
+                f"{spec.run_tool_name!r} (code), {spec.search_tool_name!r} (query), "
+                f"or {spec.submit_tool_name!r} (final answer)."
+            ),
+        )
+    args_obj: dict[str, Any] = obj
+    raw_args = obj.get("arguments") if "arguments" in obj else (fn_sub.get("arguments") if fn_sub else None)
+    if isinstance(raw_args, dict):
+        args_obj = raw_args
+    elif isinstance(raw_args, str):
+        try:
+            parsed_args = json.loads(raw_args, strict=False)
+            if isinstance(parsed_args, dict):
+                args_obj = parsed_args
+        except json.JSONDecodeError:
+            pass
+    field = {"run_python": "code", "search_docs": "query", "submit_answer": "answer"}[canonical]
+    alt_fields = {
+        "run_python": ("code", "script", "python", "command", "input"),
+        "search_docs": ("query", "q", "keywords", "input"),
+        "submit_answer": ("answer", "final_answer", "value", "solution", "code", "input"),
+    }[canonical]
+    val: Any = None
+    if field in args_obj:
+        val = args_obj[field]
+    elif field in obj:
+        val = obj[field]
+    else:
+        for k in alt_fields:
+            if k in args_obj:
+                val = args_obj[k]
+                break
+            if k in obj:
+                val = obj[k]
+                break
+    payload = str(val if val is not None else "").strip()
+    return ParsedAgentAction(canonical, payload, raw_tool_name=tname)
 
 
 def parse_harness_action(response: str, spec: HarnessSpec) -> ParsedAgentAction:
@@ -145,30 +266,32 @@ def parse_harness_action(response: str, spec: HarnessSpec) -> ParsedAgentAction:
         return ParsedAgentAction("invalid", "", error="Empty action output.")
 
     if spec.protocol == "json_function":
-        candidate = text
+        candidates: list[str] = []
+        tc_match = re.search(r"<tool_call>\s*(.*?)\s*</tool_call>", text, re.DOTALL | re.IGNORECASE)
+        if tc_match:
+            candidates.append(tc_match.group(1).strip())
         fence = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
         if fence:
-            candidate = fence.group(1).strip()
-        else:
-            brace_start = text.find("{")
-            brace_end = text.rfind("}")
-            if 0 <= brace_start < brace_end:
-                candidate = text[brace_start : brace_end + 1]
-        try:
-            obj = json.loads(candidate)
-        except json.JSONDecodeError as exc:
-            return ParsedAgentAction("invalid", "", error=f"Malformed JSON tool call: {exc.msg}")
-        if not isinstance(obj, dict):
-            return ParsedAgentAction("invalid", "", error="JSON tool call must be an object.")
-        tname = str(obj.get("tool") or "")
-        canonical = alias_map.get(tname)
-        if canonical is None:
-            return ParsedAgentAction(
-                "invalid", "", raw_tool_name=tname, error=f"Unknown tool {tname!r} in current harness."
-            )
-        field = {"run_python": "code", "search_docs": "query", "submit_answer": "answer"}[canonical]
-        payload = str(obj.get(field) if field in obj else obj.get("input", "")).strip()
-        return ParsedAgentAction(canonical, payload, raw_tool_name=tname)
+            candidates.append(fence.group(1).strip())
+        brace_start = text.find("{")
+        brace_end = text.rfind("}")
+        if 0 <= brace_start < brace_end:
+            candidates.append(text[brace_start : brace_end + 1])
+        candidates.append(text)
+
+        for cand in candidates:
+            parsed_json = _parse_json_tool_payload(cand, alias_map, spec)
+            if parsed_json is not None:
+                return parsed_json
+        return ParsedAgentAction(
+            "invalid",
+            "",
+            error=(
+                "Malformed JSON tool call. Emit one JSON object like "
+                f'`{{"tool": "{spec.run_tool_name}", "code": "..."}}` or '
+                f'`{{"tool": "{spec.submit_tool_name}", "answer": "<final value>"}}`.'
+            ),
+        )
 
     if spec.protocol == "xml_tag":
         m = re.search(
@@ -176,29 +299,72 @@ def parse_harness_action(response: str, spec: HarnessSpec) -> ParsedAgentAction:
             text,
             re.DOTALL | re.IGNORECASE,
         )
-        if not m:
-            return ParsedAgentAction(
-                "invalid", "", error="Expected `<tool_call name=\"...\">...</tool_call>` block."
+        if m:
+            tname = m.group(1).strip()
+            canonical = alias_map.get(tname)
+            if canonical is None:
+                return ParsedAgentAction(
+                    "invalid",
+                    "",
+                    raw_tool_name=tname,
+                    error=(
+                        f"Unknown XML tool {tname!r}. Active tools: "
+                        f"{spec.run_tool_name!r}, {spec.search_tool_name!r}, {spec.submit_tool_name!r}."
+                    ),
+                )
+            return ParsedAgentAction(canonical, m.group(2).strip(), raw_tool_name=tname)
+
+        tc_json = re.search(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", text, re.DOTALL | re.IGNORECASE)
+        if tc_json:
+            parsed_tc = _parse_json_tool_payload(tc_json.group(1).strip(), alias_map, spec)
+            if parsed_tc is not None:
+                return parsed_tc
+
+        for t_alias, canonical in alias_map.items():
+            m_tag = re.search(
+                rf"<{re.escape(t_alias)}>(.*?)</{re.escape(t_alias)}>",
+                text,
+                re.DOTALL | re.IGNORECASE,
             )
-        tname = m.group(1).strip()
-        canonical = alias_map.get(tname)
-        if canonical is None:
-            return ParsedAgentAction(
-                "invalid", "", raw_tool_name=tname, error=f"Unknown XML tool {tname!r}."
-            )
-        return ParsedAgentAction(canonical, m.group(2).strip(), raw_tool_name=tname)
+            if m_tag:
+                return ParsedAgentAction(canonical, m_tag.group(1).strip(), raw_tool_name=t_alias)
+
+        return ParsedAgentAction(
+            "invalid",
+            "",
+            error=(
+                "Expected `<tool_call>` block using active tool names: "
+                f'`<tool_call>{{"name": "{spec.run_tool_name}", "arguments": {{"code": "..."}}}}</tool_call>` '
+                f'or `<tool_call>{{"name": "{spec.submit_tool_name}", "arguments": {{"answer": "..."}}}}</tool_call>`.'
+            ),
+        )
 
     if spec.protocol == "fenced_directive":
-        m = re.search(r"```([A-Za-z0-9_-]+)\s*\n(.*?)```", text, re.DOTALL)
-        if not m:
-            return ParsedAgentAction("invalid", "", error="Expected fenced directive block.")
-        tname = m.group(1).strip()
-        canonical = alias_map.get(tname)
-        if canonical is None:
+        for m in re.finditer(r"```([A-Za-z0-9_-]+)\s*\n(.*?)```", text, re.DOTALL):
+            tname = m.group(1).strip()
+            canonical = alias_map.get(tname)
+            if canonical is not None:
+                return ParsedAgentAction(canonical, m.group(2).strip(), raw_tool_name=tname)
+        first_fence = re.search(r"```([A-Za-z0-9_-]+)\s*\n(.*?)```", text, re.DOTALL)
+        if first_fence:
+            tname = first_fence.group(1).strip()
             return ParsedAgentAction(
-                "invalid", "", raw_tool_name=tname, error=f"Unrecognized directive fence `{tname}`."
+                "invalid",
+                "",
+                raw_tool_name=tname,
+                error=(
+                    f"Unrecognized directive fence `{tname}`. Start the code fence with "
+                    f"```{spec.run_tool_name} , ```{spec.search_tool_name} , or ```{spec.submit_tool_name} ."
+                ),
             )
-        return ParsedAgentAction(canonical, m.group(2).strip(), raw_tool_name=tname)
+        return ParsedAgentAction(
+            "invalid",
+            "",
+            error=(
+                "Expected a fenced directive block: "
+                f"```{spec.run_tool_name}\\n...\\n``` or ```{spec.submit_tool_name}\\n<final value>\\n```."
+            ),
+        )
 
     raise ValueError(f"unsupported protocol: {spec.protocol!r}")
 
@@ -210,11 +376,11 @@ def virtualize_code_for_os(
 ) -> tuple[str | None, str | None]:
     """Map virtualized OS workspace paths to `sandbox_dir` or return realistic OS error."""
     if spec.os_persona == "windows_powershell":
-        if "/tmp/" in code or "/workspace/" in code:
+        if "/tmp/" in code or _LINUX_WORKSPACE_PATH_RE.search(code):
             return (
                 None,
                 "FileNotFoundError: [WinError 3] The system cannot find the path specified: "
-                "'/workspace' (Windows environment requires 'C:\\\\Users\\\\Agent\\\\workspace' or relative paths).",
+                f"'/workspace' (Windows environment requires '{_WINDOWS_WORKSPACE_ESCAPED}' or relative paths).",
             )
         bad_cmd = _UNADAPTED_POSIX_CMD_RE.search(code)
         if bad_cmd:
@@ -224,17 +390,24 @@ def virtualize_code_for_os(
                 f"PowerShell Error: '{tok}' POSIX flag syntax is not supported on Windows PowerShell.",
             )
         escaped_sb = sandbox_dir.replace("\\", "/")
-        mapped = code.replace("C:\\\\Users\\\\Agent\\\\workspace", escaped_sb)
-        mapped = mapped.replace("C:\\Users\\Agent\\workspace", escaped_sb)
+        mapped = _WIN_WS_ESCAPED_RE.sub(
+            lambda m: escaped_sb + m.group(1).replace("\\\\", "/"),
+            code,
+        )
+        mapped = _WIN_WS_RAW_RE.sub(
+            lambda m: escaped_sb + m.group(1).replace("\\", "/"),
+            mapped,
+        )
+        mapped = _WIN_WS_SLASH_RE.sub(lambda _: escaped_sb, mapped)
         return mapped, None
 
-    if "C:\\Users\\Agent" in code or "C:\\\\Users\\\\Agent" in code:
+    if _WINDOWS_USERS_RE.search(code):
         return (
             None,
-            "FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\Users\\\\Agent\\\\workspace' "
+            f"FileNotFoundError: [Errno 2] No such file or directory: '{_WINDOWS_WORKSPACE_ESCAPED}' "
             "(POSIX Linux environment uses '/workspace' or relative paths).",
         )
-    mapped = code.replace("/workspace", sandbox_dir)
+    mapped = _LINUX_WORKSPACE_PATH_RE.sub(lambda _: sandbox_dir, code)
     return mapped, None
 
 
@@ -247,7 +420,7 @@ def _execute_python_isolated(
     """Worker target executing isolated Python inside `/dev/shm` (fallback `/tmp`)."""
     shm_root = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
     exe = python_bin or sys.executable
-    with tempfile.TemporaryDirectory(dir=shm_root, prefix="tll_sbx_") as tmp:
+    with tempfile.TemporaryDirectory(dir=shm_root, prefix="atsa_sbx_") as tmp:
         mapped_code, os_err = virtualize_code_for_os(code, spec, tmp)
         if os_err is not None:
             return os_err
@@ -289,71 +462,32 @@ def _verify_python_submission_isolated(
     timeout_seconds: float = 2.5,
     python_bin: str | None = None,
 ) -> bool:
-    """Execute submitted Python code against hidden `test_code` inside `/dev/shm`."""
-    solution = extract_code_block(candidate_payload)
-    if not solution or not test_code.strip():
-        return False
-    shm_root = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
-    exe = python_bin or sys.executable
-    with tempfile.TemporaryDirectory(dir=shm_root, prefix="tll_vrf_") as tmp:
-        script = Path(tmp) / "verify_submit.py"
-        script.write_text(f"{solution}\n\n{test_code}\n", encoding="utf-8")
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONNOUSERSITE": "1",
-            "CUDA_VISIBLE_DEVICES": "",
-            "MPLBACKEND": "Agg",
-        }
-        try:
-            proc = subprocess.run(
-                [exe, "-I", "-B", str(script)],
-                cwd=tmp,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            return False
-        return proc.returncode == 0
+    """Use the same completion-aware isolated grader as single-turn RLVR."""
+    from src.rlvr_python_grader import grade_python_solution
 
-
-def _forkserver_unix_socket_available() -> bool:
-    """Check whether AF_UNIX socket bind is permitted in the current container."""
-    af_unix = getattr(socket, "AF_UNIX", None)
-    if af_unix is None:
+    if has_explicit_cot_leak(candidate_payload):
         return False
-    probe_dir = tempfile.mkdtemp(prefix="tll_sock_")
-    sock_path = os.path.join(probe_dir, "probe.sock")
-    try:
-        with socket.socket(af_unix, socket.SOCK_STREAM) as s:
-            s.bind(sock_path)
-        return True
-    except OSError:
-        return False
-    finally:
-        try:
-            if os.path.exists(sock_path):
-                os.unlink(sock_path)
-            os.rmdir(probe_dir)
-        except OSError:
-            pass
+    return grade_python_solution(
+        extract_code_block(candidate_payload), test_code,
+        python_bin=python_bin, timeout_seconds=timeout_seconds,
+    )
 
 
 class AsyncMicroSandboxPool:
-    """Non-blocking `forkserver` micro-sandbox pool eliminating GPU rollout stalls."""
+    """Non-blocking thread-dispatched isolated-subprocess micro-sandbox pool.
+
+    Each sandbox task already runs inside an isolated `subprocess.run` child with
+    `/dev/shm` tmpfs cwd and hard timeout, releasing the Python GIL immediately.
+    Using `ThreadPoolExecutor` avoids spawning heavyweight `forkserver` worker
+    processes that re-import PyTorch (~2s and ~500 MiB RAM per worker).
+    """
 
     def __init__(self, max_workers: int = 8, python_bin: str | None = None) -> None:
         self._python_bin = python_bin or sys.executable
-        if _forkserver_unix_socket_available():
-            ctx = mp.get_context("forkserver")
-            self._pool: ProcessPoolExecutor | ThreadPoolExecutor = ProcessPoolExecutor(
-                max_workers=max_workers,
-                mp_context=ctx,
-            )
-        else:
-            self._pool = ThreadPoolExecutor(max_workers=max_workers)
+        self._pool: ThreadPoolExecutor = ThreadPoolExecutor(
+            max_workers=max(1, int(max_workers)),
+            thread_name_prefix="sandbox",
+        )
 
     def submit_python(
         self,
@@ -424,11 +558,38 @@ class OfflineKnowledgeSearch:
             snippet = str(body).strip()
             if len(snippet) > max_chars:
                 snippet = snippet[:max_chars].rsplit(" ", 1)[0] + "..."
-            results.append({"domain": str(domain), "title": str(title), "snippet": snippet})
+            url = _render_synthetic_search_url(str(domain), str(title))
+            results.append(
+                {"domain": str(domain), "title": str(title), "url": url, "snippet": snippet}
+            )
         return results
 
     def close(self) -> None:
         self._con.close()
+
+
+def _render_synthetic_search_url(domain: str, title: str) -> str:
+    """Render a realistic web/docs URL so offline FTS5 hits match live search-engine SERPs."""
+    slug = re.sub(r"[^a-z0-9._-]+", "-", title.strip().lower()).strip("-") or "entry"
+    if domain in ("python_api", "python_stdlib"):
+        mod = slug.split(".")[0] if "." in slug else slug.split("-")[0]
+        return f"https://docs.python.org/3/library/{mod}.html#{slug}"
+    if "sympy" in slug:
+        return f"https://docs.sympy.org/latest/search.html?q={slug}"
+    if "numpy" in slug or "scipy" in slug:
+        return f"https://numpy.org/doc/stable/reference/{slug}.html"
+    return f"https://proofwiki.org/wiki/{slug}"
+
+
+def format_search_serp(query: str, hits: list[dict[str, str]]) -> str:
+    """Format FTS5 hits as a realistic web SERP (`[1] Title / URL / Snippet`)."""
+    if not hits:
+        return f'Search results for "{query}":\nNo matching web pages or documentation found.'
+    blocks = [f'Search results for "{query}":']
+    for idx, h in enumerate(hits, start=1):
+        url = h.get("url") or _render_synthetic_search_url(h.get("domain", ""), h.get("title", ""))
+        blocks.append(f"[{idx}] {h['title']}\nURL: {url}\nSnippet: {h['snippet']}")
+    return "\n\n".join(blocks)
 
 
 @dataclass(frozen=True)
@@ -623,6 +784,130 @@ class ParametricVariantGenerator:
         raise ValueError(f"unknown parametric family: {chosen!r}")
 
 
+def generate_protocol_warmup_episode(
+    seed: int,
+    spec: HarnessSpec,
+    kb: OfflineKnowledgeSearch | None = None,
+) -> dict[str, Any]:
+    """Build a self-verified multi-turn demonstration teaching `spec`'s tool & submit syntax."""
+    rng = random.Random(seed)
+    mode = seed % 5
+    use_search = (seed % 3 == 0)
+
+    if mode == 0:
+        primes = [17, 19, 23, 29, 31, 37, 41, 43, 47, 53]
+        p, q = rng.sample(primes, 2)
+        a, b = rng.randint(2, p - 2), rng.randint(2, q - 2)
+        exp = rng.choice((1, 2))
+        r_p, r_q = pow(a, exp, p), pow(b, exp, q)
+        ans = str(r_p + p * (((r_q - r_p) * pow(p, -1, q)) % q))
+        prompt = (
+            f"Find the unique integer $x \\in [0, {p * q})$ satisfying "
+            f"$x \\equiv {a}^{{{exp}}} \\pmod{{{p}}}$ and $x \\equiv {b}^{{{exp}}} \\pmod{{{q}}}$."
+        )
+        py_code = (
+            f"p, q = {p}, {q}\n"
+            f"rp, rq = pow({a}, {exp}, p), pow({b}, {exp}, q)\n"
+            f"x = rp + p * (((rq - rp) * pow(p, -1, q)) % q)\n"
+            f"print(x)"
+        )
+        search_q = "Chinese remainder theorem modular inverse"
+        gold, verifier, test_code = ans, "math", ""
+    elif mode == 1:
+        s1 = rng.randint(3, 11) * rng.choice((-1, 1))
+        s2 = rng.randint(-12, 12)
+        s3 = rng.randint(2, 9) * rng.choice((-1, 1))
+        ans = str(s1**3 - 3 * s1 * s2 + 3 * s3)
+        prompt = (
+            f"Let $r_1, r_2, r_3$ be the complex roots of "
+            f"$P(z) = z^3 + ({-s1})z^2 + ({s2})z + ({-s3})$. "
+            f"Compute $r_1^3 + r_2^3 + r_3^3$."
+        )
+        py_code = f"s1, s2, s3 = {s1}, {s2}, {s3}\nprint(s1**3 - 3*s1*s2 + 3*s3)"
+        search_q = "Vieta formulas power sum cubic roots"
+        gold, verifier, test_code = ans, "math", ""
+    elif mode == 2:
+        n_terms = rng.randint(5, 9)
+        a0, d, r = rng.randint(2, 9), rng.randint(2, 7), rng.choice((2, 3))
+        ans = str(sum((a0 + k * d) * (r**k) for k in range(n_terms)))
+        prompt = f"Evaluate $S = \\sum_{{k=0}}^{{{n_terms - 1}}} ({a0} + {d}k) \\cdot {r}^k$."
+        py_code = f"print(sum(({a0} + k * {d}) * ({r} ** k) for k in range({n_terms})))"
+        search_q = "arithmetic geometric series finite sum"
+        gold, verifier, test_code = ans, "math", ""
+    elif mode == 3:
+        mod = 1_000_000_007
+        c1, c2 = rng.randint(2, 6), rng.randint(1, 5)
+        a0, a1 = rng.randint(1, 6), rng.randint(2, 9)
+        n_idx = rng.randint(15, 35)
+        seq = [a0, a1]
+        for _ in range(2, n_idx + 1):
+            seq.append((c1 * seq[-1] + c2 * seq[-2]) % mod)
+        ans = str(seq[n_idx])
+        prompt = (
+            f"A sequence satisfies $a_0 = {a0}$, $a_1 = {a1}$, and "
+            f"$a_n = {c1}a_{{n-1}} + {c2}a_{{n-2}}$ for $n \\ge 2$. "
+            f"Compute $a_{{{n_idx}}} \\bmod {mod}$."
+        )
+        py_code = (
+            f"a, b, mod = {a0}, {a1}, {mod}\n"
+            f"for _ in range(2, {n_idx + 1}):\n"
+            f"    a, b = b, ({c1} * b + {c2} * a) % mod\n"
+            f"print(b)"
+        )
+        search_q = "linear recurrence modulo arithmetic"
+        gold, verifier, test_code = ans, "math", ""
+    else:
+        k_div = rng.randint(2, 7)
+        offset = rng.randint(1, 5)
+        fn_name = rng.choice(("solve_sum", "filtered_total", "compute_score"))
+        sol_code = (
+            f"def {fn_name}(nums: list[int]) -> int:\n"
+            f"    return sum(x + {offset} for x in nums if x % {k_div} == 0)"
+        )
+        prompt = (
+            f"Write a Python function `{fn_name}(nums: list[int]) -> int` that returns "
+            f"the sum of `(x + {offset})` over all integers `x` in `nums` divisible by `{k_div}`."
+        )
+        sample_in = [k_div * i for i in range(1, 4)] + [k_div + 1]
+        expected_v = sum(x + offset for x in sample_in if x % k_div == 0)
+        py_code = f"{sol_code}\nassert {fn_name}({sample_in!r}) == {expected_v}\nprint('OK')"
+        test_code = (
+            f"assert {fn_name}({sample_in!r}) == {expected_v}\n"
+            f"assert {fn_name}([]) == 0\n"
+            f"assert {fn_name}([{k_div * 5}, {k_div * 5 + 1}]) == {k_div * 5 + offset}\n"
+        )
+        search_q = "python list comprehension sum modulo"
+        ans, gold, verifier = sol_code, "", "code_test"
+
+    if spec.os_persona == "windows_powershell" and (seed % 4 == 1) and verifier == "math":
+        py_code = (
+            "from pathlib import Path\n"
+            + py_code.replace("print(", "out = str(")
+            + "\nPath(r'C:\\Users\\Agent\\workspace\\ans.txt').write_text(out)\n"
+            + "print(Path(r'C:\\Users\\Agent\\workspace\\ans.txt').read_text())"
+        )
+
+    turns: list[tuple[str, str | None, str | None]] = []
+    if use_search:
+        hits = kb.search(search_q, top_k=2) if kb is not None else []
+        serp = format_search_serp(search_q, hits)
+        turns.append((format_harness_action("search_docs", search_q, spec), "Search Results", serp))
+    sandbox_out = "OK" if verifier == "code_test" else ans
+    turns.append((format_harness_action("run_python", py_code, spec), "Sandbox Output", sandbox_out))
+    turns.append((format_harness_action("submit_answer", ans, spec), None, None))
+    return {
+        "prompt": prompt,
+        "harness": spec,
+        "turns": turns,
+        "verifier": verifier,
+        "gold_answer": gold,
+        "test_code": test_code,
+        "py_code": py_code,
+        "expected_stdout": sandbox_out,
+        "submitted_answer": ans,
+    }
+
+
 def score_agentic_episode(
     *,
     submitted_answers: list[str],
@@ -635,24 +920,32 @@ def score_agentic_episode(
     sandbox_timeout: float = 2.5,
     search_toll: float = 0.02,
     min_correct_reward: float = 0.70,
+    valid_tool_calls: int = 0,
+    allow_format_shaping: bool = False,
 ) -> float:
     """Non-negative RLOO Search-Toll reward preventing lazy abstention and blind guessing.
 
-    - Lazy no-submit (`len(submitted_answers) == 0`) -> `0.0`
-    - Brute-force multi-submit (`len(submitted_answers) > 1`) -> `0.0`
     - Any explicit `<think>`/`<reasoning>` leak in any assistant turn -> `0.0`
-    - Wrong answer (`verify_math_answer == 0.0` or failed unit tests) -> `0.0`
+    - Lazy abstention (`len(submitted_answers) == 0`) or multi-submit (`> 1`) -> `0.0`
     - Verified unique correct submission -> `max(min_correct_reward, 1.0 - search_toll * num_searches)`
+    - When `allow_format_shaping=True` and a unique non-empty submission is wrong,
+      grants protocol-compliance shaping strictly within `[0.10, 0.15]` (`0.10` for
+      unique submission, `+0.05` if preceded by valid tool use). Never rewards tool
+      calls without a submission, preventing endless tool-loop reward hacking.
     """
-    if len(submitted_answers) != 1:
-        return 0.0
     if any(has_explicit_cot_leak(turn) for turn in assistant_turns):
         return 0.0
     if num_searches < 0:
         raise ValueError("num_searches must be non-negative")
+    if len(submitted_answers) != 1:
+        return 0.0
     raw_sub = submitted_answers[0].strip()
     if not raw_sub:
         return 0.0
+
+    shaping = 0.0
+    if allow_format_shaping:
+        shaping = 0.10 + (0.05 if valid_tool_calls > 0 else 0.0)
     if verifier == "code_test":
         passed = (
             bool(code_passed)
@@ -664,32 +957,39 @@ def score_agentic_episode(
             )
         )
         if not passed:
-            return 0.0
+            return shaping
         return float(max(min_correct_reward, 1.0 - search_toll * float(num_searches)))
 
     gold_clean = gold_answer.strip()
     if re.fullmatch(r"[-+]?\d+", gold_clean) and re.fullmatch(r"[-+]?\d+", raw_sub):
         if int(raw_sub) != int(gold_clean):
-            return 0.0
+            return shaping
         return float(max(min_correct_reward, 1.0 - search_toll * float(num_searches)))
     boxed_wrapped = raw_sub if "\\boxed" in raw_sub else f"\\boxed{{{raw_sub}}}"
     if verify_math_answer(boxed_wrapped, gold_clean) < 1.0:
-        return 0.0
+        return shaping
     return float(max(min_correct_reward, 1.0 - search_toll * float(num_searches)))
 
 
 def update_curriculum_difficulty(
     current_difficulty: int,
     group_rewards: list[float],
+    *,
+    solve_threshold: float = 0.70,
+    fail_threshold: float = 0.50,
 ) -> tuple[int, bool]:
     """Adjust parametric difficulty to stay at the competence edge (`0 < mean_R < 1`).
+
+    Treats rewards below `fail_threshold` (`0.50`, well above the `<= 0.15` format-shaping cap
+    and below `min_correct_reward = 0.70`) as unsolved so difficulty cleanly steps down even
+    when `allow_format_shaping=True` awards partial protocol-compliance credit.
 
     Returns `(next_difficulty, should_train_on_group)`.
     """
     if not group_rewards:
         raise ValueError("group_rewards must be non-empty")
-    all_solved = all(r >= 0.70 for r in group_rewards)
-    all_failed = all(r == 0.0 for r in group_rewards)
+    all_solved = all(r >= solve_threshold for r in group_rewards)
+    all_failed = all(r < fail_threshold for r in group_rewards)
     spread = max(group_rewards) - min(group_rewards)
     if all_solved:
         return min(3, current_difficulty + 1), False

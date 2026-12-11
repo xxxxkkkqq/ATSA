@@ -13,6 +13,7 @@ Supported domains (`R in [0.0, 1.0]`):
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from pathlib import Path
@@ -22,32 +23,265 @@ import sys
 import tempfile
 from typing import Any
 
-import sympy
-from sympy.parsing.sympy_parser import (
-    convert_xor,
-    implicit_multiplication_application,
-    parse_expr,
-    standard_transformations,
-)
+from src.rlvr_python_grader import grade_python_solution
 
-from tools.phase2b_sources import THINK_END_TOKEN_ID, THINK_START_TOKEN_ID, has_lean_sorry_or_admit
+THINK_START_TOKEN_ID = 248068
+THINK_END_TOKEN_ID = 248069
+def _lean_tokens(code: str) -> list[tuple[str, int, int]]:
+    """Lex significant tokens without modifying Lean symbols or literal contents.
+
+    This is not a Lean parser. Nested comments, escaped/raw strings, character
+    literals and quoted identifiers must be opaque to declaration/keyword checks.
+    The Lean parser/kernel still checks the reconstructed proof term.
+    """
+    tokens: list[tuple[str, int, int]] = []
+    i, size = 0, len(code)
+    while i < size:
+        start = i
+        if code[i].isspace():
+            i += 1
+            continue
+        if code.startswith("--", i):
+            newline = code.find("\n", i + 2)
+            i = size if newline < 0 else newline + 1
+            continue
+        if code.startswith("/-", i):
+            depth, i = 1, i + 2
+            while i < size and depth:
+                if code.startswith("/-", i):
+                    depth, i = depth + 1, i + 2
+                elif code.startswith("-/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            if depth:
+                raise ValueError("unterminated Lean comment")
+            continue
+        raw = re.match(r'r(\#*)"', code[i:])
+        if raw:
+            terminator = '"' + raw.group(1)
+            end = code.find(terminator, i + raw.end())
+            if end < 0:
+                raise ValueError("unterminated raw Lean string")
+            i = end + len(terminator)
+        elif code[i] == '"':
+            i += 1
+            while i < size:
+                if code[i] == "\\":
+                    i += 2
+                elif code[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            else:
+                raise ValueError("unterminated Lean string")
+        elif code[i] == "«":
+            end = code.find("»", i + 1)
+            if end < 0:
+                raise ValueError("unterminated quoted Lean identifier")
+            i = end + 1
+        else:
+            char = re.match(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^\\'\n])'", code[i:])
+            if char:
+                i += char.end()
+            elif code[i].isalnum() or code[i] == "_":
+                i += 1
+                while i < size and (code[i].isalnum() or code[i] in "_'"):
+                    i += 1
+            elif code.startswith(":=", i):
+                i += 2
+            else:
+                i += 1
+        tokens.append((code[start:i], start, i))
+    return tokens
+
+
+def has_lean_sorry_or_admit(code_or_text: str) -> bool:
+    """Reject incomplete terms outside comments/literals, including `sorryAx`."""
+    try:
+        return any(t.strip("«»") in {"sorry", "admit", "sorryAx"} for t, _, _ in _lean_tokens(code_or_text))
+    except ValueError:
+        return True
+
+
+def _lean_declaration(
+    tokens: list[tuple[str, int, int]], required_name: str | None = None,
+) -> tuple[str, int, int] | None:
+    """Find a complete declaration header, respecting multiline/default binders."""
+    depth = 0
+    declarations: list[tuple[str, int, int]] = []
+    for pos, (word, _, _) in enumerate(tokens):
+        if word in ("(", "[", "{"):
+            depth += 1
+        elif word in (")", "]", "}"):
+            depth -= 1
+        if depth != 0 or word not in {"theorem", "lemma", "example", "def"}:
+            continue
+        idx = pos + 1
+        name = ""
+        if word != "example" and idx < len(tokens):
+            name = tokens[idx][0]
+            idx += 1
+            while idx + 1 < len(tokens) and tokens[idx][0] == "." and tokens[idx + 1][0] != "{":
+                name += "." + tokens[idx + 1][0]
+                idx += 2
+        if required_name is not None and name != required_name:
+            continue
+        nesting, has_type, let_pending = 0, False, 0
+        while idx < len(tokens):
+            val = tokens[idx][0]
+            if val in ("(", "[", "{"):
+                nesting += 1
+            elif val in (")", "]", "}"):
+                nesting -= 1
+            elif nesting == 0:
+                if val == ":":
+                    has_type = True
+                elif has_type and val in {"let", "have"}:
+                    let_pending += 1
+                elif val == ":=":
+                    if let_pending > 0:
+                        let_pending -= 1
+                    else:
+                        break
+                elif val in {"theorem", "lemma", "example", "def"}:
+                    break
+            idx += 1
+        if has_type and (idx == len(tokens) or tokens[idx][0] == ":="):
+            declarations.append((name, pos, idx))
+    if not declarations:
+        return None
+    # A Verina prefix contains definitions followed by its specification theorem.
+    theorems = [d for d in declarations if tokens[d[1]][0] != "def"]
+    return (theorems or declarations)[-1]
+
+
+def extract_lean4_statement(source: str, *, required_name: str | None = None) -> tuple[str, str] | None:
+    """Extract the TRUSTED context + entire target header through `:=`.
+
+    `source` must come from the task, never from its submitted answer. A bare
+    theorem name is intentionally insufficient. Proofs/default binder values may
+    span arbitrarily many lines; no line-based theorem regex is used.
+    """
+    blocks = _LEAN_BLOCK_RE.findall(source)
+    code = (blocks[-1] if blocks else source).strip()
+    try:
+        tokens = _lean_tokens(code)
+        declaration = _lean_declaration(tokens, required_name)
+    except ValueError:
+        return None
+    if declaration is None:
+        return None
+    name, _, assign = declaration
+    header = code[:tokens[assign][2]] if assign < len(tokens) else code + " :="
+    return name, header
+
+
+_LEAN_UNTRUSTED_COMMANDS = {
+    "sorry", "admit", "sorryAx", "axiom", "constant", "unsafe", "implemented_by",
+    "elab", "macro", "syntax", "initialize", "run_tac", "run_elab",
+}
+
+
+def _lean_namespace_closers(prefix: str) -> str:
+    """Close trusted namespace/section commands after the transplanted term."""
+    tokens = _lean_tokens(prefix)
+    stack: list[str] = []
+    depth = 0
+    for idx, (word, _, end) in enumerate(tokens):
+        if word in ("(", "[", "{"):
+            depth += 1
+        elif word in (")", "]", "}"):
+            depth -= 1
+        if depth or word not in {"namespace", "section", "end"}:
+            continue
+        if word == "end":
+            if stack:
+                stack.pop()
+            continue
+        line_end = prefix.find("\n", end)
+        line_end = len(prefix) if line_end < 0 else line_end
+        name = "".join(t[0] for t in tokens[idx + 1:] if t[1] < line_end)
+        stack.append(name)
+    return "\n".join("end" + (" " + name if name else "") for name in reversed(stack))
+
+
+def _bind_lean_proof(code: str, statement: str, required_name: str | None) -> str | None:
+    """Keep the trusted context/type and embed ONLY the candidate's proof term."""
+    parsed = extract_lean4_statement(statement, required_name=required_name)
+    if parsed is None:
+        return None
+    name, header = parsed
+    try:
+        trusted, candidate = _lean_tokens(header), _lean_tokens(code)
+        if any(t.strip("«»") in _LEAN_UNTRUSTED_COMMANDS for t, _, _ in trusted + candidate):
+            return None
+        target = _lean_declaration(trusted, name)
+        submitted = _lean_declaration(candidate, name)
+        if target is None or submitted is None:
+            return None
+        _, t_start, t_assign = target
+        _, c_start, c_assign = submitted
+        if c_assign == len(candidate):
+            return None
+        if [t[0] for t in trusted[t_start:t_assign]] != [t[0] for t in candidate[c_start:c_assign]]:
+            return None
+        # Standard Mathlib imports/options may be omitted/repeated by answers;
+        # definitions and all nonstandard context must remain identical.
+        t_context = _strip_standard_lean_prelude(header[:trusted[t_start][1]], for_context=True)[0]
+        c_context = _strip_standard_lean_prelude(code[:candidate[c_start][1]], for_context=True)[0]
+        if [t[0] for t in _lean_tokens(t_context)] != [t[0] for t in _lean_tokens(c_context)]:
+            return None
+        proof = code[candidate[c_assign][2]:].strip()
+        suffix = _lean_namespace_closers(header[:trusted[t_start][1]])
+        proof_tokens = _lean_tokens(proof)
+        closing = _lean_tokens(suffix)
+        if closing and [t[0] for t in proof_tokens[-len(closing):]] == [t[0] for t in closing]:
+            proof = proof[:proof_tokens[-len(closing)][1]].rstrip()
+            proof_tokens = _lean_tokens(proof)
+        if not proof_tokens:
+            return None
+        # Parenthesizing a balanced term prevents escaping into new commands.
+        # Comments/literals are opaque, so e.g. a string containing ')' is fine.
+        stack: list[str] = []
+        pairs = {")": "(", "]": "[", "}": "{"}
+        for idx, (word, _, _) in enumerate(proof_tokens):
+            if word in ("(", "[", "{"):
+                stack.append(word)
+            elif word in pairs:
+                if not stack or stack.pop() != pairs[word]:
+                    return None
+            if word in {"theorem", "lemma", "example", "def", "opaque", "import", "namespace", "section", "end", "set_option", "attribute"}:
+                return None
+            if word == "#" and idx + 1 < len(proof_tokens) and proof_tokens[idx + 1][0] in {"exit", "eval", "print", "check"}:
+                return None
+        if stack:
+            return None
+    except ValueError:
+        return None
+    indented = "\n".join("    " + line for line in proof.splitlines())
+    return f"{header}\n  (\n{indented}\n  )\n{suffix}\n"
 
 _EXPLICIT_THINK_TAG_RE = re.compile(r"</?(?:think|thought|reasoning)\b", re.IGNORECASE)
 _CODE_BLOCK_RE = re.compile(r"```(?:python|py|lean4?|lean)?\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
 _LEAN_BLOCK_RE = re.compile(r"```(?:lean4?|lean)\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
 _BOX_TAG_RE = re.compile(r"<\|box_start\|>\s*(.*?)\s*<\|box_end\|>", re.DOTALL)
 _FLOAT_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
-_MCQ_LETTER_RE = re.compile(r"(?:^|\b(?:answer|option|choice)\s*(?:is|:)?\s*)\(?([A-F])\)?(?:\b|$)", re.IGNORECASE)
+_MCQ_EXPLICIT_RE = re.compile(
+    r"\b(?:final\s+)?(?:answer|option|choice)\s*(?:is|:)\s*\(?([A-J])\)?(?=\s|$|[.,:;!?)])",
+    re.IGNORECASE,
+)
+_MCQ_PREFIX_RE = re.compile(r"^\s*(?:\(([A-J])\)|([A-J])[.):])(?=\s|$)", re.IGNORECASE)
+_SOLUTION_TAG_RE = re.compile(r"<solution>\s*(.*?)\s*</solution>", re.IGNORECASE | re.DOTALL)
+_BOLD_SPAN_RE = re.compile(r"\*\*([^*]+)\*\*")
 
 DEFAULT_LEAN_BIN = Path("/home/xkq/.elan/toolchains/leanprover--lean4---v4.33.1/bin/lean")
 FALLBACK_LEAN_BIN = Path("/home/xkq/.elan/bin/lean")
 DEFAULT_MATHLIB_DIR = Path("/home/xkq/mathlib_src")
 _CACHED_LEAN_PATH: str | None = None
 
-_SYMPY_TRANSFORMS = standard_transformations + (
-    implicit_multiplication_application,
-    convert_xor,
-)
+_MATH_WORKER = Path(__file__).with_name("rlvr_math_worker.py").resolve()
 
 
 def has_explicit_cot_leak(text: str, token_ids: list[int] | tuple[int, ...] | None = None) -> bool:
@@ -123,8 +357,14 @@ def _try_float(s: str) -> float | None:
     return None
 
 
-def verify_math_answer(response: str, gold_answer: str, *, rel_tol: float = 1e-4) -> float:
-    """Verify closed-form or numeric math response (`1.0` exact/equivalent, `0.0` wrong)."""
+def verify_math_answer(
+    response: str,
+    gold_answer: str,
+    *,
+    rel_tol: float = 1e-4,
+    timeout_seconds: float = 2.0,
+) -> float:
+    """Verify math; symbolic parsing/simplification has a hard subprocess wall timeout."""
     if has_explicit_cot_leak(response):
         return 0.0
     gold_box = extract_last_boxed(gold_answer)
@@ -138,8 +378,16 @@ def verify_math_answer(response: str, gold_answer: str, *, rel_tol: float = 1e-4
         if not lines:
             return 0.0
         tail = lines[-1]
-        m = re.search(r"(?:answer\s*(?:is|=|:))\s*([^\n]+)$", tail, re.IGNORECASE)
-        pred_raw = m.group(1).strip() if m else tail
+        m_tail = re.search(r"(?:answer\s*(?:is|=|:))\s*([^\n]+)$", tail, re.IGNORECASE)
+        if m_tail:
+            pred_raw = m_tail.group(1).strip()
+        else:
+            m_head = re.search(
+                r"^(?:the\s+)?(?:final\s+answer|minimum\s+value|maximum\s+value|exact\s+value|answer|value|result)\s+(?:is|=|:)\s*([^\n]+)$",
+                lines[0],
+                re.IGNORECASE,
+            )
+            pred_raw = m_head.group(1).strip() if m_head else tail
 
     pred_clean = _clean_latex_math(pred_raw)
     gold_clean = _clean_latex_math(gold_raw)
@@ -155,19 +403,24 @@ def verify_math_answer(response: str, gold_answer: str, *, rel_tol: float = 1e-4
             return 1.0
         return 0.0
 
-    try:
-        e_pred = parse_expr(pred_clean, transformations=_SYMPY_TRANSFORMS, evaluate=True)
-        e_gold = parse_expr(gold_clean, transformations=_SYMPY_TRANSFORMS, evaluate=True)
-        diff = sympy.simplify(e_pred - e_gold)
-        if diff == 0:
-            return 1.0
-        if not diff.free_symbols:
-            val = complex(diff.evalf())
-            if abs(val) <= 1e-6:
-                return 1.0
-    except Exception:
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0.0:
         return 0.0
-    return 0.0
+    # Exec a standalone interpreter, never a forked Python/multiprocessing worker:
+    # callers are threads in a CUDA-initialized trainer. No preexec_fn or model imports.
+    # subprocess.run kills AND waits for the child on timeout; it cannot retain the GIL.
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(_MATH_WORKER)],
+            input=json.dumps([pred_clean, gold_clean]),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            cwd=_MATH_WORKER.parent,
+            timeout=timeout_seconds,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return 0.0
+    return 1.0 if proc.returncode == 0 and proc.stdout.strip() == "1" else 0.0
 
 
 def verify_short_qa_or_mcq(
@@ -184,13 +437,25 @@ def verify_short_qa_or_mcq(
     if not gold or not pred:
         return 0.0
 
-    # Single-letter multiple-choice check (A-F)
-    if len(gold) == 1 and gold.upper() in "ABCDEF":
+    # Single-letter multiple-choice check (A-J, supporting 4/6/10-option benchmarks)
+    if len(gold) == 1 and gold.upper() in "ABCDEFGHIJ":
+        target_letter = gold.upper()
+        boxed = extract_last_boxed(response)
+        if boxed:
+            b_clean = boxed.strip().rstrip(".").strip("() ")
+            if len(b_clean) == 1 and b_clean.upper() == target_letter:
+                return 1.0
+            m_box = _MCQ_PREFIX_RE.match(boxed)
+            if m_box and (m_box.group(1) or m_box.group(2)).upper() == target_letter:
+                return 1.0
         direct = pred.strip("(). ")
-        if len(direct) == 1 and direct.upper() == gold.upper():
+        if len(direct) == 1 and direct.upper() == target_letter:
             return 1.0
-        m = _MCQ_LETTER_RE.search(pred)
-        if m and m.group(1).upper() == gold.upper():
+        explicit_hits = _MCQ_EXPLICIT_RE.findall(response)
+        if explicit_hits:
+            return 1.0 if explicit_hits[-1].upper() == target_letter else 0.0
+        m_pre = _MCQ_PREFIX_RE.match(pred)
+        if m_pre and (m_pre.group(1) or m_pre.group(2)).upper() == target_letter:
             return 1.0
         return 0.0
 
@@ -221,10 +486,9 @@ def parse_predicted_bbox(
     x1, y1, x2, y2 = nums[:4]
     # Normalize [0, 1000] Qwen-VL style coordinates into [0, 1] when appropriate
     if max(abs(v) for v in (x1, y1, x2, y2)) > 1.5:
-        if image_width > 0 and image_height > 0 and image_width != 1000.0:
-            # Standard `<|box_start|>` uses [0, 1000] normalized grid
-            x1, x2 = x1 / 1000.0, x2 / 1000.0
-            y1, y2 = y1 / 1000.0, y2 / 1000.0
+        if image_width > 0 and image_height > 0 and (image_width != 1000.0 or image_height != 1000.0):
+            x1, x2 = x1 / float(image_width), x2 / float(image_width)
+            y1, y2 = y1 / float(image_height), y2 / float(image_height)
         else:
             x1, x2 = x1 / 1000.0, x2 / 1000.0
             y1, y2 = y1 / 1000.0, y2 / 1000.0
@@ -289,16 +553,236 @@ def verify_python_unit_tests(
     python_bin: str | None = None,
     timeout_seconds: float = 4.0,
 ) -> float:
-    """Execute candidate Python solution + deterministic `test_code` in an isolated temp directory."""
+    """Require normal completion of the trusted tests, not just exit status zero."""
+    if has_explicit_cot_leak(response):
+        return 0.0
+    return float(grade_python_solution(
+        extract_code_block(response), test_code,
+        python_bin=python_bin, timeout_seconds=timeout_seconds,
+    ))
+
+
+def verify_livebench_task(
+    response: str,
+    gold_answer: str,
+    *,
+    subtask: str = "",
+) -> float:
+    """Deterministic verifier for LiveBench math & reasoning subtasks."""
+    if has_explicit_cot_leak(response):
+        return 0.0
+    gold = gold_answer.strip()
+    if not gold or not response.strip():
+        return 0.0
+
+    sub = subtask.strip().lower()
+    if sub == "zebra_puzzle" or "<solution>" in response.lower():
+        sol_hits = _SOLUTION_TAG_RE.findall(response)
+        cand = sol_hits[-1] if sol_hits else (extract_last_boxed(response) or "")
+        if not cand and "answer:" in response.lower():
+            cand = response.rsplit(":", 1)[-1]
+        if not cand:
+            lines = [ln.strip() for ln in response.strip().splitlines() if ln.strip()]
+            cand = lines[-1] if lines else ""
+        g_parts = [p.strip().lower() for p in gold.split(",") if p.strip()]
+        c_parts = [p.strip().strip("*").strip().lower() for p in cand.split(",") if p.strip()]
+        return 1.0 if g_parts and c_parts == g_parts else 0.0
+
+    if sub in ("spatial", "web_of_lies_v2"):
+        bold_hits = _BOLD_SPAN_RE.findall(response)
+        cand = bold_hits[-1] if bold_hits else (extract_last_boxed(response) or "")
+        if not cand:
+            lines = [ln.strip() for ln in response.strip().splitlines() if ln.strip()]
+            cand = lines[-1] if lines else ""
+        if sub == "web_of_lies_v2":
+            g_words = [w.strip().lower() for w in gold.split(",") if w.strip()]
+            c_words = re.findall(r"\b(?:yes|no)\b", cand.lower())
+            if len(c_words) >= len(g_words) and g_words:
+                return 1.0 if c_words[-len(g_words) :] == g_words else 0.0
+            return 0.0
+        return verify_math_answer(f"\\boxed{{{cand}}}", gold)
+
+    if sub == "olympiad":
+        cand = extract_last_boxed(response) or ""
+        if not cand:
+            m = re.findall(r"answer\s*:\s*([0-9,\s]+)", response, flags=re.IGNORECASE)
+            if m:
+                cand = m[-1]
+            else:
+                lines = [ln.strip() for ln in response.strip().splitlines() if ln.strip()]
+                cand = lines[-1] if lines else ""
+        g_nums = re.findall(r"-?\d+", gold)
+        c_nums = re.findall(r"-?\d+", cand)
+        return 1.0 if g_nums and c_nums == g_nums else 0.0
+
+    # AMPS_Hard / math_comp / general mathematical equivalence
+    if verify_math_answer(response, gold) == 1.0:
+        return 1.0
+    # LiveBench `math_comp` sometimes asks for 3 digits at the very end without `\boxed{}`
+    if gold.isdigit():
+        nums = re.findall(r"\b\d+\b", response)
+        if nums and int(nums[-1]) == int(gold):
+            return 1.0
+    return 0.0
+
+
+def decode_lcb_test_cases(payload: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Decode LiveCodeBench test cases from list, JSON string, or base64+zlib(+pickle) string."""
+    import base64
+    import json
+    import pickle
+    import zlib
+
+    if isinstance(payload, list):
+        return payload
+    text = str(payload).strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return parsed
+    except Exception:
+        pass
+    raw = zlib.decompress(base64.b64decode(text.encode("utf-8")))
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except Exception:
+        unpickled = pickle.loads(raw)
+        return json.loads(unpickled) if isinstance(unpickled, str) else list(unpickled)
+
+
+_LCB_RUNNER_SOURCE = '''import json, math, subprocess, sys
+from pathlib import Path
+
+PRELUDE = """from typing import *
+from collections import *
+from itertools import *
+from functools import *
+from heapq import *
+from bisect import *
+import math, re, sys
+"""
+
+def _tokens_match(got: str, exp: str) -> bool:
+    g_lines = [ln.rstrip() for ln in got.strip().splitlines()]
+    e_lines = [ln.rstrip() for ln in exp.strip().splitlines()]
+    if g_lines == e_lines:
+        return True
+    g_toks = got.split()
+    e_toks = exp.split()
+    if len(g_toks) != len(e_toks):
+        return False
+    for gt, et in zip(g_toks, e_toks):
+        if gt == et:
+            continue
+        try:
+            if not math.isclose(float(gt), float(et), rel_tol=1e-5, abs_tol=1e-6):
+                return False
+        except ValueError:
+            return False
+    return True
+
+def _values_match(got, exp) -> bool:
+    if got == exp:
+        return True
+    if isinstance(got, (int, float)) and isinstance(exp, (int, float)):
+        if isinstance(got, bool) != isinstance(exp, bool):
+            return False
+        return math.isclose(float(got), float(exp), rel_tol=1e-5, abs_tol=1e-6)
+    if isinstance(got, (list, tuple)) and isinstance(exp, (list, tuple)) and len(got) == len(exp):
+        return all(_values_match(a, b) for a, b in zip(got, exp))
+    return False
+
+def main() -> int:
+    spec = json.loads(Path("cases.json").read_text(encoding="utf-8"))
+    sol_code = Path("solution.py").read_text(encoding="utf-8")
+    cases = spec["cases"]
+    func_name = spec.get("func_name") or ""
+    per_case_timeout = float(spec.get("per_case_timeout", 2.0))
+    if not cases:
+        return 1
+
+    first_type = str(cases[0].get("testtype") or ("functional" if func_name else "stdin"))
+    if first_type == "functional" or func_name:
+        ns = {}
+        exec(compile(PRELUDE + "\\n" + sol_code, "solution.py", "exec"), ns, ns)
+        fn = None
+        if "Solution" in ns and hasattr(ns["Solution"], func_name):
+            inst = ns["Solution"]()
+            fn = getattr(inst, func_name)
+        elif func_name and func_name in ns:
+            fn = ns[func_name]
+        if fn is None:
+            return 1
+        for case in cases:
+            raw_lines = [ln for ln in str(case["input"]).splitlines() if ln.strip() != ""]
+            args = [json.loads(ln) for ln in raw_lines]
+            expected = json.loads(str(case["output"]).strip())
+            got = fn(*args)
+            if not _values_match(got, expected):
+                return 1
+        return 0
+
+    sol_script = Path("stdin_sol.py")
+    sol_script.write_text(PRELUDE + "\\n" + sol_code + "\\n", encoding="utf-8")
+    for case in cases:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(sol_script)],
+            input=str(case["input"]),
+            capture_output=True,
+            text=True,
+            timeout=per_case_timeout,
+        )
+        if proc.returncode != 0:
+            return 1
+        if not _tokens_match(proc.stdout, str(case["output"])):
+            return 1
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def verify_livecodebench_task(
+    response: str,
+    test_cases: str | list[dict[str, Any]],
+    *,
+    func_name: str | None = None,
+    python_bin: str | None = None,
+    timeout_seconds: float = 8.0,
+) -> float:
+    """Verify LiveCodeBench competitive (`stdin`) and LeetCode (`functional`) tasks."""
+    import json
+
     if has_explicit_cot_leak(response):
         return 0.0
     solution = extract_code_block(response)
-    if not solution or not test_code.strip():
+    if not solution:
         return 0.0
+    cases = decode_lcb_test_cases(test_cases)
+    if not cases:
+        return 0.0
+
     exe = python_bin or sys.executable
-    with tempfile.TemporaryDirectory() as tmp:
-        script_path = Path(tmp) / "check_solution.py"
-        script_path.write_text(f"{solution}\n\n{test_code}\n", encoding="utf-8")
+    shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+    per_case_timeout = max(1.0, min(3.0, timeout_seconds / max(len(cases), 1) * 2.0))
+    with tempfile.TemporaryDirectory(dir=shm_dir, prefix="atsa_lcb_") as tmp:
+        tmp_p = Path(tmp)
+        (tmp_p / "solution.py").write_text(solution + "\n", encoding="utf-8")
+        (tmp_p / "cases.json").write_text(
+            json.dumps(
+                {
+                    "cases": cases,
+                    "func_name": func_name or "",
+                    "per_case_timeout": per_case_timeout,
+                }
+            ),
+            encoding="utf-8",
+        )
+        runner_path = tmp_p / "runner.py"
+        runner_path.write_text(_LCB_RUNNER_SOURCE, encoding="utf-8")
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "PYTHONDONTWRITEBYTECODE": "1",
@@ -306,9 +790,10 @@ def verify_python_unit_tests(
         }
         try:
             proc = subprocess.run(
-                [exe, "-I", "-B", str(script_path)],
+                [exe, "-I", "-B", str(runner_path)],
                 cwd=tmp,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout_seconds,
@@ -340,44 +825,421 @@ def _resolve_mathlib_lean_path(mathlib_dir: Path = DEFAULT_MATHLIB_DIR) -> str |
     return _CACHED_LEAN_PATH or None
 
 
+_STD_LEAN_PRELUDE = (
+    "import Mathlib\n"
+    "import Aesop\n"
+    "set_option maxHeartbeats 200000\n"
+    "open BigOperators Real Nat Topology Rat\n\n"
+)
+_STD_LEAN_HEADER_LINE_RE = re.compile(
+    r"^(?:import\s+(?:Mathlib|Aesop|Std)\b.*|set_option\s+maxHeartbeats\s+\d+\s*|open\s+BigOperators\s+Real\s+Nat\s+Topology\s+Rat\s*)$"
+)
+_LEAN_OPEN_LINE_RE = re.compile(r"^open(?:\s+scoped)?(?:\s+[A-Za-z0-9_.'`]+)+$")
+
+
+def _strip_standard_lean_prelude(code: str, *, for_context: bool = False) -> tuple[str, bool]:
+    """Remove actual prelude tokens, never lines inside comments or strings.
+
+    Kernel input retains every `open`: even the common Mathlib open line changes
+    name resolution. Context comparison may ignore `open` directives in the
+    *answer* because only the trusted task's version is compiled.
+    """
+    try:
+        tokens = _lean_tokens(code)
+    except ValueError:
+        return code, False
+    spans: list[tuple[int, int]] = []
+    compatible = True
+    offset, cursor = 0, 0
+    for raw in code.splitlines(keepends=True):
+        end = offset + len(raw)
+        start = cursor
+        while cursor < len(tokens) and tokens[cursor][1] < end:
+            cursor += 1
+        line_tokens = tokens[start:cursor]
+        # Multiline literals are opaque; keep their contents exactly as given.
+        if line_tokens and all(offset <= t[1] < t[2] <= end for t in line_tokens):
+            significant = " ".join(t[0] for t in line_tokens)
+            is_std_header = bool(_STD_LEAN_HEADER_LINE_RE.fullmatch(significant))
+            is_context_open = for_context and bool(_LEAN_OPEN_LINE_RE.fullmatch(significant))
+            if (is_std_header and (for_context or line_tokens[0][0] != "open")) or is_context_open:
+                spans.append((line_tokens[0][1], line_tokens[-1][2]))
+            elif line_tokens[0][0] == "import":
+                if not for_context:
+                    return code, False
+                compatible = False
+        offset = end
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        parts.extend((code[cursor:start], " "))
+        cursor = end
+    parts.append(code[cursor:])
+    return "".join(parts).strip(), compatible
+
+
+class _Lean4LSPWorker:
+    """Persistent `lean --server` worker keeping `Mathlib + Aesop` pre-imported in RAM (~0.2s/check)."""
+
+    def __init__(self, lean_bin: Path, lean_path: str | None, slot_id: int) -> None:
+        import json as _json
+        import threading as _threading
+
+        self._json = _json
+        self._lean_bin = lean_bin
+        self._lean_path = lean_path
+        self._uri = f"file:///dev/shm/atsa_lean_lsp_{os.getpid()}_{slot_id}.lean"
+        self._lock = _threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._last_used_mono: float = 0.0
+        self._version = 1
+        self._req_id = 10
+
+    def _send(self, msg: dict[str, Any]) -> None:
+        assert self._proc is not None and self._proc.stdin is not None
+        payload = self._json.dumps(msg).encode("utf-8")
+        header = f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+        self._proc.stdin.write(header + payload)
+        self._proc.stdin.flush()
+
+    def _recv(self, deadline: float) -> dict[str, Any]:
+        import select as _select
+        import time as _time
+
+        assert self._proc is not None and self._proc.stdout is not None
+        fd = self._proc.stdout.fileno()
+
+        def _read_line() -> bytes:
+            buf = bytearray()
+            while True:
+                rem = deadline - _time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("Lean 4 LSP read timed out")
+                rdy, _, _ = _select.select([fd], [], [], min(rem, 0.5))
+                if not rdy:
+                    if self._proc is not None and self._proc.poll() is not None:
+                        raise RuntimeError("Lean 4 LSP server exited")
+                    continue
+                ch = os.read(fd, 1)
+                if not ch:
+                    raise EOFError("Lean 4 LSP closed stdout")
+                buf.extend(ch)
+                if ch == b"\n":
+                    return bytes(buf)
+
+        headers: dict[str, str] = {}
+        while True:
+            raw_line = _read_line().decode("ascii", errors="replace")
+            if raw_line in ("\r\n", "\n", ""):
+                break
+            if ":" in raw_line:
+                k, v = raw_line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        n_bytes = int(headers["content-length"])
+        chunks = bytearray()
+        while len(chunks) < n_bytes:
+            rem = deadline - _time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("Lean 4 LSP payload timed out")
+            rdy, _, _ = _select.select([fd], [], [], min(rem, 0.5))
+            if not rdy:
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError("Lean 4 LSP server exited")
+                continue
+            part = os.read(fd, n_bytes - len(chunks))
+            if not part:
+                raise EOFError("Lean 4 LSP EOF mid-payload")
+            chunks.extend(part)
+        return self._json.loads(chunks.decode("utf-8"))
+
+    def _kill_locked(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.kill()
+                self._proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            self._proc = None
+
+    def _wait_version_diagnostics(self, ver: int, deadline: float) -> list[dict[str, Any]]:
+        diags: list[dict[str, Any]] = []
+        while True:
+            msg = self._recv(deadline)
+            method = msg.get("method")
+            if method == "textDocument/publishDiagnostics":
+                p = msg.get("params") or {}
+                if p.get("version") in (None, ver):
+                    diags = p.get("diagnostics") or []
+            elif method == "$/lean/fileProgress":
+                p = msg.get("params") or {}
+                td = p.get("textDocument") or {}
+                if td.get("version") == ver and not p.get("processing"):
+                    break
+        self._req_id += 1
+        req_id = self._req_id
+        self._send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "textDocument/documentSymbol",
+                "params": {"textDocument": {"uri": self._uri}},
+            }
+        )
+        while True:
+            msg = self._recv(deadline)
+            if msg.get("method") == "textDocument/publishDiagnostics":
+                p = msg.get("params") or {}
+                if p.get("version") in (None, ver):
+                    diags = p.get("diagnostics") or []
+            elif msg.get("id") == req_id:
+                break
+        return diags
+
+    def _ensure_started_locked(self) -> None:
+        import time as _time
+
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        self._kill_locked()
+        env = dict(os.environ)
+        if self._lean_path:
+            env["LEAN_PATH"] = self._lean_path
+        self._proc = subprocess.Popen(
+            [str(self._lean_bin), "--server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        init_deadline = _time.monotonic() + 45.0
+        self._send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"processId": os.getpid(), "rootUri": None, "capabilities": {}},
+            }
+        )
+        self._recv(init_deadline)
+        self._send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        self._version = 1
+        self._send(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": self._uri,
+                        "languageId": "lean4",
+                        "version": self._version,
+                        "text": _STD_LEAN_PRELUDE + "theorem _atsa_warm : 1 + 1 = 2 := by norm_num\n",
+                    }
+                },
+            }
+        )
+        self._wait_version_diagnostics(self._version, init_deadline)
+
+    def evict_if_idle(self, max_idle_seconds: float) -> bool:
+        import time as _time
+
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self._proc is None:
+                return False
+            if (_time.monotonic() - self._last_used_mono) >= max_idle_seconds:
+                self._kill_locked()
+                return True
+            return False
+        finally:
+            self._lock.release()
+
+    def check_body(self, body: str, timeout_seconds: float) -> float:
+        import time as _time
+
+        with self._lock:
+            try:
+                self._ensure_started_locked()
+                self._last_used_mono = _time.monotonic()
+                self._version += 1
+                ver = self._version
+                deadline = _time.monotonic() + max(timeout_seconds, 4.0)
+                self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didChange",
+                        "params": {
+                            "textDocument": {"uri": self._uri, "version": ver},
+                            "contentChanges": [{"text": _STD_LEAN_PRELUDE + body + "\n"}],
+                        },
+                    }
+                )
+                diags = self._wait_version_diagnostics(ver, deadline)
+                self._last_used_mono = _time.monotonic()
+            except Exception:
+                self._kill_locked()
+                return 0.0
+
+        for d in diags:
+            msg = str(d.get("message") or "")
+            if int(d.get("severity") or 0) == 1:
+                return 0.0
+            if "uses 'sorry'" in msg or "uses `sorry`" in msg:
+                return 0.0
+        return 1.0
+
+
+_LEAN_LSP_POOL: list[_Lean4LSPWorker] = []
+_LEAN_LSP_POOL_LOCK: Any = None
+_LEAN_LSP_RR = 0
+
+
+def evict_idle_lean_lsp_workers(max_idle_seconds: float = 60.0) -> int:
+    """Release cached `lean --server` Mathlib processes when idle to reclaim 2-4 GiB host RAM."""
+    if not _LEAN_LSP_POOL:
+        return 0
+    evicted = 0
+    for worker in list(_LEAN_LSP_POOL):
+        if worker.evict_if_idle(max_idle_seconds):
+            evicted += 1
+    return evicted
+
+
+def close_all_lean_lsp_workers() -> int:
+    """Terminate all cached `lean --server` processes immediately and clear the LSP worker pool."""
+    if not _LEAN_LSP_POOL:
+        return 0
+    closed = 0
+    if _LEAN_LSP_POOL_LOCK is not None:
+        with _LEAN_LSP_POOL_LOCK:
+            workers = list(_LEAN_LSP_POOL)
+            _LEAN_LSP_POOL.clear()
+    else:
+        workers = list(_LEAN_LSP_POOL)
+        _LEAN_LSP_POOL.clear()
+    for worker in workers:
+        with worker._lock:
+            if worker._proc is not None:
+                closed += 1
+            worker._kill_locked()
+    return closed
+
+
+def _get_lean_lsp_worker(lean_bin: Path, lean_path: str | None) -> _Lean4LSPWorker:
+    import atexit as _atexit
+    import threading as _threading
+
+    global _LEAN_LSP_POOL_LOCK, _LEAN_LSP_RR
+    if _LEAN_LSP_POOL_LOCK is None:
+        _LEAN_LSP_POOL_LOCK = _threading.Lock()
+    with _LEAN_LSP_POOL_LOCK:
+        if not _LEAN_LSP_POOL:
+            num_lsp = max(1, min(4, int(os.environ.get("OMNI_LEAN_LSP_WORKERS", "1"))))
+            for slot in range(num_lsp):
+                _LEAN_LSP_POOL.append(_Lean4LSPWorker(lean_bin, lean_path, slot))
+            _atexit.register(lambda: [w._kill_locked() for w in _LEAN_LSP_POOL])
+        # Prefer an unlocked worker first so concurrent Lean proofs don't queue behind one busy slot
+        n_pool = len(_LEAN_LSP_POOL)
+        for offset in range(n_pool):
+            cand = _LEAN_LSP_POOL[(_LEAN_LSP_RR + offset) % n_pool]
+            if not cand._lock.locked():
+                _LEAN_LSP_RR = (_LEAN_LSP_RR + offset + 1) % n_pool
+                return cand
+        worker = _LEAN_LSP_POOL[_LEAN_LSP_RR % n_pool]
+        _LEAN_LSP_RR = (_LEAN_LSP_RR + 1) % n_pool
+        return worker
+
+
 def verify_lean4_proof(
     response: str,
     *,
     required_header: str | None = None,
+    statement: str | None = None,
+    prompt: str | None = None,
     timeout_seconds: float = 12.0,
 ) -> float:
-    """Verify Lean 4 proof via zero `sorry`/`admit` check + `lean` kernel typecheck."""
+    """Kernel-check a proof of the immutable task, never an answer-chosen target.
+
+    Full Verina `required_header` remains supported. Name-only legacy tasks need
+    their original prompt (or an explicit statement); otherwise fail closed.
+    This guards proof integrity, not execution of arbitrary hostile Lean plugins.
+    """
     if has_explicit_cot_leak(response):
         return 0.0
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        return 0.0
     blocks = _LEAN_BLOCK_RE.findall(response)
-    code = (blocks[-1] if blocks else extract_code_block(response)).strip()
-    if not code or has_lean_sorry_or_admit(code):
+    candidate = (blocks[-1] if blocks else extract_code_block(response)).strip()
+    if not candidate:
         return 0.0
-    if not any(kw in code for kw in ("theorem ", "lemma ", "example ", "def ")):
+    # Only trusted task fields supply the goal. Never infer it from the answer.
+    header_is_full = bool(required_header and extract_lean4_statement(required_header))
+    required_name = required_header.strip() if required_header and not header_is_full else None
+    trusted_source = statement or (required_header if header_is_full else prompt)
+    if not trusted_source:
         return 0.0
-    if required_header and required_header.strip() not in code:
+    if required_name and statement is None and not header_is_full:
+        # Legacy prompt-only tasks sometimes recorded a preceding helper `def` name or
+        # a token glued to `(` (e.g. `foo(f`) in `required_header`. Still bind strictly
+        # to the trusted prompt's target theorem/lemma rather than failing on the label.
+        named = extract_lean4_statement(trusted_source, required_name=required_name)
+        inferred = extract_lean4_statement(trusted_source, required_name=None)
+        if inferred is not None:
+            if named is None:
+                required_name = None
+            elif named[0] != inferred[0]:
+                try:
+                    n_toks = _lean_tokens(named[1])
+                    n_decl = _lean_declaration(n_toks, named[0])
+                    i_toks = _lean_tokens(inferred[1])
+                    i_decl = _lean_declaration(i_toks, inferred[0])
+                    if (
+                        n_decl is not None
+                        and i_decl is not None
+                        and n_toks[n_decl[1]][0] == "def"
+                        and i_toks[i_decl[1]][0] != "def"
+                    ):
+                        required_name = None
+                except ValueError:
+                    pass
+    code = _bind_lean_proof(candidate, trusted_source, required_name)
+    if code is None:
         return 0.0
 
     lean_bin = DEFAULT_LEAN_BIN if DEFAULT_LEAN_BIN.is_file() else FALLBACK_LEAN_BIN
     if not lean_bin.is_file():
         raise FileNotFoundError(f"Lean 4 binary not found at {lean_bin}")
 
-    env = dict(os.environ)
-    if "import Mathlib" in code or "import Aesop" in code:
-        lean_path = _resolve_mathlib_lean_path()
-        if lean_path:
-            env["LEAN_PATH"] = lean_path
+    code_tokens = _lean_tokens(code)
+    needs_mathlib = any(
+        word == "import" and idx + 1 < len(code_tokens) and code_tokens[idx + 1][0] in {"Mathlib", "Aesop"}
+        for idx, (word, _, _) in enumerate(code_tokens)
+    )
+    lean_path = _resolve_mathlib_lean_path() if needs_mathlib else None
+    if lean_path:
+        body, can_use_server = _strip_standard_lean_prelude(code)
+        if can_use_server and body:
+            worker = _get_lean_lsp_worker(lean_bin, lean_path)
+            return worker.check_body(body, timeout_seconds=min(timeout_seconds, 4.0))
 
-    with tempfile.NamedTemporaryFile("w", suffix=".lean", encoding="utf-8", delete=False) as tmp:
+    env = dict(os.environ)
+    if lean_path and needs_mathlib:
+        env["LEAN_PATH"] = lean_path
+
+    shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".lean", encoding="utf-8", dir=shm_dir, delete=False
+    ) as tmp:
         tmp.write(code + "\n")
         tmp_path = Path(tmp.name)
     try:
         proc = subprocess.run(
             [str(lean_bin), str(tmp_path)],
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=timeout_seconds,
+            timeout=min(timeout_seconds, 5.0),
         )
     except subprocess.TimeoutExpired:
         return 0.0
@@ -386,8 +1248,9 @@ def verify_lean4_proof(
 
     if proc.returncode != 0:
         return 0.0
-    # Reject proofs that emit `declaration uses 'sorry'` warnings
-    if "uses 'sorry'" in proc.stdout or "uses 'sorry'" in proc.stderr:
+    # Reject proofs that emit `declaration uses 'sorry'` / `declaration uses `sorry`` warnings
+    combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    if "uses 'sorry'" in combined_out or "uses `sorry`" in combined_out:
         return 0.0
     return 1.0
 
@@ -415,12 +1278,27 @@ def score_verifiable_task(
         return verify_python_unit_tests(
             response_text,
             str(task.get("test_code") or ""),
-            timeout_seconds=float(task.get("timeout_seconds", 4.0)),
+            timeout_seconds=float(task.get("timeout_seconds", 1.5)),
         )
     if kind == "lean4":
         return verify_lean4_proof(
             response_text,
             required_header=task.get("required_header"),
-            timeout_seconds=float(task.get("timeout_seconds", 12.0)),
+            statement=task.get("statement") or task.get("lean_statement"),
+            prompt=task.get("prompt"),
+            timeout_seconds=float(task.get("timeout_seconds", 4.0)),
+        )
+    if kind == "livebench":
+        return verify_livebench_task(
+            response_text,
+            str(task.get("gold_answer") or ""),
+            subtask=str(task.get("subtask") or ""),
+        )
+    if kind == "livecodebench":
+        return verify_livecodebench_task(
+            response_text,
+            task.get("lcb_test_cases") or [],
+            func_name=task.get("func_name"),
+            timeout_seconds=float(task.get("timeout_seconds", 3.0)),
         )
     raise ValueError(f"unsupported RLVR verifier type: {kind!r}")

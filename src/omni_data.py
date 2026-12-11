@@ -307,6 +307,9 @@ class MediaResolver:
 
     def fetch_image_bytes(self, ref: dict[str, Any]) -> bytes:
         with self._lock:
+            if "image_path" in ref and Path(ref["image_path"]).is_file():
+                return Path(ref["image_path"]).read_bytes()
+
             kind = ref.get("kind")
             if kind == "grounded-epoch" or "asset_id" in ref:
                 db, fd = self._ensure_grounded()
@@ -317,6 +320,10 @@ class MediaResolver:
                     raise KeyError(f"missing grounded-epoch asset_id {ref['asset_id']}")
                 pos, size = int(row[0]), int(row[1])
                 return os.pread(fd, size, pos)
+
+            if kind == "parquet_column" or ("column" in ref and "row" in ref):
+                path = self._resolve_parquet_path(ref)
+                return self._read_parquet_audio_bytes(path, str(ref["column"]), int(ref["row"]))
 
             if kind == "parquet" or ("source_file" in ref and "row" in ref):
                 path = self._resolve_parquet_path(ref)
@@ -682,6 +689,7 @@ class OmniShardDataset:
         max_batch_audios: int = 24,
         max_batch_episodes: int = 64,
         max_batch_rvq_frames: int = 16384,
+        max_episode_tokens: int | None = None,
         max_image_dim: int = 896,
         max_video_dim: int = 448,
         seed: int = 20261108,
@@ -697,6 +705,9 @@ class OmniShardDataset:
         self.max_batch_audios = max(1, int(max_batch_audios))
         self.max_batch_episodes = max(1, int(max_batch_episodes))
         self.max_batch_rvq_frames = max(1, int(max_batch_rvq_frames))
+        self.max_episode_tokens = (
+            None if max_episode_tokens is None else max(2, int(max_episode_tokens))
+        )
         self.max_image_dim = int(max_image_dim)
         self.max_video_dim = int(max_video_dim)
         self.rng = random.Random(seed)
@@ -716,6 +727,7 @@ class OmniShardDataset:
             for row in self.db.execute("PRAGMA table_info(episodes)").fetchall()
         }
         self._has_rvq_cols = "rvq_offset" in cols and "rvq_frames" in cols
+        self._shard_rows_cache: dict[int, list[tuple[Any, ...]]] | None = None
         self.media = MediaResolver(grounded_dir=grounded_dir, sources_dir=sources_dir)
         self.mel_filters = (
             load_whisper_mel_filters(whisper_dir)
@@ -725,8 +737,36 @@ class OmniShardDataset:
         self.hann_window = torch.hann_window(400)
 
     def close(self) -> None:
+        self._shard_rows_cache = None
         self.db.close()
         self.media.close()
+
+    def _get_shard_rows(self, shard_id: int) -> list[tuple[Any, ...]]:
+        if self._shard_rows_cache is None:
+            by_shard: dict[int, list[tuple[int, int]]] = {}
+            sql = "SELECT rowid, shard_id, offset FROM episodes WHERE split = ?"
+            for rowid, sid, off in self.db.execute(sql, (self.split,)):
+                by_shard.setdefault(int(sid), []).append((int(off), int(rowid)))
+            compact: dict[int, tuple[int, ...]] = {}
+            for sid, items in by_shard.items():
+                items.sort(key=lambda pair: pair[0])
+                compact[sid] = tuple(rowid for _, rowid in items)
+            self._shard_rows_cache = compact  # type: ignore[assignment]
+        rowids: tuple[int, ...] = self._shard_rows_cache.get(int(shard_id), ())  # type: ignore[assignment]
+        if not rowids:
+            return []
+        placeholders = ",".join("?" for _ in rowids)
+        if self._has_rvq_cols:
+            q = (
+                f"SELECT offset, length, media_refs_json, rvq_offset, rvq_frames "
+                f"FROM episodes WHERE rowid IN ({placeholders}) ORDER BY offset ASC"
+            )
+        else:
+            q = (
+                f"SELECT offset, length, media_refs_json "
+                f"FROM episodes WHERE rowid IN ({placeholders}) ORDER BY offset ASC"
+            )
+        return self.db.execute(q, rowids).fetchall()
 
     def _iter_episode_slices(self, shuffle: bool):
         shard_order = list(self.shards)
@@ -738,24 +778,22 @@ class OmniShardDataset:
             raw_ids = shard_tensors["input_ids"]
             raw_mask = shard_tensors["target_mask"]
             raw_codes = shard_tensors.get("target_codes")
-            if self._has_rvq_cols:
-                rows = self.db.execute(
-                    "SELECT offset, length, media_refs_json, rvq_offset, rvq_frames FROM episodes WHERE shard_id=? ORDER BY offset",
-                    (int(shard["shard_id"]),),
-                ).fetchall()
-            else:
-                rows = self.db.execute(
-                    "SELECT offset, length, media_refs_json FROM episodes WHERE shard_id=? ORDER BY offset",
-                    (int(shard["shard_id"]),),
-                ).fetchall()
+            rows = self._get_shard_rows(int(shard["shard_id"]))
             if shuffle:
                 self.rng.shuffle(rows)
             for row in rows:
                 off = int(row[0])
                 ln = int(row[1])
                 refs = json.loads(row[2])
+                has_rvq = self._has_rvq_cols and raw_codes is not None and int(row[4]) > 0
+                if self.max_episode_tokens is not None and ln > self.max_episode_tokens:
+                    if refs or has_rvq:
+                        continue
+                    ln = self.max_episode_tokens
+                    if not bool(raw_mask[off + 1 : off + ln].any()):
+                        continue
                 ep_rvq: torch.Tensor | None = None
-                if self._has_rvq_cols and raw_codes is not None and int(row[4]) > 0:
+                if has_rvq:
                     r_off = int(row[3])
                     r_len = int(row[4])
                     ep_rvq = raw_codes[r_off : r_off + r_len].to(dtype=torch.long)
@@ -786,8 +824,13 @@ class OmniShardDataset:
                 n_videos = sum(1 for r in refs if r.get("type") == "video")
                 n_audios = sum(1 for r in refs if r.get("type") == "audio")
                 n_frames = int(ep_rvq.shape[0]) if ep_rvq is not None else 0
+                has_mm = (cur_images + cur_videos + cur_audios + n_images + n_videos + n_audios) > 0
+                eff_tok_cap = max(
+                    min(self.max_batch_tokens, 32768 if has_mm else 131072),
+                    length,
+                )
                 if current_batch and (
-                    cur_tokens + length > self.max_batch_tokens
+                    cur_tokens + length > eff_tok_cap
                     or cur_images + n_images > self.max_batch_images
                     or cur_videos + n_videos > self.max_batch_videos
                     or cur_audios + n_audios > self.max_batch_audios

@@ -14,7 +14,6 @@ import unittest
 
 import av
 import numpy as np
-from safetensors.torch import load_file
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -46,10 +45,9 @@ from src.rlvr_verifiers import (
     verify_short_qa_or_mcq,
 )
 from src.snac_codec import DEFAULT_SNAC_DIR, SNAC24kDecoder, parse_voiceassistant_snac
-from tools import prepare_phase3_rvq_dataset as p3_prep
-from tools import train_omni_modal as omni_trainer
-from tools import train_omni_rlvr as rlvr_trainer
-from tools.prepare_omni_dataset import EncodedEpisode, OmniEpisode, encode_causal_episode, load_omni_tokenizer
+from stages.stage3_talker import prepare_rvq_dataset as p3_prep, train_talker as p3_trainer
+from stages.stage4_rl import train_4a_rlvr as rlvr_trainer
+from tools.prepare_omni_dataset import OmniEpisode, encode_causal_episode, load_omni_tokenizer
 
 
 def _synthesize_wav_bytes(sample_rate: int = 16000, duration_s: float = 0.5) -> bytes:
@@ -235,22 +233,72 @@ class Phase3RVQPipelineTests(unittest.TestCase):
         self.assertGreater(summary["source_shards"]["libritts-r-clean-100"], 0)
         self.assertGreater(summary["source_shards"]["voiceassistant-400k"], 0)
 
-        t_args = omni_trainer.parse_args(
+        t_args = p3_trainer.parse_args(
             [
-                "--phase",
-                "3",
                 "--mode",
                 "start",
+                "--thinker-checkpoint",
+                "/data/turing-language-lab/omni-modal/parents/phase2a-joint-40000",
                 "--data-dir",
                 "/tmp/p3",
                 "--output-dir",
                 "/tmp/p3-out",
                 "--max-batch-rvq-frames",
                 "8192",
+                "--prefetch",
+                "3",
+                "--decode-workers",
+                "4",
                 "--dry-run",
             ]
         )
         self.assertEqual(t_args.max_batch_rvq_frames, 8192)
+        self.assertEqual(t_args.prefetch, 3)
+        self.assertEqual(t_args.decode_workers, 4)
+
+    def test_talker_block_forward_step_kv_cache_and_rvq_generation_cpu(self) -> None:
+        torch.manual_seed(1234)
+        blk = TalkerBlock(width=768)
+        blk.eval()
+        seq_len = 5
+        x_seq = torch.randn(seq_len, 768, dtype=torch.bfloat16)
+
+        # Reference full-sequence causal GQA SDPA (8 query heads, 2 KV heads, head_dim=96)
+        with torch.no_grad():
+            h = blk.norm1(x_seq)
+            q = blk.q_proj(h).view(1, seq_len, 8, 96).transpose(1, 2)
+            k = blk.k_proj(h).view(1, seq_len, 2, 96).transpose(1, 2).repeat_interleave(4, dim=1)
+            v = blk.v_proj(h).view(1, seq_len, 2, 96).transpose(1, 2).repeat_interleave(4, dim=1)
+            attn_ref = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            x_mid = x_seq + blk.o_proj(attn_ref.transpose(1, 2).reshape(seq_len, 768))
+            gate, up = blk.gate_up(blk.norm2(x_mid)).chunk(2, dim=-1)
+            out_ref = x_mid + blk.down(F.silu(gate) * up)
+
+            k_cache = torch.empty((1, seq_len, 2, 96), dtype=torch.bfloat16)
+            v_cache = torch.empty((1, seq_len, 2, 96), dtype=torch.bfloat16)
+            step_outs = [
+                blk.forward_step(x_seq[t : t + 1].unsqueeze(0), k_cache, v_cache, t).squeeze(0)
+                for t in range(seq_len)
+            ]
+            out_cached = torch.cat(step_outs, dim=0)
+        self.assertTrue(torch.allclose(out_ref.float(), out_cached.float(), atol=2e-2, rtol=2e-2))
+
+        # Verify `generate_talker_rvq_codes` end-to-end on CPU without flash_attn syncs
+        talker = nn.Module()
+        talker.cond_proj = nn.Linear(32, 768, bias=False, dtype=torch.bfloat16)
+        talker.code_embeds = nn.ModuleList(
+            [nn.Embedding(RVQ_VOCAB + 2, 768, dtype=torch.bfloat16) for _ in range(RVQ_BOOKS)]
+        )
+        talker.blocks = nn.ModuleList([TalkerBlock(768) for _ in range(2)])
+        talker.depth_mlp = nn.ModuleList(
+            [nn.Linear(768, RVQ_VOCAB, bias=False, dtype=torch.bfloat16) for _ in range(RVQ_BOOKS)]
+        )
+        talker.norm = nn.RMSNorm(768, eps=1e-6, dtype=torch.bfloat16)
+        cond = torch.randn(6, 32, dtype=torch.bfloat16)
+        codes1 = p3_trainer.generate_talker_rvq_codes(talker, cond, top_k=1)
+        codes2 = p3_trainer.generate_talker_rvq_codes(talker, cond, top_k=1)
+        self.assertEqual(tuple(codes1.shape), (6, RVQ_BOOKS))
+        self.assertTrue(torch.equal(codes1, codes2))
 
 
 class Phase4RLVRTests(unittest.TestCase):
@@ -302,19 +350,24 @@ class Phase4RLVRTests(unittest.TestCase):
         )
 
     def test_lean4_kernel_verifier_valid_vs_sorry_vs_type_error(self) -> None:
+        statement = "theorem add_zero_right_nat (n : Nat) : n + 0 = n :="
         valid_lean = "```lean4\ntheorem add_zero_right_nat (n : Nat) : n + 0 = n := by\n  rfl\n```"
         sorry_lean = "```lean4\ntheorem add_zero_right_nat (n : Nat) : n + 0 = n := by\n  sorry\n```"
         wrong_lean = "```lean4\ntheorem add_zero_right_nat (n : Nat) : n + 1 = n := by\n  rfl\n```"
         self.assertEqual(
             verify_lean4_proof(valid_lean, required_header="add_zero_right_nat"),
-            1.0,
-        )
-        self.assertEqual(
-            verify_lean4_proof(sorry_lean, required_header="add_zero_right_nat"),
             0.0,
         )
         self.assertEqual(
-            verify_lean4_proof(wrong_lean, required_header="add_zero_right_nat"),
+            verify_lean4_proof(valid_lean, required_header="add_zero_right_nat", statement=statement),
+            1.0,
+        )
+        self.assertEqual(
+            verify_lean4_proof(sorry_lean, required_header="add_zero_right_nat", statement=statement),
+            0.0,
+        )
+        self.assertEqual(
+            verify_lean4_proof(wrong_lean, required_header="add_zero_right_nat", statement=statement),
             0.0,
         )
 
@@ -386,6 +439,26 @@ class Phase4RLVRTests(unittest.TestCase):
         self.assertTrue(all(p.requires_grad for p in omni.engine.memory.parameters()))
         self.assertEqual(len(trainable), sum(len(g["params"]) for g in groups))
 
+        # Stage 2C -> Stage 4 MoE compatibility: attach `sweep2_moe` and verify all 25 MoE tensors unfreeze
+        with torch.device("meta"):
+            omni.engine.attach_sweep2_moe()
+        assert omni.engine.sweep2_moe is not None
+        groups_moe, trainable_moe = configure_phase4_rlvr_parameters(
+            omni,
+            talker,
+            lr=2e-6,
+            source_lr_scale=0.2,
+            lexical_lr_scale=0.0,
+            moe_lr_scale=1.0,
+        )
+        self.assertEqual(
+            [g["group_name"] for g in groups_moe],
+            ["latent_reasoning_core", "sweep2_moe", "source_and_sensory_readers"],
+        )
+        self.assertEqual(len(groups_moe[1]["params"]), 25)
+        self.assertTrue(all(p.requires_grad for p in omni.engine.sweep2_moe.parameters()))
+        self.assertEqual(len(trainable_moe), len(trainable) + 25)
+
     def test_local_verifiable_task_discovery_and_rlvr_cli_dry_run(self) -> None:
         tokenizer = load_omni_tokenizer()
         with tempfile.TemporaryDirectory() as tmp:
@@ -395,8 +468,8 @@ class Phase4RLVRTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            it = rlvr_trainer.iter_local_verifiable_tasks(tokenizer, tasks_jsonl=tasks_path)
-            first = next(it)
+            rows = rlvr_trainer.load_verifiable_tasks_jsonl(tasks_path)
+            first = rows[0]
             self.assertEqual(first["task_id"], "t0")
             prefix_ids = rlvr_trainer.encode_prompt_prefix(tokenizer, first["prompt"], 128)
             self.assertGreater(len(prefix_ids), 5)
@@ -405,6 +478,8 @@ class Phase4RLVRTests(unittest.TestCase):
                 [
                     "--mode",
                     "start",
+                    "--init-from-checkpoint",
+                    "/data/turing-language-lab/omni-modal/parents/phase2a-joint-40000",
                     "--output-dir",
                     str(Path(tmp) / "rlvr-out"),
                     "--tasks-jsonl",
@@ -460,6 +535,146 @@ class Phase4RLVRTests(unittest.TestCase):
         assert w_ref.grad is not None and w_sh.grad is not None
         self.assertTrue(torch.allclose(h_ref.grad, h_sh.grad, atol=2e-3, rtol=2e-2))
         self.assertTrue(torch.allclose(w_ref.grad, w_sh.grad, atol=2e-3, rtol=2e-2))
+
+    def test_warp_ema_accumulates_small_bf16_rl_updates_in_fp32(self) -> None:
+        mod = torch.nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+        with torch.no_grad():
+            mod.weight.fill_(1.0)
+        warp = HostWARPAnchorBuffer(mod, ema_decay=0.995, slerp_alpha=0.5, pin_memory=False)
+        self.assertEqual(warp.ema_weights["weight"].dtype, torch.float32)
+
+        # Step by 1 BF16 ULP above 1.0 (0.0078125); (1 - 0.995) * 0.0078125 = 3.90625e-5 < BF16 ULP
+        with torch.no_grad():
+            mod.weight.fill_(1.0 + 0.0078125)
+        for _ in range(250):
+            warp.update_ema(mod)
+        ema_mean = float(warp.ema_weights["weight"].mean().item())
+        self.assertGreater(ema_mean, 1.005)
+
+        # Verify legacy BF16 checkpoint state dict backward compatibility
+        legacy_state = warp.state_dict_tensors()
+        legacy_state["ema.weight"] = legacy_state["ema.weight"].to(torch.bfloat16)
+        warp.load_state_dict_tensors(legacy_state)
+        self.assertEqual(warp.ema_weights["weight"].dtype, torch.float32)
+
+    def test_sample_top_p_large_vocab_fast_and_fallback_paths(self) -> None:
+        from src.phase_trainer_common import sample_top_p
+
+        torch.manual_seed(20261210)
+        # Concentrated distribution over 4096 tokens (hits Top-2048 fast path)
+        logits = torch.full((4, 4096), -50.0, dtype=torch.float32)
+        logits[:, 3000] = 5.0
+        logits[:, 123] = 4.5
+        sampled = sample_top_p(logits, temperature=1.0, top_p=0.95)
+        self.assertEqual(tuple(sampled.shape), (4,))
+        for tok in sampled.tolist():
+            self.assertIn(tok, (3000, 123))
+
+        # Flat uniform distribution over 4096 tokens (top-2048 mass = 0.5 < 0.95 -> hits full-sort fallback)
+        flat_logits = torch.zeros((2, 4096), dtype=torch.float32)
+        sampled_flat = sample_top_p(flat_logits, temperature=1.0, top_p=0.95)
+        self.assertEqual(tuple(sampled_flat.shape), (2,))
+        self.assertTrue(bool(((sampled_flat >= 0) & (sampled_flat < 4096)).all()))
+
+    def test_tile_single_episode_vision_matches_repeated_episodes(self) -> None:
+        from src.omni_vision import SensoryOutput
+
+        single = SensoryOutput(
+            anchors=torch.arange(3 * 4, dtype=torch.bfloat16).reshape(3, 4),
+            anchor_episode_ids=torch.zeros(3, dtype=torch.int32),
+            anchor_first_visible=torch.tensor([2, 2, 9], dtype=torch.long),
+            slots=torch.arange(5 * 4, dtype=torch.bfloat16).reshape(5, 4),
+            coords=torch.ones((5, 3), dtype=torch.float32) * 0.5,
+            scale_ids=torch.tensor([0, 0, 0, 1, 1], dtype=torch.long),
+            episode_ids=torch.zeros(5, dtype=torch.int32),
+            first_visible=torch.tensor([2, 2, 2, 9, 9], dtype=torch.long),
+        )
+        tiled = rlvr_trainer._tile_single_episode_vision(single, 4)
+        self.assertEqual(tuple(tiled.anchors.shape), (12, 4))
+        self.assertEqual(tiled.anchor_episode_ids.tolist(), [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3])
+        self.assertEqual(tiled.anchor_first_visible.tolist(), [2, 2, 9] * 4)
+        self.assertEqual(tuple(tiled.slots.shape), (20, 4))
+        self.assertEqual(tiled.episode_ids.tolist(), [0] * 5 + [1] * 5 + [2] * 5 + [3] * 5)
+        self.assertEqual(tiled.first_visible.tolist(), [2, 2, 2, 9, 9] * 4)
+
+    def test_closed_loop_staircase_curriculum_cooldown_fallback_and_state_roundtrip(self) -> None:
+        from src.omni_curriculum import StaircaseCurriculumSampler
+
+        rows = [
+            {"task_id": "math_t1_dead", "domain": "math", "difficulty_tier": 1, "prompt": "p1"},
+            {"task_id": "math_t1_trivial", "domain": "math", "difficulty_tier": 1, "prompt": "p2"},
+            {"task_id": "math_t1_comp_a", "domain": "math", "difficulty_tier": 1, "prompt": "p3"},
+            {"task_id": "math_t1_comp_b", "domain": "math", "difficulty_tier": 1, "prompt": "p4"},
+            {"task_id": "code_t1_dead", "domain": "code_test", "difficulty_tier": 1, "prompt": "p5"},
+            {"task_id": "code_t1_comp", "domain": "code_test", "difficulty_tier": 1, "prompt": "p6"},
+            {"task_id": "math_t2_next", "domain": "math", "difficulty_tier": 2, "prompt": "p7"},
+            {"task_id": "code_t3_hard", "domain": "code_test", "difficulty_tier": 3, "prompt": "p8"},
+        ]
+        sampler = StaircaseCurriculumSampler(rows, max_updates=1000, seed=1234, mode="staircase")
+        self.assertEqual(sampler.unlocked_tiers, {1})
+
+        # Repeated 0%-pass outcomes trigger exponential cooldown (+40 at streak=2, +80 at streak=3, +160 at streak=4)
+        sampler.record_outcome("math", 1, [0.0, 0.0, 0.0, 0.0], task_id="math_t1_dead", step=5)
+        self.assertEqual(sampler.task_stats["math_t1_dead"]["zero_streak"], 1)
+        self.assertEqual(sampler.task_stats["math_t1_dead"]["cooldown_until_step"], 0)
+
+        sampler.record_outcome("math", 1, [0.0, 0.0, 0.0, 0.0], task_id="math_t1_dead", step=10)
+        self.assertEqual(sampler.task_stats["math_t1_dead"]["zero_streak"], 2)
+        self.assertEqual(sampler.task_stats["math_t1_dead"]["cooldown_until_step"], 50)
+
+        sampler.record_outcome("math", 1, [0.0, 0.0, 0.0, 0.0], task_id="math_t1_dead", step=12)
+        self.assertEqual(sampler.task_stats["math_t1_dead"]["zero_streak"], 3)
+        self.assertEqual(sampler.task_stats["math_t1_dead"]["cooldown_until_step"], 92)
+
+        sampler.record_outcome("math", 1, [0.0, 0.0, 0.0, 0.0], task_id="math_t1_dead", step=15)
+        self.assertEqual(sampler.task_stats["math_t1_dead"]["zero_streak"], 4)
+        self.assertEqual(sampler.task_stats["math_t1_dead"]["cooldown_until_step"], 175)
+
+        sampler.record_outcome("code_test", 1, [0.0, 0.0, 0.0, 0.0], task_id="code_t1_dead", step=15)
+        sampler.record_outcome("code_test", 1, [0.0, 0.0, 0.0, 0.0], task_id="code_t1_dead", step=16)
+        self.assertEqual(sampler.task_stats["code_t1_dead"]["cooldown_until_step"], 56)
+
+        # Repeated 100%-pass outcomes also trigger exponential cooldown (`full_streak >= 2`)
+        sampler.record_outcome("math", 1, [1.0, 1.0, 1.0, 1.0], task_id="math_t1_trivial", step=17)
+        sampler.record_outcome("math", 1, [1.0, 1.0, 1.0, 1.0], task_id="math_t1_trivial", step=18)
+        self.assertEqual(sampler.task_stats["math_t1_trivial"]["full_streak"], 2)
+        self.assertEqual(sampler.task_stats["math_t1_trivial"]["cooldown_until_step"], 58)
+
+        # Competence-zone tasks (mixed rewards -> pass_ema ~ 0.5, zero_streak=0, full_streak=0) stay active
+        sampler.record_outcome("math", 1, [1.0, 0.0, 1.0, 0.0], task_id="math_t1_comp_a", step=19)
+        sampler.record_outcome("math", 1, [0.0, 1.0, 1.0, 0.0], task_id="math_t1_comp_b", step=20)
+        sampler.record_outcome("code_test", 1, [1.0, 0.0, 0.0, 1.0], task_id="code_t1_comp", step=21)
+        self.assertEqual(sampler.task_stats["math_t1_comp_a"]["cooldown_until_step"], 0)
+        self.assertEqual(sampler.task_stats["math_t1_comp_b"]["cooldown_until_step"], 0)
+        self.assertEqual(sampler.task_stats["code_t1_comp"]["cooldown_until_step"], 0)
+
+        # Drawing 2 tasks from ("math", 1) skips both cooled-down tasks and selects the 2 competence tasks
+        sampler.update_step(21)
+        picked_math: set[str] = set()
+        for _ in range(2):
+            _, tid = sampler._draw_from_pool("math", 1, picked_math)
+            picked_math.add(tid)
+        self.assertEqual(picked_math, {"math_t1_comp_a", "math_t1_comp_b"})
+
+        # Competence fallback strictly returns the 3 active competence-zone tasks
+        fallback = sampler.sample_competence_fallback(3, step=21)
+        self.assertEqual(
+            {t["task_id"] for t in fallback},
+            {"math_t1_comp_a", "math_t1_comp_b", "code_t1_comp"},
+        )
+
+        # JSON-safe state_dict / load_state_dict round-trip preserves exact stats, unlocked tiers & RNG draws
+        payload = json.loads(json.dumps(sampler.state_dict()))
+        restored = StaircaseCurriculumSampler(rows, max_updates=1000, seed=9999, mode="staircase")
+        restored.load_state_dict(payload)
+        self.assertEqual(restored.unlocked_tiers, sampler.unlocked_tiers)
+        self.assertEqual(restored.task_stats, sampler.task_stats)
+        self.assertEqual(restored.tier_pass_ema, sampler.tier_pass_ema)
+        self.assertEqual(restored.domain_tier_pass_ema, sampler.domain_tier_pass_ema)
+
+        next_orig = [t["task_id"] for t in sampler.sample_batch(4, step=22)]
+        next_rest = [t["task_id"] for t in restored.sample_batch(4, step=22)]
+        self.assertEqual(next_orig, next_rest)
 
 
 if __name__ == "__main__":

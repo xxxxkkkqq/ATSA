@@ -50,6 +50,30 @@ class TalkerBlock(nn.Module):
         gate, up = self.gate_up(self.norm2(x)).chunk(2, dim=-1)
         return x + self.down(F.silu(gate) * up)
 
+    def forward_step(
+        self,
+        x_t: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        pos: int,
+    ) -> torch.Tensor:
+        """Single-frame KV-cached causal step. `x_t`: `[B, 1, 768]`, caches: `[B, T_max, 2, 96]`."""
+        bsz = x_t.shape[0]
+        h = self.norm1(x_t)
+        q = self.q_proj(h).reshape(bsz, 1, 8, 96).transpose(1, 2)  # [B, 8, 1, 96]
+        k = self.k_proj(h).reshape(bsz, 2, 96)
+        v = self.v_proj(h).reshape(bsz, 2, 96)
+        k_cache[:, pos] = k
+        v_cache[:, pos] = v
+        k_seq = k_cache[:, : pos + 1].permute(0, 2, 1, 3).repeat_interleave(4, dim=1)
+        v_seq = v_cache[:, : pos + 1].permute(0, 2, 1, 3).repeat_interleave(4, dim=1)
+        attn = F.scaled_dot_product_attention(
+            q, k_seq, v_seq, dropout_p=0.0, is_causal=False
+        ).transpose(1, 2).reshape(bsz, 1, 768)
+        x_t = x_t + self.o_proj(attn)
+        gate, up = self.gate_up(self.norm2(x_t)).chunk(2, dim=-1)
+        return x_t + self.down(F.silu(gate) * up)
+
 
 class SpeechTalker(nn.Module):
     """Causal Talker conditioned on detached Thinker Sweep-2 hidden states predicting 8 Mimi RVQ books."""
@@ -140,14 +164,18 @@ class SpeechTalker(nn.Module):
             x = blk(x, cu_seqlens, max_seqlen)
         h = self.norm(x)
 
-        total_loss = h.new_zeros((), dtype=torch.float32)
+        depth_states = [h]
         depth_state = h
-        for b in range(RVQ_BOOKS):
-            logits = self.depth_mlp[b](depth_state).float()
-            total_loss = total_loss + F.cross_entropy(logits, target_codes[:, b])
-            if b + 1 < RVQ_BOOKS:
-                depth_state = depth_state + self.code_embeds[b](target_codes[:, b])
-        loss = total_loss / RVQ_BOOKS
+        for b in range(RVQ_BOOKS - 1):
+            depth_state = depth_state + self.code_embeds[b](target_codes[:, b])
+            depth_states.append(depth_state)
+        stacked_states = torch.stack(depth_states, dim=0)  # [8, F, 768]
+        stacked_weights = torch.stack([head.weight for head in self.depth_mlp], dim=0)  # [8, 2048, 768]
+        logits_all = torch.bmm(stacked_states, stacked_weights.transpose(1, 2))  # [8, F, 2048]
+        loss = F.cross_entropy(
+            logits_all.reshape(-1, RVQ_VOCAB).float(),
+            target_codes.transpose(0, 1).reshape(-1),
+        )
         if not bool(torch.isfinite(loss)):
             raise FloatingPointError("SpeechTalker loss is non-finite")
         return loss

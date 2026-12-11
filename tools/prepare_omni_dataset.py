@@ -61,10 +61,6 @@ def render_turn(role: str, content: str) -> str:
     return f"{IM_START}{role}\n{content}{IM_END}\n"
 
 
-def render_conversation(messages: Iterable[tuple[str, str]]) -> str:
-    return "".join(render_turn(role, content) for role, content in messages)
-
-
 def prediction_mask(length: int, ranges: Iterable[tuple[int, int]]) -> tuple[bool, ...]:
     if length < 2:
         raise ValueError("an episode requires at least two serialized tokens")

@@ -1,0 +1,337 @@
+# Copyright 2026 Keqin Xie
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU-only reward integrity regressions; no model, trainer, torch or CUDA."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from src import rlvr_python_grader as grader
+from src import rlvr_verifiers as verifiers
+from src.agentic_rl import _verify_python_submission_isolated, score_agentic_episode
+
+
+ROOT = Path(__file__).resolve().parents[1]
+STATEMENT = "import Init\ntheorem add_zero_right_nat (n : Nat) : n + 0 = n :="
+VALID = STATEMENT + " by\n  rfl"
+
+
+def fenced(code: str, language: str = "lean4") -> str:
+    return f"```{language}\n{code}\n```"
+
+
+class PythonRewardIntegrityTests(unittest.TestCase):
+    def check_both(self, solution: str, tests: str, expected: bool, timeout: float = 1.5) -> None:
+        payload = fenced(solution, "python")
+        self.assertEqual(
+            verifiers.verify_python_unit_tests(payload, tests, python_bin=sys.executable, timeout_seconds=timeout),
+            float(expected),
+        )
+        self.assertEqual(
+            _verify_python_submission_isolated(payload, tests, python_bin=sys.executable, timeout_seconds=timeout),
+            expected,
+        )
+
+    def test_normal_functions_assertions_and_exceptions(self) -> None:
+        for solution, tests, expected in (
+            ("def add(a, b): return a+b", "assert add(3, 4) == 7\nassert add(-1, 5) == 4", True),
+            ("def add(a, b): return a-b", "assert add(3, 4) == 7", False),
+            ("def add(a, b): raise ValueError('bad')", "assert add(3, 4) == 7", False),
+            ("pass", "assert False", False),
+            ("pass", "raise RuntimeError('test failed')", False),
+            ("this is not python!", "assert True", False),
+        ):
+            with self.subTest(solution=solution, tests=tests):
+                self.check_both(solution, tests, expected)
+
+    def test_early_exit_and_fake_stdout_never_skip_tests(self) -> None:
+        for solution in (
+            "raise SystemExit(0)",
+            "import sys\nsys.exit(0)",
+            "import os\nos._exit(0)",
+            "print('1\\nPASS\\nOK\\nSUCCESS\\n\\x01')\nraise SystemExit(0)",
+            "print('1\\nPASS\\nOK\\nSUCCESS\\n\\x01')",
+            # Source concatenation would let a trailing escape alter the test.
+            "# trailing comment \\",
+        ):
+            with self.subTest(solution=solution):
+                self.check_both(solution, "assert False", False)
+        self.check_both("def solve(): raise SystemExit(0)", "solve()\nassert False", False)
+        self.check_both("def solve():\n import os\n os._exit(0)", "solve()\nassert False", False)
+        self.check_both("pass", "raise SystemExit(0)", False)
+        self.check_both("pass", "import os\nos._exit(0)", False)
+
+    def test_tests_really_execute_in_main_namespace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "tests_ran"
+            tests = (
+                "if __name__ == '__main__':\n"
+                "    assert solve(2) == 4\n"
+                f"    open({str(marker)!r}, 'w').write('yes')\n"
+                "else:\n    assert False\n"
+            )
+            self.check_both("__name__ = 'skip'\ndef solve(x): return x*2", tests, True)
+            self.assertEqual(marker.read_text(), "yes")
+
+    def test_unittest_style_suite_and_isolated_flags(self) -> None:
+        tests = (
+            "import unittest\n"
+            "class Checks(unittest.TestCase):\n"
+            " def test_solve(self): self.assertEqual(solve(2), 4)\n"
+            "res = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(Checks))\n"
+            "assert res.wasSuccessful() and res.testsRun == 1\n"
+        )
+        self.check_both("def solve(x): return 2*x", tests, True)
+        self.check_both("def solve(x): return x", tests, False)
+        self.check_both(
+            "import sys\ndef solve(): return sys.flags.isolated == 1 and sys.dont_write_bytecode",
+            "assert solve()", True,
+        )
+
+    def test_timeout_reaps_child_and_recovers(self) -> None:
+        processes = []
+        popen = subprocess.Popen
+
+        def capture(*args, **kwargs):
+            proc = popen(*args, **kwargs)
+            processes.append(proc)
+            return proc
+
+        started = time.monotonic()
+        with patch.object(grader.subprocess, "Popen", side_effect=capture):
+            self.check_both("while True: pass", "assert True", False, timeout=0.25)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(len(processes), 2)
+        self.assertTrue(all(proc.returncode is not None and proc.returncode != 0 for proc in processes))
+        self.check_both("def solve(): return 42", "assert solve() == 42", True)
+        self.check_both("def solve():\n import time\n time.sleep(10)", "solve()", False, timeout=0.2)
+
+    def test_protocol_requires_completion_not_returncode_or_stdout(self) -> None:
+        for stdout in ("1", "SUCCESS", "\x01"):
+            with patch.object(grader.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout)):
+                self.assertFalse(grader.grade_python_solution("pass", "assert False"))
+        with patch.object(grader.subprocess, "run", side_effect=OSError("not executable")):
+            self.assertFalse(grader.grade_python_solution("pass", "assert True"))
+        for timeout in (0, -1, float("inf"), float("nan")):
+            self.assertFalse(grader.grade_python_solution("pass", "assert True", timeout_seconds=timeout))
+
+    def test_real_dispatch_and_agentic_reward_paths(self) -> None:
+        tests = "assert solve(2) == 4"
+        good = fenced("def solve(x): return 2*x", "python")
+        self.assertEqual(verifiers.score_verifiable_task({"verifier": "code_test", "test_code": tests}, good), 1.0)
+        self.assertEqual(score_agentic_episode(
+            submitted_answers=[good], num_searches=1, assistant_turns=[good],
+            verifier="code_test", test_code=tests,
+        ), 0.98)
+        for attack in ("raise SystemExit(0)", "import os\nos._exit(0)"):
+            self.assertEqual(verifiers.score_verifiable_task({"verifier": "code_test", "test_code": "assert False"}, attack), 0.0)
+            self.assertEqual(score_agentic_episode(
+                submitted_answers=[attack], num_searches=0, assistant_turns=[attack],
+                verifier="code_test", test_code="assert False",
+            ), 0.0)
+
+
+class LeanRewardIntegrityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Actual compilation uses only Init: never launch a 6 GiB Mathlib LSP.
+        self.path_patch = patch.object(verifiers, "_resolve_mathlib_lean_path", return_value=None)
+        self.path_patch.start()
+        self.addCleanup(self.path_patch.stop)
+        self.lsp_patch = patch.object(verifiers, "_get_lean_lsp_worker", side_effect=AssertionError("no LSP in CPU tests"))
+        self.lsp_patch.start()
+        self.addCleanup(self.lsp_patch.stop)
+        if not (verifiers.DEFAULT_LEAN_BIN.is_file() or verifiers.FALLBACK_LEAN_BIN.is_file()):
+            self.skipTest("Lean 4 not installed")
+
+    def score(self, code: str, statement: str = STATEMENT) -> float:
+        return verifiers.score_verifiable_task(
+            {"verifier": "lean4", "statement": statement, "required_header": "add_zero_right_nat"}, fenced(code),
+        )
+
+    def test_valid_full_code_and_wrong_proof(self) -> None:
+        self.assertEqual(self.score(VALID), 1.0)
+        self.assertEqual(self.score(STATEMENT + " by\n  exact False.elim (by decide)"), 0.0)
+
+    def test_target_replacement_rename_and_comment_spoofs(self) -> None:
+        for code in (
+            "import Init\ntheorem add_zero_right_nat : True := by trivial",
+            "import Init\ntheorem other (n : Nat) : n + 0 = n := by rfl",
+            "import Init\n-- add_zero_right_nat\ntheorem other : True := by trivial",
+            f"import Init\n/- {STATEMENT} /- nested -/ -/\ntheorem other : True := by trivial",
+            'import Init\ndef label := "add_zero_right_nat"\ntheorem other : True := by trivial',
+            VALID + "\n#exit",
+            STATEMENT + " by\n  rfl\n  )\n#exit\n(",
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(self.score(code), 0.0)
+
+    def test_placeholder_axiom_and_unsafe_elaboration_rejected(self) -> None:
+        for proof in ("by sorry", "by admit", "by exact sorryAx _ true", "by exact «sorryAx» _ true", "by\n  run_tac pure ()\n  rfl"):
+            with self.subTest(proof=proof):
+                self.assertEqual(self.score(STATEMENT + " " + proof), 0.0)
+        self.assertEqual(self.score("import Init\naxiom cheat : False\n" + VALID.removeprefix("import Init\n")), 0.0)
+
+    def test_multiline_binders_defaults_comments_and_literal_symbols(self) -> None:
+        statement = (
+            "import Init\n"
+            "theorem add_zero_right_nat\n"
+            "    (n : Nat := 0)\n"
+            '    (s : String := r#"-- sorry /- admit -/ )"#)\n'
+            "    (c : Char := ')')\n"
+            "    (h : n = n)\n"
+            "    : n + 0 = n :="
+        )
+        code = statement.replace("(n : Nat := 0)", "(n /- outer /- nested -/ -/ : Nat := 0)")
+        code += '\n by\n  -- sorry and admit are comments, not proof terms\n  let label := "sorry /- admit -/ )"\n  rfl'
+        self.assertEqual(self.score(code, statement), 1.0)
+        self.assertFalse(verifiers.has_lean_sorry_or_admit(code))
+        self.assertTrue(verifiers.has_lean_sorry_or_admit("/- comment -/ sorry"))
+        self.assertTrue(verifiers.has_lean_sorry_or_admit('let s := "--"; sorry'))
+        self.assertTrue(verifiers.has_lean_sorry_or_admit("/- unterminated"))
+
+    def test_standard_prelude_preserves_multiline_comments_and_strings(self) -> None:
+        literal = 'def label : String := "first\nimport Mathlib\nset_option maxHeartbeats 0\nlast"'
+        comment = "/- outer\nimport Std\n/- inner -/\n-/"
+        code = f"{comment}\nimport Mathlib /- trailing\ncomment -/\n{literal}\n"
+        body, compatible = verifiers._strip_standard_lean_prelude(code)
+        self.assertTrue(compatible)
+        self.assertIn(literal, body)
+        self.assertIn(comment, body)
+        self.assertIn("/- trailing\ncomment -/", body)
+        self.assertNotIn("import Mathlib /- trailing", body)
+        self.assertEqual(verifiers._strip_standard_lean_prelude("import Init\n" + literal)[1], False)
+
+    def test_prompt_fallback_and_name_only_fail_closed(self) -> None:
+        task = {"verifier": "lean4", "required_header": "add_zero_right_nat", "prompt": "Prove this:\n" + fenced(STATEMENT + " by sorry")}
+        self.assertEqual(verifiers.score_verifiable_task(task, fenced(VALID)), 1.0)
+        self.assertEqual(verifiers.score_verifiable_task(task, fenced("theorem add_zero_right_nat : True := by trivial")), 0.0)
+        self.assertEqual(verifiers.verify_lean4_proof(fenced(VALID), required_header="add_zero_right_nat"), 0.0)
+        self.assertEqual(verifiers.verify_lean4_proof(fenced(VALID)), 0.0)
+        self.assertEqual(verifiers.score_verifiable_task({**task, "statement": "missing"}, fenced(VALID)), 0.0)
+
+    def test_verina_full_header_context_and_namespaces(self) -> None:
+        header = (
+            "import Init\nnamespace Demo\n"
+            "def doubleNat (n : Nat) : Nat := n + n\n"
+            "def post (n res : Nat) : Prop := res = n + n\n"
+            "theorem doubleNat_spec (n : Nat) : post n (doubleNat n) := by"
+        )
+        code = header + "\n  rfl\nend Demo"
+        self.assertEqual(verifiers.verify_lean4_proof(fenced(code), required_header=header), 1.0)
+        forged = code.replace("n + n\ndef post", "0\ndef post").replace(": post n (doubleNat n)", ": True").replace("  rfl", "  trivial")
+        self.assertEqual(verifiers.verify_lean4_proof(fenced(forged), required_header=header), 0.0)
+        # Keep the exact theorem text but weaken BOTH definitions it references.
+        self.assertEqual(verifiers.verify_lean4_proof(fenced(code.replace("n + n", "0")), required_header=header), 0.0)
+
+    def test_mathlib_protocol_keeps_trusted_goal_not_forged_candidate(self) -> None:
+        statement = "import Mathlib\nopen BigOperators Real Nat Topology Rat\n" + STATEMENT.removeprefix("import Init\n")
+        valid = statement + " by\n  rfl"
+        with (
+            patch.object(verifiers, "_resolve_mathlib_lean_path", return_value="/mock/mathlib"),
+            patch.object(verifiers, "_get_lean_lsp_worker") as worker,
+        ):
+            worker.return_value.check_body.return_value = 1.0
+            self.assertEqual(verifiers.verify_lean4_proof(fenced(valid), statement=statement), 1.0)
+            body = worker.return_value.check_body.call_args.args[0]
+            self.assertIn("(n : Nat) : n + 0 = n :=", body)
+            self.assertIn("open BigOperators Real Nat Topology Rat", body)
+            worker.reset_mock()
+            self.assertEqual(verifiers.verify_lean4_proof(fenced("theorem add_zero_right_nat : True := by trivial"), statement=statement), 0.0)
+            worker.assert_not_called()
+
+    def test_let_in_theorem_type_open_context_and_legacy_def_header(self) -> None:
+        let_stmt = "import Init\ntheorem let_in_type (n : Nat) :\n  let m := n + 0\n  m = n :="
+        let_valid = let_stmt + " by\n  rfl"
+        self.assertEqual(verifiers.verify_lean4_proof(fenced(let_valid), statement=let_stmt), 1.0)
+        self.assertEqual(
+            verifiers.verify_lean4_proof(fenced("import Init\ntheorem let_in_type : True := by trivial"), statement=let_stmt),
+            0.0,
+        )
+
+        # Extra `open` namespaces in trusted prelude are kept in compiled header even if answer omits them.
+        open_stmt = "import Init\nopen Nat\ntheorem add_zero_right_nat (n : Nat) : n + 0 = n :="
+        open_ans = "import Init\ntheorem add_zero_right_nat (n : Nat) : n + 0 = n := by\n  rfl"
+        self.assertEqual(verifiers.verify_lean4_proof(fenced(open_ans), statement=open_stmt), 1.0)
+
+        # Legacy prompt-only tasks where `required_header` captured a preceding `def` or glued `(`.
+        legacy_prompt = (
+            "Complete the Lean 4 proof:\n"
+            + fenced(
+                "import Init\n"
+                "def helper (n : Nat) : Nat := n + 0\n"
+                "theorem helper_id (n : Nat) : helper n = n := by sorry"
+            )
+        )
+        legacy_ans = fenced(
+            "import Init\n"
+            "def helper (n : Nat) : Nat := n + 0\n"
+            "theorem helper_id (n : Nat) : helper n = n := by\n  rfl"
+        )
+        legacy_forged = fenced(
+            "import Init\n"
+            "def helper (n : Nat) : Nat := n + 0\n"
+            "theorem helper_id : True := by\n  trivial"
+        )
+        for bad_hdr in ("helper", "helper_id(n"):
+            task = {"verifier": "lean4", "required_header": bad_hdr, "prompt": legacy_prompt}
+            self.assertEqual(verifiers.score_verifiable_task(task, legacy_ans), 1.0)
+            self.assertEqual(verifiers.score_verifiable_task(task, legacy_forged), 0.0)
+
+
+class PreparationIntegrityTests(unittest.TestCase):
+    def test_preparation_saves_statement_and_self_checks_real_adversaries(self) -> None:
+        # Load ONLY owned preparation functions: no dataset reads or heavy model
+        # imports. Their verifier calls and the Init compilations are real.
+        import random
+        from types import SimpleNamespace
+        from typing import Any
+
+        path = ROOT / "stages/stage4_rl/prepare_4a_rlvr_tasks.py"
+        tree = ast.parse(path.read_text())
+        names = {"extract_lean4_tasks", "self_verify_task_batch", "self_verify_all_tasks"}
+        functions = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names], type_ignores=[])
+        prompt = "import Init\ntheorem prepared (n : Nat) : n = n := by sorry"
+        answer = "import Init\ntheorem prepared (n : Nat) : n = n := by rfl"
+        row = {"messages": [{"content": fenced(prompt)}, {"content": fenced(answer)}]}
+        batch = SimpleNamespace(to_pylist=lambda: [row])
+        parquet = SimpleNamespace(iter_batches=lambda **kwargs: [batch])
+        from concurrent.futures import ThreadPoolExecutor
+
+        namespace = {
+            "Path": Path, "Any": Any, "random": random, "re": __import__("re"),
+            "pq": SimpleNamespace(ParquetFile=lambda path: parquet),
+            "has_lean_sorry_or_admit": verifiers.has_lean_sorry_or_admit,
+            "extract_lean4_statement": verifiers.extract_lean4_statement,
+            "score_verifiable_task": verifiers.score_verifiable_task,
+            "ThreadPoolExecutor": ThreadPoolExecutor, "time": time, "sys": sys,
+        }
+        exec(compile(functions, str(path), "exec", dont_inherit=True), namespace)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "goedel-lean4-v2"
+            source.mkdir()
+            (source / "sample.parquet").touch()
+            tasks = namespace["extract_lean4_tasks"](Path(tmp), set())
+        self.assertEqual(len(tasks), 1)
+        task = tasks[0]
+        self.assertIn("(n : Nat) : n = n :=", task["statement"])
+        self.assertEqual(len(task["negative_responses"]), 3)
+        # Extraction wraps Mathlib around the reference; replace just that test
+        # fixture with Init so no real Mathlib process can be launched.
+        task["reference_solution"] = fenced(answer)
+        with patch.object(verifiers, "_resolve_mathlib_lean_path", return_value=None):
+            self.assertTrue(namespace["self_verify_task_batch"](task, sys.executable))
+            self.assertEqual(namespace["self_verify_all_tasks"]([task], num_workers=1), [task])
+        bad = dict(task, reference_solution=fenced("import Init\ntheorem prepared : True := by trivial"))
+        self.assertFalse(namespace["self_verify_task_batch"](bad, sys.executable))
+
+
+if __name__ == "__main__":
+    unittest.main()

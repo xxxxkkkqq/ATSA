@@ -92,7 +92,12 @@ class MotorReflexBlock(nn.Module):
         self.gate_up = nn.Linear(width, 4 * width, bias=False, dtype=torch.bfloat16)
         self.down = nn.Linear(2 * width, width, bias=False, dtype=torch.bfloat16)
 
-    def forward(self, x: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        context: torch.Tensor,
+        context_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         bsz, seqlen, _ = x.shape
         ctx_len = context.shape[1]
 
@@ -110,7 +115,10 @@ class MotorReflexBlock(nn.Module):
         kc, vc = self.kv_cross(c_norm).chunk(2, dim=-1)
         kc = kc.view(bsz, ctx_len, self.heads, self.head_dim).transpose(1, 2)
         vc = vc.view(bsz, ctx_len, self.heads, self.head_dim).transpose(1, 2)
-        attn_cross = F.scaled_dot_product_attention(qc, kc, vc, is_causal=False)
+        attn_mask = context_mask[:, None, None, :] if context_mask is not None else None
+        attn_cross = F.scaled_dot_product_attention(
+            qc, kc, vc, attn_mask=attn_mask, is_causal=False
+        )
         x = x + self.o_cross(attn_cross.transpose(1, 2).reshape(bsz, seqlen, self.width))
 
         gate, up = self.gate_up(self.norm_mlp(x)).chunk(2, dim=-1)
@@ -156,7 +164,9 @@ class ActionMotorHead(nn.Module):
         visual_tokens: torch.Tensor,
         *,
         target_box: torch.Tensor | None = None,
+        box_mask: torch.Tensor | None = None,
         prev_state: torch.Tensor | None = None,
+        visual_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Run single-pass action-chunk prediction.
 
@@ -164,7 +174,9 @@ class ActionMotorHead(nn.Module):
             intent_hidden: `[B, 1024]` detached BF16 System-2 latent intent vector.
             visual_tokens: `[B, M_vis, 1024]` BF16 spatial tokens from `VisualMerger`.
             target_box: optional `[B, 4]` normalized `[x1, y1, x2, y2]` grounding hint.
+            box_mask: optional `[B]` boolean mask indicating which rows have a valid `target_box`.
             prev_state: optional `[B, 2 + NUM_MOTOR_KEYS]` proprioceptive previous cursor/key state.
+            visual_mask: optional `[B, M_vis]` boolean mask (`True` for valid visual tokens).
         """
         if intent_hidden.ndim != 2 or visual_tokens.ndim != 3:
             raise ValueError("Expected intent_hidden [B, D] and visual_tokens [B, M, D]")
@@ -172,19 +184,47 @@ class ActionMotorHead(nn.Module):
         if visual_tokens.shape[0] != bsz:
             raise ValueError("Batch size mismatch between intent_hidden and visual_tokens")
 
+        resolved_box_mask: torch.Tensor | None = None
+        if target_box is not None and box_mask is not None:
+            if box_mask.shape != (bsz,):
+                raise ValueError("box_mask must have shape [B]")
+            resolved_box_mask = box_mask.to(dtype=torch.bool, device=intent_hidden.device)
+
         intent_tok = self.intent_proj(intent_hidden.to(torch.bfloat16)).unsqueeze(1)
         vis_toks = self.visual_proj(visual_tokens.to(torch.bfloat16))
         ctx_parts = [intent_tok, vis_toks]
         if target_box is not None:
-            ctx_parts.append(self.box_proj(target_box.to(torch.bfloat16)).unsqueeze(1))
+            box_in = target_box.to(torch.bfloat16)
+            if resolved_box_mask is not None:
+                box_in = torch.where(
+                    resolved_box_mask.unsqueeze(1), box_in, torch.zeros_like(box_in)
+                )
+            ctx_parts.append(self.box_proj(box_in).unsqueeze(1))
         context = torch.cat(ctx_parts, dim=1)
+
+        context_mask: torch.Tensor | None = None
+        if visual_mask is not None or resolved_box_mask is not None:
+            if visual_mask is not None and visual_mask.shape != visual_tokens.shape[:2]:
+                raise ValueError("visual_mask must match visual_tokens[:2] shape [B, M_vis]")
+            ones_1 = torch.ones((bsz, 1), dtype=torch.bool, device=intent_hidden.device)
+            v_mask = (
+                visual_mask.to(dtype=torch.bool, device=intent_hidden.device)
+                if visual_mask is not None
+                else torch.ones(visual_tokens.shape[:2], dtype=torch.bool, device=intent_hidden.device)
+            )
+            mask_parts = [ones_1, v_mask]
+            if target_box is not None:
+                mask_parts.append(
+                    resolved_box_mask.unsqueeze(1) if resolved_box_mask is not None else ones_1
+                )
+            context_mask = torch.cat(mask_parts, dim=1)
 
         x = self.step_queries.unsqueeze(0).expand(bsz, self.horizon, self.width)
         if prev_state is not None:
             x = x + self.prev_action_proj(prev_state.to(torch.bfloat16)).unsqueeze(1)
 
         for blk in self.blocks:
-            x = blk(x, context)
+            x = blk(x, context, context_mask=context_mask)
         h = self.final_norm(x)
 
         return {
@@ -203,14 +243,18 @@ class ActionMotorHead(nn.Module):
         target_keys: torch.Tensor,
         target_burst: torch.Tensor,
         target_box: torch.Tensor | None = None,
+        box_mask: torch.Tensor | None = None,
         prev_state: torch.Tensor | None = None,
+        visual_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """FP32 behavioral-cloning loss over cursor trajectory, key chords, and TextBurst gate."""
         out = self.forward(
             intent_hidden.detach(),
             visual_tokens.detach(),
             target_box=target_box,
+            box_mask=box_mask,
             prev_state=prev_state,
+            visual_mask=visual_mask,
         )
         dx_bins = mulaw_quantize_delta(target_dx_dy[..., 0])
         dy_bins = mulaw_quantize_delta(target_dx_dy[..., 1])
@@ -240,14 +284,18 @@ class ActionMotorHead(nn.Module):
         visual_tokens: torch.Tensor,
         *,
         target_box: torch.Tensor | None = None,
+        box_mask: torch.Tensor | None = None,
         prev_state: torch.Tensor | None = None,
+        visual_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Decode deterministic low-latency action chunk for closed-loop execution."""
         out = self.forward(
             intent_hidden,
             visual_tokens,
             target_box=target_box,
+            box_mask=box_mask,
             prev_state=prev_state,
+            visual_mask=visual_mask,
         )
         dx = mulaw_dequantize_delta(out["dx_logits"].argmax(dim=-1))
         dy = mulaw_dequantize_delta(out["dy_logits"].argmax(dim=-1))

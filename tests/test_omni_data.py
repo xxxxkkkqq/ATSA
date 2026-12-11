@@ -22,7 +22,7 @@ from tools.prepare_omni_dataset import (
     EncodedEpisode,
     write_packed_dataset,
 )
-from tools.train_omni_modal import append_progress
+from src.phase_trainer_common import append_progress
 
 
 class OmniDataHostTest(unittest.TestCase):
@@ -36,7 +36,7 @@ class OmniDataHostTest(unittest.TestCase):
     def test_append_progress_rotates_when_exceeding_max_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "progress.jsonl"
-            from tools import train_omni_modal as trainer
+            from src import phase_trainer_common as trainer
 
             orig_cap = trainer.MAX_LOG_BYTES
             try:
@@ -177,10 +177,10 @@ class OmniDataCudaTest(unittest.TestCase):
             finally:
                 ds.close()
 
-            # Run 2 real Phase 1 training steps end-to-end on CUDA
+            # Run 2 real Stage 1 perception training steps end-to-end on CUDA
             train_cmd = [
                 sys.executable,
-                "tools/train_omni_modal.py",
+                "stages/stage1_perception/train_stage1_perception.py",
                 "--phase",
                 "1",
                 "--mode",

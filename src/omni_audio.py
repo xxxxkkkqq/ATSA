@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from transformers import WhisperModel
 
 from src.omni_vision import SensoryOutput
@@ -26,6 +27,14 @@ class AudioMerger(nn.Module):
         self.fc1 = nn.Linear(1536, 2048, bias=True, dtype=torch.bfloat16)
         self.fc2 = nn.Linear(2048, 1024, bias=True, dtype=torch.bfloat16)
 
+    def _forward_impl(self, hidden_50hz: torch.Tensor) -> torch.Tensor:
+        batch, frames, _ = hidden_50hz.shape
+        if frames % 2:
+            hidden_50hz = F.pad(hidden_50hz, (0, 0, 0, 1))
+            frames += 1
+        merged = self.norm(hidden_50hz).reshape(batch, frames // 2, 1536)
+        return self.fc2(F.gelu(self.fc1(merged)))
+
     def forward(self, hidden_50hz: torch.Tensor) -> torch.Tensor:
         if (
             hidden_50hz.ndim != 3
@@ -36,12 +45,11 @@ class AudioMerger(nn.Module):
             or hidden_50hz.device.type != "cuda"
         ):
             raise ValueError("audio features must be CUDA BF16 [batch, frames, 768]")
-        batch, frames, _ = hidden_50hz.shape
-        if frames % 2:
-            hidden_50hz = F.pad(hidden_50hz, (0, 0, 0, 1))
-            frames += 1
-        merged = self.norm(hidden_50hz).reshape(batch, frames // 2, 1536)
-        return self.fc2(F.gelu(self.fc1(merged)))
+        if torch.is_grad_enabled() and (
+            hidden_50hz.requires_grad or any(p.requires_grad for p in self.parameters())
+        ):
+            return checkpoint(self._forward_impl, hidden_50hz, use_reentrant=False)
+        return self._forward_impl(hidden_50hz)
 
 
 class OmniAudioBranch(nn.Module):
@@ -89,7 +97,11 @@ class OmniAudioBranch(nn.Module):
             encoded = self.encoder(mel_features).last_hidden_state
         if encoded.shape != (batch, 1500, 768):
             raise ValueError("local Whisper encoder returned an unsupported feature shape")
+        max_even_frames = max(2, ((max(valid_frames_50hz) + 1) // 2) * 2)
+        if max_even_frames < 1500:
+            encoded = encoded[:, :max_even_frames].contiguous()
         merged = self.merger(encoded)
+        del encoded
 
         anchors_out, anchor_episode_ids, anchor_first_visible = [], [], []
         slots_out, coords_out, scales_out, episode_out, visible_out = [], [], [], [], []

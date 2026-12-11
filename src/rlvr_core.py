@@ -17,6 +17,7 @@ Implements the four-pillar Phase 4 design (`docs/omni-modal-and-execution-plan.m
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 import math
 from typing import Any
 
@@ -93,11 +94,14 @@ def sharded_rloo_kl_loss(
     eps_high: float = 0.28,
     kl_beta: float = 0.03,
     shard_rows: int = CE_SHARD_ROWS,
+    token_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute `L_RLOO + kl_beta * D_KL^Schulman(pi_theta || pi_anchor)` over tied `lm_head` in chunks.
 
     Uses custom chunked backward over `shard_rows` (`512`) so peak logits memory is `512 * 248,320 * 4 B`
-    (`~485 MiB`) regardless of rollout batch token count.
+    (`~485 MiB`) regardless of rollout batch token count. Optional `token_weights` (`[tokens]` summing
+    to `1.0`) enables exact per-pack loss weighting when multiple rollout packs are merged into one
+    super-packed GPU pass.
     """
     require_cuda(hidden, "hidden states")
     require_cuda(targets, "targets")
@@ -112,12 +116,20 @@ def sharded_rloo_kl_loss(
         or token_advantages.shape != (n_rows,)
     ):
         raise ValueError("RLOO logprobs and advantages must have shape [tokens]")
+    if token_weights is not None and token_weights.shape != (n_rows,):
+        raise ValueError("token_weights must have shape [tokens]")
     if eps_low <= 0.0 or eps_high <= 0.0 or kl_beta < 0.0:
         raise ValueError("invalid RLOO clip or KL hyperparameters")
 
     old_lp = old_logprobs.detach().to(device=hidden.device, dtype=torch.float32)
     anc_lp = anchor_logprobs.detach().to(device=hidden.device, dtype=torch.float32)
     adv = token_advantages.detach().to(device=hidden.device, dtype=torch.float32)
+    wt = (
+        token_weights.detach().to(device=hidden.device, dtype=torch.float32)
+        if token_weights is not None
+        else None
+    )
+    inv_rows = 1.0 / float(n_rows)
     metrics_holder: dict[str, float] = {}
 
     def _chunk_surrogate(
@@ -127,6 +139,7 @@ def sharded_rloo_kl_loss(
         old_c: torch.Tensor,
         anc_c: torch.Tensor,
         adv_c: torch.Tensor,
+        wt_c: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         logits = F.linear(hc, wc).float()
         logp = -F.cross_entropy(logits, yc, reduction="none")
@@ -141,6 +154,13 @@ def sharded_rloo_kl_loss(
         log_ref_ratio = (anc_c - logp).clamp(-20.0, 20.0)
         kl_tok = torch.exp(log_ref_ratio) - log_ref_ratio - 1.0
         total_tok = surr + kl_beta * kl_tok
+        if wt_c is not None:
+            return (
+                (total_tok * wt_c).sum(),
+                (surr * wt_c).sum(),
+                (kl_tok * wt_c).sum(),
+                (is_clipped * wt_c).sum(),
+            )
         return total_tok.sum(), surr.sum(), kl_tok.sum(), is_clipped.sum()
 
     if torch.is_grad_enabled() and (hidden.requires_grad or weight.requires_grad):
@@ -149,10 +169,7 @@ def sharded_rloo_kl_loss(
             @staticmethod
             def forward(ctx, h_in: torch.Tensor, w_in: torch.Tensor):
                 ctx.save_for_backward(h_in, w_in)
-                tot_sum = torch.zeros((), dtype=torch.float32, device=h_in.device)
-                pol_sum = 0.0
-                kl_sum = 0.0
-                clip_sum = 0.0
+                acc = torch.zeros((4,), dtype=torch.float32, device=h_in.device)
                 with torch.no_grad():
                     for start in range(0, n_rows, shard_rows):
                         end = min(start + shard_rows, n_rows)
@@ -163,15 +180,18 @@ def sharded_rloo_kl_loss(
                             old_lp[start:end],
                             anc_lp[start:end],
                             adv[start:end],
+                            wt[start:end] if wt is not None else None,
                         )
-                        tot_sum.add_(t_s)
-                        pol_sum += float(p_s.item())
-                        kl_sum += float(k_s.item())
-                        clip_sum += float(c_s.item())
-                metrics_holder["policy_loss"] = pol_sum / n_rows
-                metrics_holder["kl_div"] = kl_sum / n_rows
-                metrics_holder["clip_frac"] = clip_sum / n_rows
-                return tot_sum / n_rows
+                        acc[0].add_(t_s)
+                        acc[1].add_(p_s)
+                        acc[2].add_(k_s)
+                        acc[3].add_(c_s)
+                norm = 1.0 if wt is not None else inv_rows
+                _, pol_v, kl_v, clip_v = (acc * norm).tolist()
+                metrics_holder["policy_loss"] = float(pol_v)
+                metrics_holder["kl_div"] = float(kl_v)
+                metrics_holder["clip_frac"] = float(clip_v)
+                return acc[0] * norm
 
             @staticmethod
             @once_differentiable
@@ -181,7 +201,7 @@ def sharded_rloo_kl_loss(
                 need_w = bool(ctx.needs_input_grad[1])
                 grad_h = torch.empty_like(h_in) if need_h else None
                 grad_w = torch.zeros_like(w_in) if need_w else None
-                scale = grad_out.float() / n_rows
+                scale = grad_out.float() if wt is not None else (grad_out.float() * inv_rows)
                 for start in range(0, n_rows, shard_rows):
                     end = min(start + shard_rows, n_rows)
                     hc = h_in[start:end].detach().requires_grad_(need_h)
@@ -194,6 +214,7 @@ def sharded_rloo_kl_loss(
                             old_lp[start:end],
                             anc_lp[start:end],
                             adv[start:end],
+                            wt[start:end] if wt is not None else None,
                         )
                         torch.autograd.backward(t_s, scale)
                     if grad_h is not None and hc.grad is not None:
@@ -207,9 +228,7 @@ def sharded_rloo_kl_loss(
         return loss, metrics_holder
 
     tot_parts: list[torch.Tensor] = []
-    pol_sum = 0.0
-    kl_sum = 0.0
-    clip_sum = 0.0
+    acc_eval = torch.zeros((3,), dtype=torch.float32, device=hidden.device)
     for start in range(0, n_rows, shard_rows):
         end = min(start + shard_rows, n_rows)
         t_s, p_s, k_s, c_s = _chunk_surrogate(
@@ -219,15 +238,18 @@ def sharded_rloo_kl_loss(
             old_lp[start:end],
             anc_lp[start:end],
             adv[start:end],
+            wt[start:end] if wt is not None else None,
         )
         tot_parts.append(t_s)
-        pol_sum += float(p_s.item())
-        kl_sum += float(k_s.item())
-        clip_sum += float(c_s.item())
-    return torch.stack(tot_parts).sum() / n_rows, {
-        "policy_loss": pol_sum / n_rows,
-        "kl_div": kl_sum / n_rows,
-        "clip_frac": clip_sum / n_rows,
+        acc_eval[0].add_(p_s.detach())
+        acc_eval[1].add_(k_s.detach())
+        acc_eval[2].add_(c_s.detach())
+    norm = 1.0 if wt is not None else inv_rows
+    pol_v, kl_v, clip_v = (acc_eval * norm).tolist()
+    return torch.stack(tot_parts).sum() * norm, {
+        "policy_loss": float(pol_v),
+        "kl_div": float(kl_v),
+        "clip_frac": float(clip_v),
     }
 
 
@@ -271,8 +293,127 @@ def slerp_tensor(
     return (direction * (target_norm / dir_norm)).to(dtype=v0.dtype)
 
 
+def _slerp_into_cuda_tiled(
+    dst_cpu: torch.Tensor,
+    v0_cpu: torch.Tensor,
+    v1_cpu: torch.Tensor,
+    t: float,
+    device: torch.device,
+    *,
+    dot_threshold: float = 0.9995,
+    tile_elems: int = 16_777_216,
+) -> None:
+    """Compute exact FP32 Slerp on CUDA in bounded VRAM tiles and write into `dst_cpu`."""
+    if not (0.0 <= t <= 1.0):
+        raise ValueError("slerp interpolation factor t must be in [0.0, 1.0]")
+    if t == 0.0:
+        dst_cpu.copy_(v0_cpu)
+        return
+    if t == 1.0:
+        dst_cpu.copy_(v1_cpu)
+        return
+
+    flat0 = v0_cpu.reshape(-1)
+    flat1 = v1_cpu.reshape(-1)
+    flat_dst = dst_cpu.reshape(-1)
+    n = flat0.numel()
+    if n == 0:
+        return
+
+    if n <= tile_elems:
+        a = flat0.to(device=device, dtype=torch.float32)
+        b = flat1.to(device=device, dtype=torch.float32)
+        stats = torch.empty((3,), dtype=torch.float32, device=device)
+        stats[0] = torch.dot(a, a)
+        stats[1] = torch.dot(b, b)
+        stats[2] = torch.dot(a, b)
+        sq_a, sq_b, ab = stats.cpu().tolist()
+        norm_a = math.sqrt(max(sq_a, 0.0))
+        norm_b = math.sqrt(max(sq_b, 0.0))
+        if norm_a < 1e-12 or norm_b < 1e-12:
+            out = torch.lerp(a, b, t).to(dtype=dst_cpu.dtype)
+        else:
+            dot = max(-1.0, min(1.0, ab / (norm_a * norm_b)))
+            if abs(dot) > dot_threshold:
+                out = torch.lerp(a, b, t).to(dtype=dst_cpu.dtype)
+            else:
+                theta_0 = math.acos(dot)
+                sin_theta_0 = math.sin(theta_0)
+                if abs(sin_theta_0) < 1e-8:
+                    out = torch.lerp(a, b, t).to(dtype=dst_cpu.dtype)
+                else:
+                    c0 = (math.sin((1.0 - t) * theta_0) / sin_theta_0) / norm_a
+                    c1 = (math.sin(t * theta_0) / sin_theta_0) / norm_b
+                    direction = a.mul(c0).add_(b, alpha=c1)
+                    target_norm = (1.0 - t) * norm_a + t * norm_b
+                    dir_norm = torch.linalg.vector_norm(direction).clamp_min(1e-12)
+                    out = direction.mul_(target_norm / dir_norm).to(dtype=dst_cpu.dtype)
+        flat_dst.copy_(out, non_blocking=False)
+        return
+
+    acc = torch.zeros((3,), dtype=torch.float64, device=device)
+    for start in range(0, n, tile_elems):
+        end = min(start + tile_elems, n)
+        a_c = flat0[start:end].to(device=device, dtype=torch.float32)
+        b_c = flat1[start:end].to(device=device, dtype=torch.float32)
+        acc[0].add_(torch.dot(a_c, a_c).double())
+        acc[1].add_(torch.dot(b_c, b_c).double())
+        acc[2].add_(torch.dot(a_c, b_c).double())
+    sq_a, sq_b, ab = acc.cpu().tolist()
+    norm_a = math.sqrt(max(sq_a, 0.0))
+    norm_b = math.sqrt(max(sq_b, 0.0))
+    use_lerp = norm_a < 1e-12 or norm_b < 1e-12
+    c0 = 1.0 - t
+    c1 = t
+    if not use_lerp:
+        dot = max(-1.0, min(1.0, ab / (norm_a * norm_b)))
+        if abs(dot) > dot_threshold:
+            use_lerp = True
+        else:
+            theta_0 = math.acos(dot)
+            sin_theta_0 = math.sin(theta_0)
+            if abs(sin_theta_0) < 1e-8:
+                use_lerp = True
+            else:
+                c0 = (math.sin((1.0 - t) * theta_0) / sin_theta_0) / norm_a
+                c1 = (math.sin(t * theta_0) / sin_theta_0) / norm_b
+
+    if use_lerp:
+        for start in range(0, n, tile_elems):
+            end = min(start + tile_elems, n)
+            a_c = flat0[start:end].to(device=device, dtype=torch.float32)
+            b_c = flat1[start:end].to(device=device, dtype=torch.float32)
+            flat_dst[start:end].copy_(torch.lerp(a_c, b_c, t).to(dtype=dst_cpu.dtype))
+        return
+
+    dir_sq = torch.zeros((), dtype=torch.float64, device=device)
+    for start in range(0, n, tile_elems):
+        end = min(start + tile_elems, n)
+        a_c = flat0[start:end].to(device=device, dtype=torch.float32)
+        b_c = flat1[start:end].to(device=device, dtype=torch.float32)
+        d_c = a_c.mul(c0).add_(b_c, alpha=c1)
+        dir_sq.add_(torch.dot(d_c, d_c).double())
+    dir_norm = max(math.sqrt(max(float(dir_sq.cpu().item()), 0.0)), 1e-12)
+    scale = ((1.0 - t) * norm_a + t * norm_b) / dir_norm
+    s0 = c0 * scale
+    s1 = c1 * scale
+    for start in range(0, n, tile_elems):
+        end = min(start + tile_elems, n)
+        a_c = flat0[start:end].to(device=device, dtype=torch.float32)
+        b_c = flat1[start:end].to(device=device, dtype=torch.float32)
+        out_c = a_c.mul(s0).add_(b_c, alpha=s1).to(dtype=dst_cpu.dtype)
+        flat_dst[start:end].copy_(out_c)
+
+
 class HostWARPAnchorBuffer:
-    """Zero-GPU-VRAM host shadow buffer holding `theta_init`, `theta_ema`, and `theta_anchor`."""
+    """Zero-GPU-VRAM host shadow buffer holding `theta_init`, `theta_ema`, and `theta_anchor`.
+
+    Backed by contiguous per-dtype 1D pinned host slabs so GPU<->host DMA swaps enqueue
+    on the active CUDA stream without intermediate host stalls and host FP32 EMA updates
+    run as cache-tiled SIMD slab operations rather than hundreds of Python tensor allocations.
+    """
+
+    _EMA_TILE_ELEMS = 16_777_216
 
     def __init__(
         self,
@@ -293,8 +434,15 @@ class HostWARPAnchorBuffer:
         self.ema_weights: dict[str, torch.Tensor] = {}
         self.anchor_weights: dict[str, torch.Tensor] = {}
         self._swap_scratch: dict[str, torch.Tensor] = {}
+        self._ema_staging: dict[str, torch.Tensor] = {}
+        self._ema_slabs: list[tuple[torch.dtype, torch.Tensor, torch.Tensor]] = []
+        self._ema_executor: ThreadPoolExecutor | None = None
+        self._ema_future: Future[None] | None = None
+        self._cuda_device: torch.device | None = None
 
         seen_ptrs: set[int] = set()
+        by_dtype: dict[torch.dtype, list[tuple[str, nn.Parameter]]] = {}
+        has_cuda = False
         with torch.no_grad():
             for name, param in model.named_parameters():
                 if not param.requires_grad:
@@ -304,50 +452,135 @@ class HostWARPAnchorBuffer:
                     continue
                 seen_ptrs.add(ptr)
                 self.param_names.append(name)
-                cpu_copy = param.detach().to(device="cpu", copy=True)
-                if pin_memory and param.device.type == "cuda":
-                    cpu_copy = cpu_copy.pin_memory()
-                self.init_weights[name] = cpu_copy
-                self.ema_weights[name] = cpu_copy.clone()
-                anchor_copy = cpu_copy.clone()
-                scratch_copy = cpu_copy.clone()
-                if pin_memory and param.device.type == "cuda":
-                    anchor_copy = anchor_copy.pin_memory()
-                    scratch_copy = scratch_copy.pin_memory()
-                self.anchor_weights[name] = anchor_copy
-                self._swap_scratch[name] = scratch_copy
+                by_dtype.setdefault(param.dtype, []).append((name, param))
+                if param.device.type == "cuda":
+                    has_cuda = True
+                    if self._cuda_device is None:
+                        self._cuda_device = param.device
 
-    @torch.no_grad()
-    def update_ema(self, model: nn.Module) -> None:
-        """Update host EMA shadow weights `theta_ema <- mu * theta_ema + (1 - mu) * theta`."""
-        param_map = dict(model.named_parameters())
+            use_pin = bool(pin_memory and has_cuda)
+            if has_cuda:
+                self._ema_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="warp-ema")
+            for dt, items in by_dtype.items():
+                total_elems = sum(p.numel() for _, p in items)
+                # Keep cold `theta_init` in pageable host RAM; reuse `scratch_slab` for async EMA
+                # staging (`wait_ema()` serializes access before `swap_in_anchor`), saving ~1.6 GiB RAM.
+                init_slab = torch.empty((total_elems,), dtype=dt, device="cpu", pin_memory=False)
+                anchor_slab = torch.empty((total_elems,), dtype=dt, device="cpu", pin_memory=use_pin)
+                scratch_slab = torch.empty((total_elems,), dtype=dt, device="cpu", pin_memory=use_pin)
+                staging_slab = scratch_slab
+                # Keep EMA shadow weights in FP32 so 1e-6 RL updates do not underflow in BF16.
+                ema_slab = torch.empty((total_elems,), dtype=torch.float32, device="cpu")
+                offset = 0
+                for name, param in items:
+                    n_el = param.numel()
+                    shape = tuple(param.shape)
+                    init_view = init_slab[offset : offset + n_el].view(shape)
+                    anchor_view = anchor_slab[offset : offset + n_el].view(shape)
+                    scratch_view = scratch_slab[offset : offset + n_el].view(shape)
+                    staging_view = staging_slab[offset : offset + n_el].view(shape)
+                    ema_view = ema_slab[offset : offset + n_el].view(shape)
+                    anchor_view.copy_(param.detach(), non_blocking=use_pin)
+                    self.init_weights[name] = init_view
+                    self.anchor_weights[name] = anchor_view
+                    self._swap_scratch[name] = scratch_view
+                    self._ema_staging[name] = staging_view
+                    self.ema_weights[name] = ema_view
+                    offset += n_el
+                self._ema_slabs.append((dt, staging_slab, ema_slab))
+
+            if use_pin and torch.cuda.is_available():
+                torch.cuda.synchronize()
+            for dt, items in by_dtype.items():
+                # Copy initialized anchor values directly into init, scratch, and FP32 EMA slabs.
+                for name, _ in items:
+                    anc_v = self.anchor_weights[name]
+                    self.init_weights[name].copy_(anc_v)
+                    self._swap_scratch[name].copy_(anc_v)
+                    self.ema_weights[name].copy_(anc_v)
+
+    def wait_ema(self) -> None:
+        """Wait for any in-flight asynchronous host EMA slab update to finish."""
+        fut = self._ema_future
+        if fut is not None:
+            self._ema_future = None
+            fut.result()
+
+    def close(self) -> None:
+        self.wait_ema()
+        if self._ema_executor is not None:
+            self._ema_executor.shutdown(wait=True)
+            self._ema_executor = None
+
+    def _run_ema_slabs(self, ready_event: Any | None = None) -> None:
+        if ready_event is not None:
+            ready_event.synchronize()
         mu = self.ema_decay
         one_minus_mu = 1.0 - mu
+        tile = self._EMA_TILE_ELEMS
+        with torch.no_grad():
+            for dt, staging_slab, ema_slab in self._ema_slabs:
+                ema_slab.mul_(mu)
+                if dt == torch.float32:
+                    ema_slab.add_(staging_slab, alpha=one_minus_mu)
+                else:
+                    n_total = staging_slab.numel()
+                    for start in range(0, n_total, tile):
+                        end = min(start + tile, n_total)
+                        ema_slab[start:end].add_(
+                            staging_slab[start:end].float(), alpha=one_minus_mu
+                        )
+
+    @torch.no_grad()
+    def update_ema(self, model: nn.Module, *, async_cpu: bool = True) -> None:
+        """Update host EMA shadow weights `theta_ema <- mu * theta_ema + (1 - mu) * theta`.
+
+        When `async_cpu=True` on CUDA, enqueues non-blocking GPU->pinned-host DMA copies and
+        runs the FP32 CPU slab EMA on a background thread overlapped with the next GPU rollout.
+        """
+        self.wait_ema()
+        param_map = dict(model.named_parameters())
+        need_sync = False
         for name in self.param_names:
-            p_cpu = param_map[name].detach().to(device="cpu", dtype=torch.float32)
-            ema = self.ema_weights[name]
-            blended = ema.float().mul_(mu).add_(p_cpu, alpha=one_minus_mu)
-            ema.copy_(blended.to(dtype=ema.dtype))
+            p = param_map[name].detach()
+            if p.device.type == "cuda":
+                self._ema_staging[name].copy_(p, non_blocking=True)
+                need_sync = True
+            else:
+                self._ema_staging[name].copy_(p)
+        if need_sync and async_cpu and self._ema_executor is not None and torch.cuda.is_available():
+            ev = torch.cuda.Event()
+            ev.record()
+            self._ema_future = self._ema_executor.submit(self._run_ema_slabs, ev)
+            return
+        if need_sync and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        self._run_ema_slabs(None)
 
     @torch.no_grad()
     def refresh_slerp_anchor(self, alpha: float | None = None) -> None:
-        """Refresh `theta_anchor <- slerp(theta_init, theta_ema, alpha)` in host RAM."""
+        """Refresh `theta_anchor <- slerp(theta_init, theta_ema, alpha)` using GPU tiles when available."""
+        self.wait_ema()
         t = self.slerp_alpha if alpha is None else float(alpha)
+        dev = self._cuda_device if (self._cuda_device is not None and torch.cuda.is_available()) else None
         for name in self.param_names:
             w_init = self.init_weights[name]
             w_ema = self.ema_weights[name]
-            self.anchor_weights[name].copy_(slerp_tensor(w_init, w_ema, t))
+            if dev is not None:
+                _slerp_into_cuda_tiled(self.anchor_weights[name], w_init, w_ema, t, dev)
+            else:
+                self.anchor_weights[name].copy_(slerp_tensor(w_init, w_ema, t))
 
     @torch.no_grad()
     def swap_in_anchor(self, model: nn.Module) -> None:
-        """Save live policy weights to pinned host scratch and copy `theta_anchor` onto GPU."""
+        """Save live policy weights to pinned host scratch and stream `theta_anchor` onto GPU."""
+        self.wait_ema()
         param_map = dict(model.named_parameters())
         for name in self.param_names:
             p = param_map[name]
-            self._swap_scratch[name].copy_(p.detach(), non_blocking=False)
-            p.copy_(self.anchor_weights[name].to(device=p.device, non_blocking=True))
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+            is_cuda = p.device.type == "cuda"
+            self._swap_scratch[name].copy_(p.detach(), non_blocking=is_cuda)
+            p.copy_(self.anchor_weights[name], non_blocking=is_cuda)
 
     @torch.no_grad()
     def restore_live_policy(self, model: nn.Module) -> None:
@@ -355,20 +588,28 @@ class HostWARPAnchorBuffer:
         param_map = dict(model.named_parameters())
         for name in self.param_names:
             p = param_map[name]
-            p.copy_(self._swap_scratch[name].to(device=p.device, non_blocking=True))
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+            p.copy_(self._swap_scratch[name], non_blocking=(p.device.type == "cuda"))
 
     @torch.no_grad()
     def apply_final_pareto_slerp(self, model: nn.Module, alpha: float = 0.75) -> None:
         """Write Pareto-optimal `slerp(theta_init, theta_ema, alpha)` into `model` at end of RL."""
+        self.wait_ema()
         param_map = dict(model.named_parameters())
+        dev = self._cuda_device if (self._cuda_device is not None and torch.cuda.is_available()) else None
         for name in self.param_names:
-            blended = slerp_tensor(self.init_weights[name], self.ema_weights[name], alpha)
-            param_map[name].copy_(blended.to(device=param_map[name].device))
+            p = param_map[name]
+            if dev is not None:
+                _slerp_into_cuda_tiled(self._swap_scratch[name], self.init_weights[name], self.ema_weights[name], alpha, dev)
+                p.copy_(self._swap_scratch[name], non_blocking=(p.device.type == "cuda"))
+            else:
+                blended = slerp_tensor(self.init_weights[name], self.ema_weights[name], alpha)
+                p.copy_(blended.to(device=p.device))
+        if dev is not None:
+            torch.cuda.synchronize(dev)
 
     def state_dict_tensors(self) -> dict[str, torch.Tensor]:
         """Export `init`, `ema`, and `anchor` weight buffers for atomic safetensors persistence."""
+        self.wait_ema()
         out: dict[str, torch.Tensor] = {}
         for name in self.param_names:
             out[f"init.{name}"] = self.init_weights[name].detach().to(device="cpu").contiguous()
@@ -379,6 +620,7 @@ class HostWARPAnchorBuffer:
     @torch.no_grad()
     def load_state_dict_tensors(self, tensors: dict[str, torch.Tensor]) -> None:
         """Restore `init`, `ema`, and `anchor` weight buffers from safetensors."""
+        self.wait_ema()
         for name in self.param_names:
             for prefix, store in (
                 ("init", self.init_weights),
@@ -390,7 +632,12 @@ class HostWARPAnchorBuffer:
                     raise KeyError(f"missing WARP state tensor: {key}")
                 src = tensors[key]
                 dst = store[name]
-                if tuple(src.shape) != tuple(dst.shape) or src.dtype != dst.dtype:
+                allowed_dtypes = (
+                    (dst.dtype, self.init_weights[name].dtype)
+                    if prefix == "ema"
+                    else (dst.dtype,)
+                )
+                if tuple(src.shape) != tuple(dst.shape) or src.dtype not in allowed_dtypes:
                     raise ValueError(f"WARP tensor shape/dtype mismatch on {key}")
                 dst.copy_(src)
 
@@ -402,17 +649,19 @@ def configure_phase4_rlvr_parameters(
     lr: float = 2e-6,
     source_lr_scale: float = 0.2,
     lexical_lr_scale: float = 0.0,
+    moe_lr_scale: float = 1.0,
 ) -> tuple[list[dict[str, Any]], tuple[nn.Parameter, ...]]:
     """Enforce Pillar 4 Latent-CoT Workspace Parameter Isolation (`docs/omni-modal-and-execution-plan.md` 6.2).
 
     Tiers:
       - `0.0x` Frozen: `vision.{patch_embed,pos_embed,blocks}`, `audio.encoder`, `talker` (if present).
       - `1.0x` Primary Reasoning Core: `engine.core.controller`, `engine.core.procedure`, `engine.memory`, `engine.alpha`.
+      - `moe_lr_scale` (`1.0x` default): `engine.sweep2_moe` (when Stage 2C `SubstepSwiGLUMoEBank` is attached).
       - `source_lr_scale` (`0.2x`): `engine.core.stem`, `engine.core.evidence_layers`, `vision.merger`,
         `audio.merger`, `reader_sweep1`, `reader_sweep2`.
       - `lexical_lr_scale` (`0.0x` default or `0.1x`): `engine.core.embed_tokens` (tied `lm_head`), `engine.core.final_norm`.
     """
-    if lr <= 0.0 or source_lr_scale < 0.0 or lexical_lr_scale < 0.0:
+    if lr <= 0.0 or source_lr_scale < 0.0 or lexical_lr_scale < 0.0 or moe_lr_scale < 0.0:
         raise ValueError("invalid Phase 4 RLVR learning rate scales")
 
     omni.requires_grad_(False)
@@ -442,6 +691,19 @@ def configure_phase4_rlvr_parameters(
     param_groups: list[dict[str, Any]] = [
         {"params": reasoning_params, "lr": lr, "group_name": "latent_reasoning_core"}
     ]
+
+    sweep2_moe = getattr(omni.engine, "sweep2_moe", None)
+    if sweep2_moe is not None and moe_lr_scale > 0.0:
+        moe_params: list[nn.Parameter] = []
+        _collect(sweep2_moe.parameters(), moe_params)
+        if moe_params:
+            param_groups.append(
+                {
+                    "params": moe_params,
+                    "lr": lr * moe_lr_scale,
+                    "group_name": "sweep2_moe",
+                }
+            )
 
     if source_lr_scale > 0.0:
         source_params: list[nn.Parameter] = []

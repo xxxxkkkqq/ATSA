@@ -15,6 +15,7 @@ from safetensors.torch import load_file
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 DONOR_MODEL_DIR = Path("/home/xkq/桌面/Turing-Language-Lab/models/qwen3.5-0.8b-base")
 IMAGE_PAD_ID = 248056
@@ -85,9 +86,16 @@ class VisualMerger(nn.Module):
         self.linear_fc1 = nn.Linear(3072, 3072, bias=True, dtype=torch.bfloat16)
         self.linear_fc2 = nn.Linear(3072, 1024, bias=True, dtype=torch.bfloat16)
 
-    def forward(self, tokens_2x2_ordered: torch.Tensor) -> torch.Tensor:
+    def _forward_impl(self, tokens_2x2_ordered: torch.Tensor) -> torch.Tensor:
         merged = self.norm(tokens_2x2_ordered).reshape(-1, 3072)
         return self.linear_fc2(F.gelu(self.linear_fc1(merged)))
+
+    def forward(self, tokens_2x2_ordered: torch.Tensor) -> torch.Tensor:
+        if torch.is_grad_enabled() and (
+            tokens_2x2_ordered.requires_grad or any(p.requires_grad for p in self.parameters())
+        ):
+            return checkpoint(self._forward_impl, tokens_2x2_ordered, use_reentrant=False)
+        return self._forward_impl(tokens_2x2_ordered)
 
 
 class OmniVisionBranch(nn.Module):
@@ -248,31 +256,36 @@ class OmniVisionBranch(nn.Module):
         grid_shapes: list[tuple[int, int, int]] = []
         max_seqlen = 0
 
-        for tensor in prepared:
-            c, frames, h, w = tensor.shape
-            tubes = self.patch_embed(tensor.unsqueeze(0).to(torch.bfloat16))[0]  # [768, T, Hp, Wp]
-            t_g, h_p, w_p = tubes.shape[1:]
-            order_2d, pos_add, angles = self._build_grid_order_and_rope(t_g, h_p, w_p, device)
-            seq = (
-                tubes.permute(1, 2, 3, 0)
-                .reshape(t_g, h_p * w_p, 768)[:, order_2d, :]
-                .reshape(-1, 768)
-            )
-            patch_seqs.append(seq + pos_add)
-            cos_list.append(angles.cos().to(torch.bfloat16))
-            sin_list.append(angles.sin().to(torch.bfloat16))
-            cu_list.append(cu_list[-1] + seq.shape[0])
-            max_seqlen = max(max_seqlen, seq.shape[0])
-            grid_shapes.append((t_g, h_p // 2, w_p // 2))
+        with torch.no_grad():
+            for tensor in prepared:
+                c, frames, h, w = tensor.shape
+                tubes = self.patch_embed(tensor.unsqueeze(0).to(torch.bfloat16))[0]  # [768, T, Hp, Wp]
+                t_g, h_p, w_p = tubes.shape[1:]
+                order_2d, pos_add, angles = self._build_grid_order_and_rope(t_g, h_p, w_p, device)
+                seq = (
+                    tubes.permute(1, 2, 3, 0)
+                    .reshape(t_g, h_p * w_p, 768)[:, order_2d, :]
+                    .reshape(-1, 768)
+                )
+                patch_seqs.append(seq + pos_add)
+                cos_list.append(angles.cos().to(torch.bfloat16))
+                sin_list.append(angles.sin().to(torch.bfloat16))
+                cu_list.append(cu_list[-1] + seq.shape[0])
+                max_seqlen = max(max_seqlen, seq.shape[0])
+                grid_shapes.append((t_g, h_p // 2, w_p // 2))
 
-        x = torch.cat(patch_seqs, dim=0)
-        cos = torch.cat(cos_list, dim=0)
-        sin = torch.cat(sin_list, dim=0)
-        cu = torch.tensor(cu_list, dtype=torch.int32, device=device)
+            del prepared
+            x = torch.cat(patch_seqs, dim=0)
+            cos = torch.cat(cos_list, dim=0)
+            sin = torch.cat(sin_list, dim=0)
+            cu = torch.tensor(cu_list, dtype=torch.int32, device=device)
+            del patch_seqs, cos_list, sin_list
 
-        for block in self.blocks:
-            x = block(x, cos, sin, cu, max_seqlen)
+            for block in self.blocks:
+                x = block(x, cos, sin, cu, max_seqlen)
+            del cos, sin, cu
         merged = self.merger(x)  # [sum(T*Hr*Wr), 1024]
+        del x
 
         anchors_out, anchor_ep_out, anchor_visible_out = [], [], []
         coords_out, scales_out, ep_out, visible_out = [], [], [], []

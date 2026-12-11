@@ -1,7 +1,7 @@
 # Copyright 2026 Keqin Xie
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only unit and contract tests for tools/train_omni_modal.py."""
+"""Host-only unit and contract tests for src/phase_trainer_common.py and Stage 1/2 trainers."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest import mock
 
 from safetensors.torch import save_file
 import torch
@@ -23,8 +22,9 @@ from src.omni_core import OmniLanguageEngine
 from src.omni_model import OmniModalModel
 from src.omni_talker import RVQ_BOOKS, RVQ_VOCAB, TalkerBlock
 from src.omni_vision import OmniVisionBranch
-from tools import train_omni_modal as trainer
-from tools import train_phase2b_curriculum as curriculum
+from src import phase_trainer_common as trainer
+from stages.stage1_perception import train_stage1_perception as s1_trainer
+from stages.stage2_omni_sft import train_2a_joint as s2a_trainer
 
 
 def _build_meta_omni_and_talker() -> tuple[OmniModalModel, nn.Module]:
@@ -151,23 +151,19 @@ class OmniTrainerCliAndHostTest(unittest.TestCase):
         base = ["--phase", "1", "--mode", "start", "--output-dir", "/tmp/omni-test"]
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
-                trainer.parse_args(["--phase", "4", "--mode", "start", "--output-dir", "/tmp/x"])
+                s1_trainer.parse_args(["--phase", "4", "--mode", "start", "--output-dir", "/tmp/x"])
             with self.assertRaises(SystemExit):
-                trainer.parse_args(["--phase", "1", "--mode", "resume", "--output-dir", "/tmp/x"])
+                s1_trainer.parse_args(["--phase", "1", "--mode", "resume", "--output-dir", "/tmp/x"])
             with self.assertRaises(SystemExit):
-                trainer.parse_args([*base, "--unit", "tll-native-omni.service"])
+                s1_trainer.parse_args([*base, "--unit", "atsa-native-omni.service"])
             with self.assertRaises(SystemExit):
-                trainer.parse_args([*base, "--maximum", "1073741824"])
+                s1_trainer.parse_args([*base, "--maximum", "1073741824"])
             with self.assertRaises(SystemExit):
-                trainer.parse_args(
-                    ["--phase", "3", "--mode", "start", "--output-dir", "/tmp/x", "--thinker-lr", "1e-5"]
-                )
+                s1_trainer.parse_args([*base, "--max-updates", "0"])
             with self.assertRaises(SystemExit):
-                trainer.parse_args([*base, "--max-updates", "0"])
+                s1_trainer.parse_args([*base, "--lr", "0"])
             with self.assertRaises(SystemExit):
-                trainer.parse_args([*base, "--lr", "0"])
-            with self.assertRaises(SystemExit):
-                trainer.parse_args(
+                s2a_trainer.parse_args(
                     [
                         "--phase",
                         "2",
@@ -182,14 +178,11 @@ class OmniTrainerCliAndHostTest(unittest.TestCase):
                     ]
                 )
 
-    def test_dry_run_host_config_check_and_resource_guard_hook(self):
+    def test_dry_run_host_config_check(self):
         with tempfile.TemporaryDirectory() as tmp:
             stdout = io.StringIO()
-            with (
-                mock.patch("tools.resource_guard.verify_membership") as verify_mock,
-                contextlib.redirect_stdout(stdout),
-            ):
-                rc = trainer.main(
+            with contextlib.redirect_stdout(stdout):
+                rc = s2a_trainer.main(
                     [
                         "--phase",
                         "2",
@@ -202,14 +195,13 @@ class OmniTrainerCliAndHostTest(unittest.TestCase):
                         "--thinker-lr",
                         "5e-6",
                         "--unit",
-                        "tll-native-omni-test.service",
+                        "atsa-native-omni-test.service",
                         "--maximum",
                         "4294967296",
                         "--dry-run",
                     ]
                 )
             self.assertEqual(rc, 0)
-            verify_mock.assert_called_once_with("tll-native-omni-test.service", 4294967296)
             payload = json.loads(stdout.getvalue())
             self.assertTrue(payload["dry_run"])
             contract = payload["contract"]
@@ -270,54 +262,6 @@ class OmniTrainerCliAndHostTest(unittest.TestCase):
             self.assertEqual(loaded, 1)
             self.assertTrue(torch.equal(target.merger.weight, expected_merger))
             self.assertTrue(torch.equal(target.backbone.weight, torch.ones_like(target.backbone.weight)))
-
-    def test_phase2b_curriculum_dry_run_and_stage_resume_resolution(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out_root = Path(tmp) / "phase2b-curriculum"
-            s1_final = out_root / "stage1-32k/checkpoints/step-00006000"
-            s1_final.mkdir(parents=True)
-            (s1_final / "manifest.json").write_text(
-                json.dumps({"schema": CHECKPOINT_SCHEMA, "cursor": {"step": 6000}}),
-                encoding="utf-8",
-            )
-            (s1_final / "model.safetensors").write_bytes(b"ok")
-
-            s2_mid = out_root / "stage2-64k/checkpoints/step-00002000"
-            s2_mid.mkdir(parents=True)
-            (s2_mid / "manifest.json").write_text(
-                json.dumps({"schema": CHECKPOINT_SCHEMA, "cursor": {"step": 2000}}),
-                encoding="utf-8",
-            )
-            (s2_mid / "model.safetensors").write_bytes(b"ok")
-
-            stdout = io.StringIO()
-            with (
-                mock.patch("tools.resource_guard.verify_membership") as verify_mock,
-                contextlib.redirect_stdout(stdout),
-            ):
-                rc = curriculum.main(
-                    [
-                        "--output-root",
-                        str(out_root),
-                        "--unit",
-                        "tll-native-omni-phase2b-curriculum.service",
-                        "--maximum",
-                        "4294967296",
-                        "--dry-run",
-                    ]
-                )
-            self.assertEqual(rc, 0)
-            verify_mock.assert_called_once_with(
-                "tll-native-omni-phase2b-curriculum.service", 4294967296
-            )
-            payload = json.loads(stdout.getvalue())
-            stages = payload["stages"]
-            self.assertEqual([s["action"] for s in stages], ["skip", "resume", "start"])
-            self.assertEqual(stages[1]["resume_checkpoint_dir"], str(s2_mid))
-            self.assertEqual(
-                stages[2]["init_from_checkpoint"],
-                str(out_root / "stage2-64k/checkpoints/step-00004000"),
-            )
 
 
 if __name__ == "__main__":

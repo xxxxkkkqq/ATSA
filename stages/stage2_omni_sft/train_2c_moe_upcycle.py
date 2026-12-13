@@ -49,7 +49,6 @@ from src.phase_trainer_common import (  # noqa: E402
 )
 import eval_harness as harness  # noqa: E402
 from planner import (  # noqa: E402
-    ON_THE_FLY_KV_THRESHOLD,
     STAGES,
     UpcycleStageSpec,
     cosine_stage_lrs,

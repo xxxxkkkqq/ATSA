@@ -60,7 +60,7 @@ class OmniAudioBranch(nn.Module):
         if type(anchor_tokens) is not int or anchor_tokens < 1:
             raise ValueError("audio anchor count must be positive")
         whisper = WhisperModel.from_pretrained(
-            str(whisper_dir), local_files_only=True, torch_dtype=torch.bfloat16
+            str(whisper_dir), local_files_only=True, dtype=torch.bfloat16
         )
         self.encoder = whisper.encoder
         self.encoder.requires_grad_(False)

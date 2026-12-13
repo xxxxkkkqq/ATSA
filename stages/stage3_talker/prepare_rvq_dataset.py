@@ -666,7 +666,7 @@ def prepare_phase3_dataset(args: argparse.Namespace) -> dict[str, Any]:
 
     tokenizer = load_omni_tokenizer(args.tokenizer_dir)
     mimi = MimiModel.from_pretrained(
-        str(args.mimi_dir), local_files_only=True, torch_dtype=torch.float32
+        str(args.mimi_dir), local_files_only=True, dtype=torch.float32
     ).to(device=device)
     mimi.eval()
     mimi.requires_grad_(False)

@@ -31,6 +31,7 @@ from src.core.blocks import (
     SWEEP2_K_CHUNK,
     SWEEP2_TOKEN_CHUNK,
     USE_COMPILED_KERNELS,
+    USE_EXTENDED_TRITON_KERNELS,
     VOCAB,
     DonorAttention,
     DonorBlock,

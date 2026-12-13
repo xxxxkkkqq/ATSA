@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 import math
 import os
@@ -36,7 +37,7 @@ from pathlib import Path
 import random
 import sys
 import time
-import warnings
+import tokenize
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -102,7 +103,7 @@ FROZEN_OMNI_ENCODER_PREFIXES = (
     "audio.encoder.",
 )
 
-SUPER_PACK_MAX_TOKENS = 12288
+SUPER_PACK_MAX_TOKENS = 5120
 MAX_POLICY_LAG = 2
 MAX_WAVES_PER_ROUND = 3
 
@@ -151,7 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--verifier-workers", type=int, default=6)
     parser.add_argument("--curriculum", choices=("staircase", "uniform"), default="staircase")
     parser.add_argument("--val-interval", type=int, default=250)
-    parser.add_argument("--max-eval-tasks", type=int, default=64)
+    parser.add_argument("--max-eval-tasks", type=int, default=128)
     parser.add_argument("--eval-batch-size", type=int, default=16)
     parser.add_argument("--optimizer", choices=("adamw8bit", "adamw"), default="adamw8bit")
     parser.add_argument("--save-interval", type=int, default=200)
@@ -269,6 +270,22 @@ def export_full_omni_parent(
     )
 
 
+def _neutralize_string_literals(src: str) -> str:
+    """Replace string tokens with empty quotes (preserving newlines) so ast.parse emits zero SyntaxWarnings."""
+    out: list[tokenize.TokenInfo] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type == tokenize.STRING:
+                nl = tok.string.count("\n")
+                rep = ('"""' + ("\n" * nl) + '"""') if nl else "''"
+                out.append(tok._replace(string=rep))
+            else:
+                out.append(tok)
+        return tokenize.untokenize(out)
+    except (tokenize.TokenError, IndentationError):
+        return src
+
+
 def _extract_tested_function_signature(row: dict[str, Any]) -> str | None:
     """Extract the exact `def <fn>(...):` contract invoked by `test_code` when missing from prompt."""
     import ast
@@ -293,9 +310,7 @@ def _extract_tested_function_signature(row: dict[str, Any]) -> str | None:
     called_names: list[str] = []
     if test_code:
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)
-                tree = ast.parse(test_code)
+            tree = ast.parse(_neutralize_string_literals(test_code))
             test_defs = {
                 n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
             }
@@ -438,7 +453,7 @@ def _concat_episode_visions(per_ep_visions: list[Any], device: Any) -> Any:
 
 
 def _domain_max_new_tokens(task: dict[str, Any], max_new_tokens: int) -> int:
-    """Per-prompt token budget by domain so short multimodal slots finish & compact away early."""
+    """Per-prompt token budget by domain so short slots compact early and Lean 4 avoids mid-proof truncation."""
     cap = int(max_new_tokens)
     kind = str(task.get("verifier") or "").lower()
     if kind == "bbox":
@@ -448,6 +463,8 @@ def _domain_max_new_tokens(task: dict[str, Any], max_new_tokens: int) -> int:
     has_img = any(r.get("type") == "image" for r in (task.get("media_refs") or []))
     if has_img:
         return min(cap, 256)
+    if kind == "lean4" and cap >= 512:
+        return max(cap, 768)
     return cap
 
 
@@ -592,7 +609,71 @@ def pack_group_rollouts_multimodal(group: dict[str, Any], device: Any) -> dict[s
         "old_logprobs": old_lp_dev,
         "decoded_imgs": group.get("decoded_imgs") or [],
         "num_eps": int(group["num_eps"]),
+        "group_target_denom": int(group.get("group_target_denom", targets_dev.numel())),
     }
+
+
+def split_oversized_rollout_group(
+    group: dict[str, Any],
+    *,
+    max_tokens: int = SUPER_PACK_MAX_TOKENS,
+) -> list[dict[str, Any]]:
+    """Split an oversized single rollout group into <= `max_tokens` sub-groups preserving exact RLOO weights."""
+    if "input_ids" in group and "packed" in group and "schedule" in group:
+        return [group]
+    seqs: list[list[int]] = group["seqs"]
+    total_tokens = sum(len(s) for s in seqs)
+    if total_tokens <= max_tokens or len(seqs) <= 1:
+        return [group]
+
+    p_len = int(group["p_len"])
+    advs = list(group["advantages"])
+    saved_old_lp = group.get("old_logprobs")
+    total_group_targets = sum(max(len(s) - p_len, 0) for s in seqs)
+
+    sub_groups: list[dict[str, Any]] = []
+    cur_seqs: list[list[int]] = []
+    cur_advs: list[float] = []
+    cur_toks = 0
+    lp_off = 0
+    cur_lp_start = 0
+    cur_lp_len = 0
+
+    def _flush() -> None:
+        sub_old_lp = (
+            saved_old_lp[cur_lp_start : cur_lp_start + cur_lp_len]
+            if saved_old_lp is not None
+            else None
+        )
+        sub = dict(group)
+        sub["seqs"] = list(cur_seqs)
+        sub["advantages"] = list(cur_advs)
+        sub["old_logprobs"] = sub_old_lp
+        sub["num_eps"] = len(cur_seqs)
+        sub["group_target_denom"] = total_group_targets
+        sub_groups.append(sub)
+
+    for seq, adv in zip(seqs, advs):
+        s_len = len(seq)
+        t_len = max(s_len - p_len, 0)
+        if cur_seqs and cur_toks + s_len > max_tokens:
+            _flush()
+            cur_seqs = [seq]
+            cur_advs = [adv]
+            cur_toks = s_len
+            cur_lp_start = lp_off
+            cur_lp_len = t_len
+        else:
+            if not cur_seqs:
+                cur_lp_start = lp_off
+            cur_seqs.append(seq)
+            cur_advs.append(adv)
+            cur_toks += s_len
+            cur_lp_len += t_len
+        lp_off += t_len
+    if cur_seqs:
+        _flush()
+    return sub_groups
 
 
 def merge_rollout_packs(
@@ -600,6 +681,7 @@ def merge_rollout_packs(
     device: Any,
     *,
     max_tokens: int = SUPER_PACK_MAX_TOKENS,
+    num_logical_groups: int | None = None,
 ) -> list[dict[str, Any]]:
     """Merge multiple active rollout packs into super-packs (`<= max_tokens`) with exact per-pack weights.
 
@@ -613,12 +695,14 @@ def merge_rollout_packs(
     if not packs:
         return []
     total_packs = len(packs)
+    denom_groups = total_packs if num_logical_groups is None else max(int(num_logical_groups), 1)
     if total_packs == 1:
         p = packs[0]
         n_tok = int(p["targets"].numel())
+        n_denom = max(int(p.get("group_target_denom", n_tok)), 1)
         p_copy = dict(p)
         p_copy["token_weights"] = torch.full(
-            (n_tok,), 1.0 / max(n_tok, 1), dtype=torch.float32, device=device
+            (n_tok,), 1.0 / float(denom_groups * n_denom), dtype=torch.float32, device=device
         )
         p_copy["pack_vision_groups"] = [(int(p["num_eps"]), p["decoded_imgs"])]
         p_copy["old_lp_segments"] = [(n_tok, p.get("old_logprobs"))]
@@ -649,11 +733,12 @@ def merge_rollout_packs(
             all_lengths.extend(p["lengths"])
             vision_groups.append((int(p["num_eps"]), p["decoded_imgs"]))
             n_t = int(p["targets"].numel())
+            n_denom = max(int(p.get("group_target_denom", n_t)), 1)
             old_lp_segments.append((n_t, p.get("old_logprobs")))
             weights_parts.append(
                 torch.full(
                     (n_t,),
-                    1.0 / float(total_packs * max(n_t, 1)),
+                    1.0 / float(denom_groups * n_denom),
                     dtype=torch.float32,
                     device=device,
                 )
@@ -796,6 +881,7 @@ def _build_rollout_engine(
         max_sensory_groups=eff_groups,
         max_sensory_slots=eff_slots,
         buckets=buckets,
+        fused_norms=True,
     )
 
 
@@ -892,6 +978,7 @@ def rollout_wave_pipelined(
                     raw_group = gen_lists[base : base + group_size]
                     t_group: list[list[int]] = []
                     futs_or_vals: list[Any] = []
+                    dedup_scores: dict[tuple[str, tuple[int, ...]], Any] = {}
                     leaks = 0
                     for raw_ids in raw_group:
                         gen_ids = _trim_generated_ids(
@@ -904,14 +991,17 @@ def rollout_wave_pipelined(
                         if has_explicit_cot_leak(resp_txt, gen_ids):
                             leaks += 1
                         t_group.append(gen_ids)
-                        if verifier_pool is not None:
-                            futs_or_vals.append(
-                                verifier_pool.submit(score_verifiable_task, task, resp_txt, gen_ids)
-                            )
-                        else:
-                            futs_or_vals.append(
-                                float(score_verifiable_task(task, resp_txt, gen_ids))
-                            )
+                        dedup_key = (resp_txt, tuple(gen_ids))
+                        cached = dedup_scores.get(dedup_key)
+                        if cached is None:
+                            if verifier_pool is not None:
+                                cached = verifier_pool.submit(
+                                    score_verifiable_task, task, resp_txt, gen_ids
+                                )
+                            else:
+                                cached = float(score_verifiable_task(task, resp_txt, gen_ids))
+                            dedup_scores[dedup_key] = cached
+                        futs_or_vals.append(cached)
                     trimmed_by_idx[orig_idx] = t_group
                     leaks_by_idx[orig_idx] = leaks
                     if verifier_pool is not None:
@@ -970,6 +1060,74 @@ def rollout_wave_pipelined(
     return results
 
 
+def _is_clean_lean4_eval_task(task: dict[str, Any]) -> bool:
+    """Return False for upstream Lean 4 tasks with false-theorem `exfalso` refs or removed `in Finset` syntax."""
+    if str(task.get("verifier") or "").lower() != "lean4":
+        return True
+    ref = str(task.get("reference_solution") or "")
+    if "false" in ref.lower() and "exfalso" in ref:
+        return False
+    if " in Finset" in str(task.get("prompt") or ""):
+        return False
+    return True
+
+
+def select_stratified_eval_tasks(
+    eval_tasks: list[dict[str, Any]],
+    max_eval_tasks: int,
+) -> list[dict[str, Any]]:
+    """Deterministically select a domain- and tier-stratified subset for periodic validation.
+
+    Returns all tasks unchanged when `max_eval_tasks >= len(eval_tasks)` so full final evaluations
+    remain bit-identical. For periodic subsets, orders clean provable Lean 4 tasks ahead of
+    upstream unprovable/deprecated tasks and balances across `(verifier, difficulty_tier)`.
+    """
+    n = int(max_eval_tasks)
+    if n <= 0 or not eval_tasks:
+        return []
+    if n >= len(eval_tasks):
+        return list(eval_tasks)
+
+    by_verifier: dict[str, dict[int, list[dict[str, Any]]]] = {}
+    for task in eval_tasks:
+        vtype = str(task.get("verifier") or "unknown").lower()
+        tier = int(task.get("difficulty_tier", 1))
+        if tier not in (1, 2, 3):
+            tier = 1
+        by_verifier.setdefault(vtype, {1: [], 2: [], 3: []})[tier].append(task)
+
+    # Order clean provable Lean 4 tasks first within each tier while preserving original order
+    for vtype, tiers in by_verifier.items():
+        if vtype == "lean4":
+            for tier in (1, 2, 3):
+                tiers[tier].sort(key=lambda t: (0 if _is_clean_lean4_eval_task(t) else 1))
+
+    # Build round-robin queues per verifier alternating T1 -> T2 -> T3
+    queues: dict[str, list[dict[str, Any]]] = {}
+    for vtype in sorted(by_verifier):
+        tiers = by_verifier[vtype]
+        q: list[dict[str, Any]] = []
+        idxs = {1: 0, 2: 0, 3: 0}
+        while any(idxs[t] < len(tiers[t]) for t in (1, 2, 3)):
+            for t in (1, 2, 3):
+                if idxs[t] < len(tiers[t]):
+                    q.append(tiers[t][idxs[t]])
+                    idxs[t] += 1
+        queues[vtype] = q
+
+    selected: list[dict[str, Any]] = []
+    v_order = sorted(queues)
+    cursors = {v: 0 for v in v_order}
+    while len(selected) < n and any(cursors[v] < len(queues[v]) for v in v_order):
+        for v in v_order:
+            if len(selected) >= n:
+                break
+            if cursors[v] < len(queues[v]):
+                selected.append(queues[v][cursors[v]])
+                cursors[v] += 1
+    return selected
+
+
 def run_rlvr_eval(
     omni: Any,
     tokenizer: Any,
@@ -988,7 +1146,7 @@ def run_rlvr_eval(
     """Evaluate greedy `pass@1` and `<think>` leak rate via unified `PersistentRolloutEngine`."""
     import torch
 
-    selected = eval_tasks[:max_eval_tasks]
+    selected = select_stratified_eval_tasks(eval_tasks, max_eval_tasks)
     if not selected:
         return {}
 
@@ -1018,6 +1176,7 @@ def run_rlvr_eval(
     omni.engine.gradient_checkpointing = False
     generated_outputs: list[tuple[dict[str, Any], str, list[int]]] = []
     leaks = 0
+    truncated = 0
 
     try:
         omni.eval()
@@ -1053,10 +1212,12 @@ def run_rlvr_eval(
                     top_p=1.0,
                     compact_interval=16,
                 )
-                for task, raw_ids in zip(chunk, gen_lists):
+                for task, raw_ids, budget in zip(chunk, gen_lists, budgets):
                     gen_ids = _trim_generated_ids(
                         raw_ids, stop_ids, im_end_id, ensure_nonempty=False
                     )
+                    if len(raw_ids) >= budget and (not gen_ids or gen_ids[-1] not in stop_ids):
+                        truncated += 1
                     body_ids = gen_ids[:-1] if (gen_ids and gen_ids[-1] in stop_ids) else gen_ids
                     resp_txt = tokenizer.decode(body_ids, skip_special_tokens=False)
                     if has_explicit_cot_leak(resp_txt, gen_ids):
@@ -1078,12 +1239,18 @@ def run_rlvr_eval(
         ]
 
     domain_totals: dict[str, list[float]] = {}
+    verifier_totals: dict[str, list[float]] = {}
+    clean_lean_scores: list[float] = []
     tier_totals: dict[int, list[float]] = {}
     for (task, _, _), sc in zip(generated_outputs, scores):
-        vtype = str(task.get("verifier") or "unknown")
+        vtype = str(task.get("verifier") or "unknown").lower()
         has_media = bool(task.get("media_refs"))
         bucket = "multimodal" if has_media else vtype
         domain_totals.setdefault(bucket, []).append(sc)
+        if vtype in ("bbox", "chartqa"):
+            verifier_totals.setdefault(vtype, []).append(sc)
+        if vtype == "lean4" and _is_clean_lean4_eval_task(task):
+            clean_lean_scores.append(sc)
         tier = int(task.get("difficulty_tier", 1))
         if tier in (1, 2, 3):
             tier_totals.setdefault(tier, []).append(sc)
@@ -1092,9 +1259,14 @@ def run_rlvr_eval(
         "eval_count": len(scores),
         "eval_pass1": sum(scores) / len(scores),
         "eval_cot_leak_rate": leaks / len(scores),
+        "eval_trunc_rate": truncated / len(scores),
     }
     for dom, vals in sorted(domain_totals.items()):
         summary[f"eval_{dom}_pass1"] = sum(vals) / len(vals)
+    for vt, vals in sorted(verifier_totals.items()):
+        summary[f"eval_{vt}_pass1"] = sum(vals) / len(vals)
+    if clean_lean_scores:
+        summary["eval_lean4_clean_pass1"] = sum(clean_lean_scores) / len(clean_lean_scores)
     for tier, vals in sorted(tier_totals.items()):
         summary[f"eval_tier{tier}_pass1"] = sum(vals) / len(vals)
     return summary
@@ -1200,11 +1372,12 @@ def train_phase4_rlvr(args: argparse.Namespace) -> int:
             curriculum_sampler.update_step(step)
         load_coverage_state(args.checkpoint_dir, coverage)
 
-    wave_prompts_cap = max(4, min(4, args.prompts_per_step * 2))
+    wave_prompts_cap = max(4, min(8, args.prompts_per_step * 4))
+    max_gen_cap = max(args.max_new_tokens, 768 if args.max_new_tokens >= 512 else args.max_new_tokens)
     rollout_engine = _build_rollout_engine(
         omni,
         max_batch_size=max(32, wave_prompts_cap * args.group_size, args.eval_batch_size),
-        max_seq_cap=max(2112, args.max_prompt_tokens + args.max_new_tokens + 64),
+        max_seq_cap=max(1024, min(args.max_prompt_tokens, 1024) + max_gen_cap + 64),
         max_sensory_groups=max(8, wave_prompts_cap, args.eval_batch_size),
         max_image_dim=args.max_image_dim,
     )
@@ -1301,6 +1474,7 @@ def train_phase4_rlvr(args: argparse.Namespace) -> int:
 
     try:
         consecutive_empty_rounds = 0
+        ema_signal_rate = 0.25
         step_t0 = time.monotonic()
         while not training_complete(step, args.max_updates, coverage):
             curriculum_sampler.update_step(step)
@@ -1335,7 +1509,8 @@ def train_phase4_rlvr(args: argparse.Namespace) -> int:
             while len(valid_groups) < args.prompts_per_step and waves_run < MAX_WAVES_PER_ROUND:
                 waves_run += 1
                 needed = args.prompts_per_step - len(valid_groups)
-                wave_size = min(max(needed * 2, 2), max_wave_prompts)
+                est_needed = math.ceil(needed / max(ema_signal_rate, 0.125))
+                wave_size = min(max_wave_prompts, max(needed * 2, est_needed))
                 coverage_batch = coverage.sample_batch(wave_size) if coverage is not None else []
                 if coverage is not None:
                     wave_tasks = [sample.row for sample in coverage_batch]
@@ -1393,6 +1568,9 @@ def train_phase4_rlvr(args: argparse.Namespace) -> int:
                             surplus_this_step.append(res)
                     else:
                         skipped_zero_var += 1
+                if wave_results:
+                    wave_sig = sum(1 for r in wave_results if r["has_signal"]) / len(wave_results)
+                    ema_signal_rate = 0.85 * ema_signal_rate + 0.15 * wave_sig
             t_rollout = time.monotonic() - t_rollout_start
 
             # Anti-deadlock round check: only retry when zero valid groups were yielded
@@ -1427,8 +1605,17 @@ def train_phase4_rlvr(args: argparse.Namespace) -> int:
                 for g in keep_surplus:
                     signal_group_buffer.append(g)
 
-            active_packs = [pack_group_rollouts_multimodal(g, device) for g in valid_groups]
-            super_packs = merge_rollout_packs(active_packs, device)
+            active_packs: list[dict[str, Any]] = []
+            for g in valid_groups:
+                for sub_g in split_oversized_rollout_group(g, max_tokens=SUPER_PACK_MAX_TOKENS):
+                    active_packs.append(pack_group_rollouts_multimodal(sub_g, device))
+            super_packs = merge_rollout_packs(
+                active_packs,
+                device,
+                max_tokens=SUPER_PACK_MAX_TOKENS,
+                num_logical_groups=len(valid_groups),
+            )
+            del active_packs
 
             # 4. Beat B2: Swap in host-RAM WARP `theta_anchor` to compute exact `anchor_logprobs`
             # (`swap_in_anchor` <-> `restore_live_policy` restores bit-identical live weights in `finally:`)
@@ -1503,8 +1690,8 @@ def train_phase4_rlvr(args: argparse.Namespace) -> int:
                 total_kl += rl_metrics["kl_div"]
                 total_clip += rl_metrics["clip_frac"]
                 rl_tokens += int(sp["targets"].numel())
-                del sup_h, rl_loss
-            del active_packs, super_packs
+                del sup_h, rl_loss, sp_old_lp
+            del super_packs
             t_b3 = time.monotonic() - t_b3_start
 
             # 6. SFT/Omni & CPT co-training replay
@@ -1550,7 +1737,7 @@ def train_phase4_rlvr(args: argparse.Namespace) -> int:
             if step % args.anchor_refresh_interval == 0:
                 warp_buffer.refresh_slerp_anchor()
             if step % 10 == 0:
-                evict_idle_lean_lsp_workers(max_idle_seconds=60.0)
+                evict_idle_lean_lsp_workers(max_idle_seconds=600.0)
             t_opt_warp = time.monotonic() - t_opt_start
 
             finished = training_complete(step, args.max_updates, coverage)

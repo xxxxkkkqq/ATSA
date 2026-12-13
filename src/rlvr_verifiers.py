@@ -642,12 +642,12 @@ def decode_lcb_test_cases(payload: str | list[dict[str, Any]]) -> list[dict[str,
         parsed = json.loads(text)
         if isinstance(parsed, list):
             return parsed
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError):
         pass
     raw = zlib.decompress(base64.b64decode(text.encode("utf-8")))
     try:
         return json.loads(raw.decode("utf-8"))
-    except Exception:
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError):
         unpickled = pickle.loads(raw)
         return json.loads(unpickled) if isinstance(unpickled, str) else list(unpickled)
 

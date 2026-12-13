@@ -348,7 +348,7 @@ def evaluate_hf_suite(
                         enable_thinking=enable_thinking,
                     )
                     p_ids = tok.encode(rendered, add_special_tokens=False)[-max_prompt_tokens:]
-                except Exception:
+                except (TypeError, ValueError, RuntimeError):
                     p_ids = encode_prompt_prefix(tok, task["prompt"], max_prompt_tokens)
                 prompt_id_rows.append(p_ids)
 
@@ -438,6 +438,8 @@ def evaluate_agentic_with_harness(
     kb: OfflineKnowledgeSearch | None,
     sandbox_pool: AsyncMicroSandboxPool,
     max_turns: int = 5,
+    generate_turns_batch_fn: Any | None = None,
+    batch_size: int = 16,
 ) -> dict[str, Any]:
     """Evaluate multi-turn tool-use episodes under any `HarnessSpec` (ID or unseen OOD)."""
     sys_text = render_harness_system_prompt(harness)
@@ -447,66 +449,156 @@ def evaluate_agentic_with_harness(
     total_searches = 0
     leaks = 0
 
-    for task in tasks:
-        messages: list[dict[str, str]] = [
-            {"role": "system", "content": sys_text},
-            {"role": "user", "content": task["prompt"].strip()},
-        ]
-        raw_turns: list[str] = []
-        clean_turns: list[str] = []
-        submitted: list[str] = []
-        num_searches = 0
+    if generate_turns_batch_fn is not None and batch_size > 1:
+        bs = max(1, int(batch_size))
+        for start in range(0, len(tasks), bs):
+            wave_tasks = tasks[start : start + bs]
+            states: list[dict[str, Any]] = [
+                {
+                    "task": task,
+                    "messages": [
+                        {"role": "system", "content": sys_text},
+                        {"role": "user", "content": task["prompt"].strip()},
+                    ],
+                    "raw_turns": [],
+                    "clean_turns": [],
+                    "submitted": [],
+                    "num_searches": 0,
+                    "done": False,
+                }
+                for task in wave_tasks
+            ]
+            for turn_i in range(max_turns):
+                active = [st for st in states if not st["done"]]
+                if not active:
+                    break
+                turn_outputs = generate_turns_batch_fn([st["messages"] for st in active])
+                pending_python: list[tuple[dict[str, Any], Any]] = []
+                immediate_obs: list[tuple[dict[str, Any], str, str]] = []
+                for st, turn_txt in zip(active, turn_outputs):
+                    if turn_txt is None:
+                        st["done"] = True
+                        continue
+                    st["raw_turns"].append(turn_txt)
+                    action_txt = (
+                        strip_completed_think_prefix(turn_txt) if allow_explicit_think else turn_txt
+                    )
+                    st["clean_turns"].append(action_txt)
+                    st["messages"].append({"role": "assistant", "content": action_txt})
 
-        for turn_i in range(max_turns):
-            turn_txt = generate_turn_fn(messages)
-            if turn_txt is None:
-                break
-            raw_turns.append(turn_txt)
-            action_txt = strip_completed_think_prefix(turn_txt) if allow_explicit_think else turn_txt
-            clean_turns.append(action_txt)
-            messages.append({"role": "assistant", "content": action_txt})
+                    parsed = parse_harness_action(action_txt, harness)
+                    if parsed.kind == "submit_answer":
+                        st["submitted"].append(parsed.payload)
+                        st["done"] = True
+                    elif turn_i + 1 >= max_turns:
+                        st["done"] = True
+                    elif parsed.kind == "run_python":
+                        total_runs += 1
+                        fut = sandbox_pool.submit_python(
+                            parsed.payload, harness, timeout_seconds=2.5
+                        )
+                        pending_python.append((st, fut))
+                    elif parsed.kind == "search_docs":
+                        st["num_searches"] += 1
+                        hits = kb.search(parsed.payload, top_k=3) if kb is not None else []
+                        obs_body = format_search_serp(parsed.payload, hits)
+                        immediate_obs.append((st, "Search Results", obs_body))
+                    else:
+                        obs_body = parsed.error or "Invalid tool call."
+                        immediate_obs.append((st, "Protocol Error", obs_body))
 
-            parsed = parse_harness_action(action_txt, harness)
-            if parsed.kind == "submit_answer":
-                submitted.append(parsed.payload)
-                break
-            if turn_i + 1 >= max_turns:
-                break
-            if parsed.kind == "run_python":
-                total_runs += 1
-                obs_body = sandbox_pool.submit_python(
-                    parsed.payload, harness, timeout_seconds=2.5
-                ).result(timeout=6.0)
-                obs_hdr = "Sandbox Output"
-            elif parsed.kind == "search_docs":
-                num_searches += 1
-                hits = kb.search(parsed.payload, top_k=3) if kb is not None else []
-                obs_body = format_search_serp(parsed.payload, hits)
-                obs_hdr = "Search Results"
-            else:
-                obs_body = parsed.error or "Invalid tool call."
-                obs_hdr = "Protocol Error"
+                for st, fut in pending_python:
+                    immediate_obs.append((st, "Sandbox Output", fut.result(timeout=8.0)))
+                for st, obs_hdr, obs_body in immediate_obs:
+                    st["messages"].append(
+                        {"role": "user", "content": f"[{obs_hdr}]\n{obs_body.strip()}"}
+                    )
 
-            messages.append({"role": "user", "content": f"[{obs_hdr}]\n{obs_body.strip()}"})
+            for st in states:
+                task = st["task"]
+                raw_turns = st["raw_turns"]
+                clean_turns = st["clean_turns"]
+                if any(has_explicit_cot_leak(t) for t in raw_turns):
+                    leaks += 1
+                scored_turns = clean_turns if allow_explicit_think else raw_turns
+                total_turns += len(raw_turns)
+                total_searches += st["num_searches"]
+                verifier_kind = str(task.get("verifier") or "math")
+                score = score_agentic_episode(
+                    submitted_answers=st["submitted"],
+                    gold_answer=str(task.get("gold_answer") or ""),
+                    num_searches=st["num_searches"],
+                    assistant_turns=scored_turns,
+                    verifier=verifier_kind,
+                    test_code=str(task.get("test_code") or ""),
+                    search_toll=0.0,
+                    min_correct_reward=1.0,
+                )
+                fam = str(task.get("agentic_family") or verifier_kind)
+                per_family.setdefault(fam, []).append(score)
+    else:
+        for task in tasks:
+            messages: list[dict[str, str]] = [
+                {"role": "system", "content": sys_text},
+                {"role": "user", "content": task["prompt"].strip()},
+            ]
+            raw_turns = []
+            clean_turns = []
+            submitted: list[str] = []
+            num_searches = 0
 
-        if any(has_explicit_cot_leak(t) for t in raw_turns):
-            leaks += 1
-        scored_turns = clean_turns if allow_explicit_think else raw_turns
-        total_turns += len(raw_turns)
-        total_searches += num_searches
-        verifier_kind = str(task.get("verifier") or "math")
-        score = score_agentic_episode(
-            submitted_answers=submitted,
-            gold_answer=str(task.get("gold_answer") or ""),
-            num_searches=num_searches,
-            assistant_turns=scored_turns,
-            verifier=verifier_kind,
-            test_code=str(task.get("test_code") or ""),
-            search_toll=0.0,
-            min_correct_reward=1.0,
-        )
-        fam = str(task.get("agentic_family") or verifier_kind)
-        per_family.setdefault(fam, []).append(score)
+            for turn_i in range(max_turns):
+                turn_txt = generate_turn_fn(messages)
+                if turn_txt is None:
+                    break
+                raw_turns.append(turn_txt)
+                action_txt = (
+                    strip_completed_think_prefix(turn_txt) if allow_explicit_think else turn_txt
+                )
+                clean_turns.append(action_txt)
+                messages.append({"role": "assistant", "content": action_txt})
+
+                parsed = parse_harness_action(action_txt, harness)
+                if parsed.kind == "submit_answer":
+                    submitted.append(parsed.payload)
+                    break
+                if turn_i + 1 >= max_turns:
+                    break
+                if parsed.kind == "run_python":
+                    total_runs += 1
+                    obs_body = sandbox_pool.submit_python(
+                        parsed.payload, harness, timeout_seconds=2.5
+                    ).result(timeout=6.0)
+                    obs_hdr = "Sandbox Output"
+                elif parsed.kind == "search_docs":
+                    num_searches += 1
+                    hits = kb.search(parsed.payload, top_k=3) if kb is not None else []
+                    obs_body = format_search_serp(parsed.payload, hits)
+                    obs_hdr = "Search Results"
+                else:
+                    obs_body = parsed.error or "Invalid tool call."
+                    obs_hdr = "Protocol Error"
+
+                messages.append({"role": "user", "content": f"[{obs_hdr}]\n{obs_body.strip()}"})
+
+            if any(has_explicit_cot_leak(t) for t in raw_turns):
+                leaks += 1
+            scored_turns = clean_turns if allow_explicit_think else raw_turns
+            total_turns += len(raw_turns)
+            total_searches += num_searches
+            verifier_kind = str(task.get("verifier") or "math")
+            score = score_agentic_episode(
+                submitted_answers=submitted,
+                gold_answer=str(task.get("gold_answer") or ""),
+                num_searches=num_searches,
+                assistant_turns=scored_turns,
+                verifier=verifier_kind,
+                test_code=str(task.get("test_code") or ""),
+                search_toll=0.0,
+                min_correct_reward=1.0,
+            )
+            fam = str(task.get("agentic_family") or verifier_kind)
+            per_family.setdefault(fam, []).append(score)
 
     all_scores = [s for vals in per_family.values() for s in vals]
     n = max(len(all_scores), 1)
@@ -789,6 +881,8 @@ def main(argv: list[str] | None = None) -> int:
                     )
 
                 if agentic_tasks:
+                    from src.omni_inference import generate_batch
+
                     row["agentic_ood"] = {}
 
                     def _omni_turn_gen(messages: list[dict[str, str]]) -> str | None:
@@ -803,14 +897,54 @@ def main(argv: list[str] | None = None) -> int:
                             omni,
                             seq,
                             vision_out=None,
-                            max_new_tokens=min(384, args.max_new_tokens, 3072 - len(seq)),
+                            max_new_tokens=min(512, args.max_new_tokens, 3072 - len(seq)),
                             stop_ids=stop_ids,
                             device=device,
                         )
                         body = gen_ids[:-1] if (gen_ids and gen_ids[-1] in stop_ids) else gen_ids
                         return tokenizer.decode(body, skip_special_tokens=False)
 
+                    def _omni_turns_batch_gen(
+                        messages_batch: list[list[dict[str, str]]]
+                    ) -> list[str | None]:
+                        seqs: list[list[int]] = []
+                        valid_pos: list[int] = []
+                        out: list[str | None] = [None] * len(messages_batch)
+                        for idx, messages in enumerate(messages_batch):
+                            parts = [
+                                f"{IM_START}{m['role']}\n{m['content']}{IM_END}\n"
+                                for m in messages
+                            ]
+                            parts.append(f"{IM_START}assistant\n")
+                            seq = tokenizer.encode("".join(parts), add_special_tokens=False)
+                            if len(seq) < 3072:
+                                valid_pos.append(idx)
+                                seqs.append(seq)
+                        if not seqs:
+                            return out
+                        budget = min(
+                            512,
+                            args.max_new_tokens,
+                            max(1, 3072 - min(len(s) for s in seqs)),
+                        )
+                        batch_out = generate_batch(
+                            omni,
+                            seqs,
+                            max_new_tokens=budget,
+                            temperature=0.0,
+                            stop_ids=stop_ids,
+                            decode_cache="incremental",
+                        )
+                        for idx, seq, raw_gen in zip(valid_pos, seqs, batch_out["token_ids"]):
+                            gen_ids = list(raw_gen)[: max(0, 3072 - len(seq))]
+                            body = (
+                                gen_ids[:-1] if (gen_ids and gen_ids[-1] in stop_ids) else gen_ids
+                            )
+                            out[idx] = tokenizer.decode(body, skip_special_tokens=False)
+                        return out
+
                     for h_name, h_spec in OOD_AGENTIC_HARNESSES.items():
+                        print(f"[agentic_ood:{spec.label}] running {h_name} ({len(agentic_tasks)} tasks)...", flush=True)
                         row["agentic_ood"][h_name] = evaluate_agentic_with_harness(
                             _omni_turn_gen,
                             agentic_tasks,
@@ -818,6 +952,8 @@ def main(argv: list[str] | None = None) -> int:
                             allow_explicit_think=False,
                             kb=kb,
                             sandbox_pool=sandbox_pool,
+                            generate_turns_batch_fn=_omni_turns_batch_gen,
+                            batch_size=max(args.batch_size, 16),
                         )
 
                 if args.run_memory_probe:

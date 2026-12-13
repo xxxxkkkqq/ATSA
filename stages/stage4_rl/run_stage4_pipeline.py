@@ -100,8 +100,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--group-size-4b", type=int, default=4)
     parser.add_argument("--prompts-per-step-4b", type=int, default=2)
     parser.add_argument("--max-turns-4b", type=int, default=5)
-    parser.add_argument("--max-turn-tokens-4b", type=int, default=384)
+    parser.add_argument("--max-turn-tokens-4b", type=int, default=512)
     parser.add_argument("--oversubscribe-groups-4b", type=int, default=4)
+    parser.add_argument("--kl-beta-4b", type=float, default=0.05)
+    parser.add_argument("--format-shaping-until-step-4b", type=int, default=150)
     parser.add_argument("--save-interval-4b", type=int, default=300)
     parser.add_argument("--curriculum", choices=("staircase", "uniform"), default="staircase")
     parser.add_argument("--final-pareto-alpha", type=float, default=0.75)
@@ -127,8 +129,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--prompts-per-step-4a and --prompts-per-step-4b must be >= 1")
     if args.max_new_tokens_4a < 1 or args.max_turns_4b < 1 or args.max_turn_tokens_4b < 16:
         raise ValueError("invalid Stage 4A/4B token or turn budgets")
-    if args.oversubscribe_groups_4b < 0:
-        raise ValueError("--oversubscribe-groups-4b must be >= 0")
+    if args.oversubscribe_groups_4b < 0 or args.format_shaping_until_step_4b < 0 or args.kl_beta_4b < 0.0:
+        raise ValueError("--oversubscribe-groups-4b, --format-shaping-until-step-4b, and --kl-beta-4b must be >= 0")
     if args.val_interval_4a < 1 or args.save_interval_4a < 1 or args.save_interval_4b < 1:
         raise ValueError("--val-interval-4a, --save-interval-4a, and --save-interval-4b must be >= 1")
     if not (0.0 <= args.final_pareto_alpha <= 1.0):
@@ -203,6 +205,10 @@ def _build_stage4b_cmd(
         str(args.max_turn_tokens_4b),
         "--oversubscribe-groups",
         str(args.oversubscribe_groups_4b),
+        "--kl-beta",
+        str(args.kl_beta_4b),
+        "--format-shaping-until-step",
+        str(args.format_shaping_until_step_4b),
         "--save-interval",
         str(args.save_interval_4b),
         "--curriculum",

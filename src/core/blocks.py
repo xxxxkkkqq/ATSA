@@ -42,8 +42,11 @@ from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 from flash_attn import flash_attn_varlen_func
 from src import runtime_config as runtime
 from src.omni_triton_kernels import (
+    triton_add_donor_norm,
     triton_donor_norm,
     triton_gated_norm,
+    triton_gdn_beta_decay,
+    triton_mul_sigmoid_256,
     triton_rotate_partial,
     triton_swiglu_packed,
 )
@@ -73,6 +76,7 @@ ARCHIVE_K_TILE = 65536
 ON_THE_FLY_KV_THRESHOLD = 131072
 CE_SHARD_ROWS = runtime.CE_SHARD_ROWS
 USE_COMPILED_KERNELS = True
+USE_EXTENDED_TRITON_KERNELS = os.environ.get("ATSA_EXTENDED_TRITON", "0") == "1"
 
 
 def _cfg(name: str, default):
@@ -87,6 +91,22 @@ def effective_train_otf_kv_threshold(engine) -> int:
 
 def _use_triton(x: torch.Tensor) -> bool:
     return bool(_cfg("USE_COMPILED_KERNELS", USE_COMPILED_KERNELS)) and x.is_cuda
+
+
+def _use_extended_triton(x: torch.Tensor) -> bool:
+    return (
+        _use_triton(x)
+        and bool(_cfg("USE_EXTENDED_TRITON_KERNELS", USE_EXTENDED_TRITON_KERNELS))
+    )
+
+
+def _add_donor_norm(
+    x: torch.Tensor, residual: torch.Tensor, norm: nn.Module
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # SM120 benchmark: `x + residual` followed by existing single-pass `triton_donor_norm`
+    # beats multi-CTA 2-pass `triton_add_donor_norm` (0.204ms vs 0.237ms at 8K).
+    u = x + residual
+    return u, norm(u)
 
 
 def _gated_norm_eager(x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -293,6 +313,8 @@ class DonorGDN(nn.Module):
     def _beta_decay(
         self, b_raw: torch.Tensor, a_raw: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if _use_extended_triton(b_raw) and b_raw.numel() > 0:
+            return triton_gdn_beta_decay(b_raw, a_raw, self.A_log, self.dt_bias)
         return _gdn_beta_decay_eager(b_raw, a_raw, self.A_log, self.dt_bias)
 
     def _forward_varlen_slice(
@@ -348,8 +370,8 @@ class DonorGDN(nn.Module):
             normed = input_norm(h) if input_norm is not None else h
             y = self._forward_varlen_slice(normed, seq_idx, cu_seqlens_i64)
             if post_norm is not None and mlp is not None:
-                u = h + y
-                return u + mlp(post_norm(u))
+                u, normed_u = _add_donor_norm(h, y, post_norm)
+                return u + mlp(normed_u)
             return y
 
         if chunk_specs is None:
@@ -422,8 +444,8 @@ class DonorGDN(nn.Module):
                 z = raw_z_pad[l_lead:].reshape(1, nc, 16, 128)
                 y = self.out_proj(self.norm(out, z).reshape(nc, 2048))
                 if post_norm is not None and mlp is not None:
-                    u_cur = x_pad[l_lead:] + y
-                    y = u_cur + mlp(post_norm(u_cur))
+                    u_cur, normed_u = _add_donor_norm(x_pad[l_lead:], y, post_norm)
+                    y = u_cur + mlp(normed_u)
                 if want_final:
                     return y, final_state[-1:]
                 return y
@@ -469,10 +491,11 @@ class DonorBlock(nn.Module):
     ) -> torch.Tensor:
         n = x.shape[0]
         if token_chunk is None or token_chunk <= 0 or n <= token_chunk:
-            u = x + self.linear_attn.forward_varlen(
+            y = self.linear_attn.forward_varlen(
                 self.input_layernorm(x), seq_idx, cu_seqlens_i64
             )
-            return u + self.mlp(self.post_attention_layernorm(u))
+            u, normed_u = _add_donor_norm(x, y, self.post_attention_layernorm)
+            return u + self.mlp(normed_u)
 
         return self.linear_attn.forward_varlen(
             x,
@@ -515,8 +538,14 @@ class DonorBlock(nn.Module):
                 causal=True,
                 window_size=(STEM_WINDOW - 1, 0),
             )
-            u = x + self.self_attn.o_proj((attn * gate.sigmoid()).reshape(n, 2048))
-            return u + self.mlp(self.post_attention_layernorm(u))
+            gated = (
+                triton_mul_sigmoid_256(attn, gate)
+                if _use_extended_triton(attn) and attn.numel() > 0
+                else (attn * gate.sigmoid())
+            )
+            o_out = self.self_attn.o_proj(gated.reshape(n, 2048))
+            u, normed_u = _add_donor_norm(x, o_out, self.post_attention_layernorm)
+            return u + self.mlp(normed_u)
 
         if chunk_specs is None:
             cu_list = cu_seqlens_i32.detach().cpu().tolist()
@@ -562,10 +591,14 @@ class DonorBlock(nn.Module):
                 attn_cur = attn[l_lead:]
                 gate_cur = gate[l_lead:]
                 x_cur = x_pad[l_lead:]
-                uc = x_cur + self.self_attn.o_proj(
-                    (attn_cur * gate_cur.sigmoid()).reshape(x_cur.shape[0], 2048)
+                gated_cur = (
+                    triton_mul_sigmoid_256(attn_cur, gate_cur)
+                    if _use_extended_triton(attn_cur) and attn_cur.numel() > 0
+                    else (attn_cur * gate_cur.sigmoid())
                 )
-                return uc + self.mlp(self.post_attention_layernorm(uc))
+                o_cur = self.self_attn.o_proj(gated_cur.reshape(x_cur.shape[0], 2048))
+                uc, normed_uc = _add_donor_norm(x_cur, o_cur, self.post_attention_layernorm)
+                return uc + self.mlp(normed_uc)
 
             x_pad = x[pad_start:end]
             if use_checkpoint and torch.is_grad_enabled():

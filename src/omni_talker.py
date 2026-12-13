@@ -92,7 +92,7 @@ class SpeechTalker(nn.Module):
         )
         self.norm = nn.RMSNorm(768, eps=1e-6, dtype=torch.bfloat16)
         self.mimi = MimiModel.from_pretrained(
-            str(mimi_dir), local_files_only=True, torch_dtype=torch.float32
+            str(mimi_dir), local_files_only=True, dtype=torch.float32
         )
         self.mimi.requires_grad_(False)
 

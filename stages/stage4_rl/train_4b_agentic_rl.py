@@ -46,6 +46,7 @@ from src.agentic_rl import (  # noqa: E402
     HarnessSpec,
     OfflineKnowledgeSearch,
     ParametricVariantGenerator,
+    format_harness_action,
     format_search_serp,
     generate_protocol_warmup_episode,
     parse_harness_action,
@@ -67,7 +68,6 @@ from src.phase_trainer_common import (  # noqa: E402
     prune_old_checkpoints,
     resolve_chat_stop_ids,
     resolve_recorded_checkpoint,
-    sample_top_p,
 )
 from src.rlvr_core import (  # noqa: E402
     HostWARPAnchorBuffer,
@@ -94,6 +94,10 @@ FALLBACK_TASKS_JSONL = Path(
 )
 DEFAULT_SFT_REPLAY_DIR = Path("/data/turing-language-lab/omni-modal/prepared-v3/phase-2")
 DEFAULT_CPT_REPLAY_DIR = Path("/data/turing-language-lab/omni-modal/prepared-v3/phase-2b-32k")
+DEFAULT_MATH_TIR_DIR = Path("/data/turing-language-lab/omni-modal/prepared-v3/phase-4b-math-tir")
+DEFAULT_MATH_TIR_DEMOS_JSONL = DEFAULT_MATH_TIR_DIR / "tir_multiturn_demos.jsonl"
+DEFAULT_MATH_SFT_REPLAY_DIR = DEFAULT_MATH_TIR_DIR / "clean_math_sft_shards"
+DEFAULT_EXTRA_TASKS_JSONL = DEFAULT_MATH_TIR_DIR / "tasks_2025_comp_math.jsonl"
 FROZEN_OMNI_ENCODER_PREFIXES = (
     "vision.patch_embed.",
     "vision.pos_embed",
@@ -130,6 +134,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--sft-replay-dir", type=Path, default=DEFAULT_SFT_REPLAY_DIR)
     parser.add_argument("--cpt-replay-dir", type=Path, default=DEFAULT_CPT_REPLAY_DIR)
+    parser.add_argument(
+        "--math-tir-demos-jsonl",
+        type=Path,
+        default=DEFAULT_MATH_TIR_DEMOS_JSONL,
+        help="Optional sandbox-verified multi-turn Python/SymPy TIR demos for protocol warmup.",
+    )
+    parser.add_argument(
+        "--math-sft-replay-dir",
+        type=Path,
+        default=DEFAULT_MATH_SFT_REPLAY_DIR,
+        help="Optional packed clean zero-<think> math derivation SFT shards for replay rotation.",
+    )
+    parser.add_argument(
+        "--extra-tasks-jsonl",
+        type=Path,
+        default=DEFAULT_EXTRA_TASKS_JSONL,
+        help="Optional extra verified Stage 4B tasks (e.g. 2025 MathArena comp_math) appended in memory.",
+    )
     parser.add_argument("--parent-manifest", type=Path, default=DEFAULT_PARENT_MANIFEST)
     parser.add_argument("--donor-dir", type=Path, default=DEFAULT_DONOR_DIR)
     parser.add_argument("--whisper-dir", type=Path, default=DEFAULT_WHISPER_DIR)
@@ -156,12 +178,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--protocol-warmup-steps",
         type=int,
-        default=64,
-        help="Cold-start multi-turn protocol SFT steps on --mode start (0 disables).",
+        default=192,
+        help="Cold-start multi-turn protocol & Math-TIR SFT steps on --mode start (0 disables).",
     )
     parser.add_argument("--protocol-warmup-lr", type=float, default=1.2e-5)
     parser.add_argument("--search-toll", type=float, default=0.02)
     parser.add_argument("--min-correct-reward", type=float, default=0.70)
+    parser.add_argument(
+        "--format-shaping-until-step",
+        type=int,
+        default=150,
+        help="Apply <=0.15 protocol-compliance shaping only while step < this threshold (0 disables completely).",
+    )
     parser.add_argument("--temperature", type=float, default=0.85)
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--lr", type=float, default=1.5e-6)
@@ -175,6 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kl-beta", type=float, default=0.03)
     parser.add_argument("--sft-replay-weight", type=float, default=0.15)
     parser.add_argument("--cpt-replay-weight", type=float, default=0.05)
+    parser.add_argument("--math-sft-replay-weight", type=float, default=0.05)
     parser.add_argument("--ema-decay", type=float, default=0.995)
     parser.add_argument("--slerp-alpha", type=float, default=0.50)
     parser.add_argument("--anchor-refresh-interval", type=int, default=150)
@@ -211,6 +240,10 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser | No
         fail("coverage/evaluation counts must be non-negative and max-updates positive")
     if args.protocol_warmup_steps < 0 or args.protocol_warmup_lr <= 0.0:
         fail("--protocol-warmup-steps must be >= 0 and --protocol-warmup-lr > 0")
+    if args.format_shaping_until_step < 0:
+        fail("--format-shaping-until-step must be >= 0")
+    if args.sft_replay_weight < 0.0 or args.cpt_replay_weight < 0.0 or args.math_sft_replay_weight < 0.0:
+        fail("replay weights must be non-negative")
     if args.prompts_per_step < 1 or args.oversubscribe_groups < 0:
         fail("--prompts-per-step >= 1 and --oversubscribe-groups >= 0 required")
     if not (0.0 <= args.parametric_ratio <= 1.0):
@@ -277,6 +310,10 @@ def build_phase4b_contract(args: argparse.Namespace, init_ckpt: Path | None) -> 
         "kl_beta": float(args.kl_beta),
         "sft_replay_weight": float(args.sft_replay_weight),
         "cpt_replay_weight": float(args.cpt_replay_weight),
+        "math_sft_replay_weight": float(args.math_sft_replay_weight),
+        "math_tir_demos_jsonl": str(args.math_tir_demos_jsonl) if args.math_tir_demos_jsonl is not None else None,
+        "math_sft_replay_dir": str(args.math_sft_replay_dir) if args.math_sft_replay_dir is not None else None,
+        "extra_tasks_jsonl": str(args.extra_tasks_jsonl) if args.extra_tasks_jsonl is not None else None,
         "ema_decay": float(args.ema_decay),
         "slerp_alpha": float(args.slerp_alpha),
         "anchor_refresh_interval": int(args.anchor_refresh_interval),
@@ -660,14 +697,14 @@ def decode_turn_with_snapshots(
     ep_budgets_active = ep_budgets_t.clone()
     cur_tok = next_tok
 
-    def _build_graph(tok: Any) -> Any:
-        if not use_cuda_graph or int(tok.numel()) < 4:
+    def _build_graph(tok: Any, remaining_steps: int) -> Any:
+        if not use_cuda_graph or int(tok.numel()) < 8 or remaining_steps < 48:
             return None
         if temperature <= 1e-5:
             return CudaGraphGreedyDecode(cache, tok)
         return CudaGraphTopPSampleDecode(cache, tok, temperature=temperature, top_p=top_p)
 
-    graph_runner = _build_graph(cur_tok)
+    graph_runner = _build_graph(cur_tok, wave_budget - 1)
     try:
         for step_idx in range(1, wave_budget):
             if compact_interval > 0 and (step_idx % compact_interval == 0):
@@ -684,7 +721,7 @@ def decode_turn_with_snapshots(
                     ep_budgets_active = ep_budgets_active.index_select(0, keep_local)
                     cur_tok = cur_tok.index_select(0, keep_local)
                     done_active = torch.zeros((n_alive,), dtype=torch.bool, device=device)
-                    graph_runner = _build_graph(cur_tok) if remaining >= 32 else None
+                    graph_runner = _build_graph(cur_tok, remaining)
 
             if graph_runner is not None:
                 sampled = graph_runner.step(cur_tok).clone()
@@ -697,15 +734,19 @@ def decode_turn_with_snapshots(
             token_buf[active_orig, step_idx] = torch.where(still_alive, sampled, 0)
             gen_lens[active_orig] += still_alive.to(torch.long)
             step_stop = torch.isin(sampled, stop_t) | ((step_idx + 1) >= ep_budgets_active)
-            newly_done = still_alive & step_stop
-            if bool(newly_done.any().item()):
-                done_active = done_active | step_stop
-                if capture_snapshots:
+            if capture_snapshots:
+                newly_done = still_alive & step_stop
+                if bool(newly_done.any().item()):
+                    done_active = done_active | step_stop
                     for local_slot in torch.nonzero(newly_done, as_tuple=False).flatten().tolist():
                         l_idx = int(local_slot)
                         orig_i = int(active_orig[l_idx].item())
                         snapshots[orig_i] = snapshot_cache_slot(cache, l_idx)
-                if bool(done_active.all().item()):
+                    if bool(done_active.all().item()):
+                        break
+            else:
+                done_active = done_active | step_stop
+                if compact_interval <= 0 and bool(done_active.all().item()):
                     break
     finally:
         del graph_runner
@@ -870,7 +911,7 @@ def rollout_multiplexed_agentic_groups(
                 omni,
                 max_new_tokens=cache_extra,
                 logits_dtype="bf16",
-                fused_norms=False,
+                fused_norms=True,
             )
             turn_init_logits = cache.prefill_grouped(prompts, group_size)
             live_eps: list[_InFlightEpisode] = list(episodes)
@@ -1101,7 +1142,7 @@ def rollout_multiplexed_agentic_groups(
         omni.engine.gradient_checkpointing = prev_ckpt
 
 
-SUPER_PACK_MAX_TOKENS = 12288
+SUPER_PACK_MAX_TOKENS = 8192
 
 
 def merge_agentic_packs(
@@ -1273,6 +1314,103 @@ def load_curated_agentic_pool(tasks_jsonl: Path | None) -> list[dict[str, Any]]:
     return pool
 
 
+def merge_extra_curated_tasks(
+    curated_pool: list[dict[str, Any]],
+    extra_jsonl: Path | None,
+) -> int:
+    """Append deduplicated verified tasks from `extra_jsonl` into `curated_pool` in place."""
+    if extra_jsonl is None or not Path(extra_jsonl).is_file():
+        return 0
+    extra = load_curated_agentic_pool(extra_jsonl)
+    if not extra:
+        return 0
+    seen_ids = {str(item.get("task_id") or "") for item in curated_pool}
+    seen_prompts = {" ".join(str(item.get("prompt") or "").lower().split()) for item in curated_pool}
+    added = 0
+    for item in extra:
+        tid = str(item.get("task_id") or "")
+        pkey = " ".join(str(item.get("prompt") or "").lower().split())
+        if (tid and tid in seen_ids) or (pkey and pkey in seen_prompts):
+            continue
+        if tid:
+            seen_ids.add(tid)
+        if pkey:
+            seen_prompts.add(pkey)
+        curated_pool.append(item)
+        added += 1
+    return added
+
+
+def load_math_tir_demos(path: Path | None) -> list[dict[str, Any]]:
+    """Load sandbox-verified multi-turn Math-TIR demonstrations (strictly zero-`<think>`)."""
+    if path is None or not Path(path).is_file():
+        return []
+    demos: list[dict[str, Any]] = []
+    with Path(path).open("r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            problem = str(row.get("problem") or "").strip()
+            gold = str(row.get("gold_answer") or "").strip()
+            turns = row.get("code_turns") or []
+            if not problem or not gold or not isinstance(turns, list) or not turns:
+                continue
+            if has_explicit_cot_leak(problem) or has_explicit_cot_leak(gold):
+                continue
+            clean_turns: list[dict[str, str]] = []
+            valid = True
+            for t in turns:
+                if not isinstance(t, dict):
+                    valid = False
+                    break
+                code = str(t.get("code") or "").strip()
+                out = str(t.get("sandbox_out") or "(no output)").strip()
+                if not code or has_explicit_cot_leak(code) or has_explicit_cot_leak(out):
+                    valid = False
+                    break
+                clean_turns.append({"code": code, "sandbox_out": out})
+            if not valid or not clean_turns:
+                continue
+            demos.append(
+                {
+                    "demo_id": str(row.get("demo_id") or f"tir:{len(demos)}"),
+                    "problem": problem,
+                    "gold_answer": gold,
+                    "code_turns": clean_turns,
+                    "has_error_recovery": bool(row.get("has_error_recovery")),
+                }
+            )
+    return demos
+
+
+def render_tir_demo_episode(demo: dict[str, Any], spec: HarnessSpec) -> dict[str, Any]:
+    """Render a protocol-agnostic sandbox-verified Math-TIR trajectory into `spec`'s harness syntax."""
+    prompt = (
+        f"{demo['problem']}\n\n"
+        "You may write Python/SymPy scripts to compute and verify your calculation, "
+        "then submit the exact final value."
+    )
+    turns: list[tuple[str, str | None, str | None]] = []
+    for t in demo["code_turns"]:
+        code = str(t["code"]).strip()
+        obs = str(t.get("sandbox_out") or "(no output)").strip()
+        if spec.os_persona == "windows_powershell" and "/workspace/" in obs:
+            obs = obs.replace("/workspace/", f"{spec.workspace_root}\\")
+        turns.append((format_harness_action("run_python", code, spec), "Sandbox Output", obs))
+    gold = str(demo["gold_answer"]).strip()
+    turns.append((format_harness_action("submit_answer", gold, spec), None, None))
+    return {
+        "prompt": prompt,
+        "turns": turns,
+        "gold_answer": gold,
+        "submitted_answer": gold,
+        "verifier": "math",
+        "test_code": "",
+        "has_error_recovery": bool(demo.get("has_error_recovery")),
+    }
+
+
 def run_agentic_eval(
     omni: Any,
     tokenizer: Any,
@@ -1433,6 +1571,8 @@ def run_protocol_warmup(
     *,
     kb: OfflineKnowledgeSearch | None,
     sft_iter: Any,
+    math_sft_iter: Any = None,
+    tir_demos: list[dict[str, Any]] | None = None,
     steps: int,
     base_lr: float,
     source_lr_scale: float,
@@ -1445,14 +1585,15 @@ def run_protocol_warmup(
     device: Any,
     batch_size: int = 4,
     sft_replay_weight: float = 0.5,
+    max_episode_tokens: int = 2048,
 ) -> dict[str, float]:
-    """Brief SFT warmup teaching tool + `submit_answer` syntax across all 3 protocols."""
+    """Brief SFT warmup teaching tool, Math-TIR error-recovery & `submit_answer` across all 3 protocols."""
     import torch
     from src.omni_core import CE_SHARD_ROWS, build_packed_metadata, build_sweep2_schedule, sharded_tied_ce_loss
     from tools.prepare_omni_dataset import IM_END, IM_START
 
     if steps <= 0:
-        return {"steps": 0, "mean_ce": 0.0, "last_ce": 0.0, "wall_s": 0.0}
+        return {"steps": 0, "mean_ce": 0.0, "last_ce": 0.0, "wall_s": 0.0, "tir_episodes": 0.0}
 
     _, im_end_id = resolve_chat_stop_ids(tokenizer)
     param_groups, trainable_params = configure_phase4_rlvr_parameters(
@@ -1466,12 +1607,30 @@ def run_protocol_warmup(
     group_base_lrs = [float(g["lr"]) for g in param_groups]
     warmup_opt = build_optimizer(param_groups, optimizer_name, weight_decay)
     rng = random.Random(seed + 4_200_001)
+    tir_list = list(tir_demos) if tir_demos else []
+    err_rec_demos = [d for d in tir_list if d.get("has_error_recovery")]
+    clean_tir_demos = [d for d in tir_list if not d.get("has_error_recovery")]
 
     prev_ckpt = omni.engine.gradient_checkpointing
     omni.engine.gradient_checkpointing = True
     omni.train()
     ce_vals: list[float] = []
+    tir_episodes_used = 0
     t0 = time.monotonic()
+
+    def _encode_demo_episode(spec: HarnessSpec, demo: dict[str, Any]) -> tuple[list[int], list[tuple[int, int]]]:
+        seq = format_initial_agentic_prefix(tokenizer, spec, demo["prompt"])
+        spans: list[tuple[int, int]] = []
+        for asst_txt, obs_hdr, obs_body in demo["turns"]:
+            start = len(seq)
+            asst_ids = tokenizer.encode(asst_txt, add_special_tokens=False) + [im_end_id]
+            seq.extend(asst_ids)
+            spans.append((start, len(seq)))
+            if obs_hdr is not None and obs_body is not None:
+                obs_txt = f"\n{IM_START}user\n[{obs_hdr}]\n{obs_body.strip()}{IM_END}\n{IM_START}assistant\n"
+                seq.extend(tokenizer.encode(obs_txt, add_special_tokens=False))
+        return seq, spans
+
     try:
         for w_step in range(1, steps + 1):
             frac = float(w_step - 1) / float(max(steps - 1, 1))
@@ -1492,17 +1651,24 @@ def run_protocol_warmup(
                     if (b_i % 2 == 0)
                     else sample_harness_spec(rng, curriculum="uniform")
                 )
-                demo = generate_protocol_warmup_episode(ep_seed, spec, kb=kb)
-                seq = format_initial_agentic_prefix(tokenizer, spec, demo["prompt"])
-                spans: list[tuple[int, int]] = []
-                for asst_txt, obs_hdr, obs_body in demo["turns"]:
-                    start = len(seq)
-                    asst_ids = tokenizer.encode(asst_txt, add_special_tokens=False) + [im_end_id]
-                    seq.extend(asst_ids)
-                    spans.append((start, len(seq)))
-                    if obs_hdr is not None and obs_body is not None:
-                        obs_txt = f"\n{IM_START}user\n[{obs_hdr}]\n{obs_body.strip()}{IM_END}\n{IM_START}assistant\n"
-                        seq.extend(tokenizer.encode(obs_txt, add_special_tokens=False))
+                used_tir = False
+                if tir_list and rng.random() >= 0.35:
+                    if err_rec_demos and rng.random() < 0.45:
+                        raw_demo = rng.choice(err_rec_demos)
+                    else:
+                        raw_demo = rng.choice(clean_tir_demos or tir_list)
+                    demo = render_tir_demo_episode(raw_demo, spec)
+                    seq, spans = _encode_demo_episode(spec, demo)
+                    if len(seq) <= max_episode_tokens:
+                        used_tir = True
+                    else:
+                        demo = generate_protocol_warmup_episode(ep_seed, spec, kb=kb)
+                        seq, spans = _encode_demo_episode(spec, demo)
+                else:
+                    demo = generate_protocol_warmup_episode(ep_seed, spec, kb=kb)
+                    seq, spans = _encode_demo_episode(spec, demo)
+                if used_tir:
+                    tir_episodes_used += 1
                 seqs.append(seq)
                 spans_list.append(spans)
 
@@ -1529,8 +1695,16 @@ def run_protocol_warmup(
             ce_loss.backward()
             del ce_loss, sup_h, flat_dev, mask_dev, targets_dev, packed, schedule
 
-            if sft_iter is not None and sft_replay_weight > 0.0:
-                sft_batch = next(sft_iter)
+            warmup_replay_iter = None
+            if sft_iter is not None and math_sft_iter is not None:
+                warmup_replay_iter = sft_iter if (w_step % 2 == 1) else math_sft_iter
+            elif sft_iter is not None:
+                warmup_replay_iter = sft_iter
+            elif math_sft_iter is not None:
+                warmup_replay_iter = math_sft_iter
+
+            if warmup_replay_iter is not None and sft_replay_weight > 0.0:
+                sft_batch = next(warmup_replay_iter)
                 sft_loss = compute_supervised_replay_loss(omni, sft_batch, device)
                 (float(sft_replay_weight) * sft_loss).backward()
                 del sft_loss, sft_batch
@@ -1551,6 +1725,7 @@ def run_protocol_warmup(
         "mean_ce": sum(ce_vals) / max(len(ce_vals), 1),
         "last_ce": ce_vals[-1] if ce_vals else 0.0,
         "wall_s": time.monotonic() - t0,
+        "tir_episodes": float(tir_episodes_used),
     }
 
 
@@ -1605,6 +1780,7 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
         fam: init_tier for fam in ParametricVariantGenerator.FAMILIES
     }
     curated_pool = load_curated_agentic_pool(args.tasks_jsonl)
+    extra_tasks_added = merge_extra_curated_tasks(curated_pool, args.extra_tasks_jsonl)
     eval_pool = (
         load_curated_agentic_pool(args.eval_tasks_jsonl)
         if args.eval_tasks_jsonl is not None and Path(args.eval_tasks_jsonl).is_file()
@@ -1630,8 +1806,10 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
 
     sft_ds: OmniShardDataset | None = None
     cpt_ds: OmniShardDataset | None = None
+    math_sft_ds: OmniShardDataset | None = None
     sft_iter = None
     cpt_iter = None
+    math_sft_iter = None
     replay_ep_cap = max(4096, args.replay_batch_tokens * 2)
     if (args.sft_replay_weight > 0.0 or (args.mode == "start" and args.protocol_warmup_steps > 0)) and args.sft_replay_dir.is_dir():
         sft_ds = OmniShardDataset(
@@ -1667,13 +1845,41 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
         cpt_iter = cpt_ds.iter_batches(
             device, shuffle=True, infinite=True, prefetch=0, decode_workers=1
         )
+    if (
+        (args.math_sft_replay_weight > 0.0 or (args.mode == "start" and args.protocol_warmup_steps > 0))
+        and args.math_sft_replay_dir is not None
+        and (Path(args.math_sft_replay_dir) / "manifest.json").is_file()
+    ):
+        math_sft_ds = OmniShardDataset(
+            args.math_sft_replay_dir,
+            split="train",
+            max_batch_tokens=args.replay_batch_tokens,
+            max_episode_tokens=replay_ep_cap,
+            max_batch_images=0,
+            max_batch_videos=0,
+            max_batch_audios=0,
+            max_batch_episodes=16,
+            max_image_dim=args.max_image_dim,
+            whisper_dir=args.whisper_dir,
+            seed=args.seed + 1999,
+        )
+        math_sft_iter = math_sft_ds.iter_batches(
+            device, shuffle=True, infinite=True, prefetch=0, decode_workers=1
+        )
 
+    math_tir_demos = (
+        load_math_tir_demos(args.math_tir_demos_jsonl)
+        if args.mode == "start" and args.protocol_warmup_steps > 0
+        else []
+    )
     if args.mode == "start" and args.protocol_warmup_steps > 0:
         warmup_stats = run_protocol_warmup(
             omni,
             tokenizer,
             kb=kb,
             sft_iter=sft_iter,
+            math_sft_iter=math_sft_iter,
+            tir_demos=math_tir_demos,
             steps=args.protocol_warmup_steps,
             base_lr=args.protocol_warmup_lr,
             source_lr_scale=args.source_lr_scale,
@@ -1684,6 +1890,7 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
             grad_clip=args.grad_clip,
             seed=args.seed,
             device=device,
+            max_episode_tokens=min(args.max_episode_tokens, 2048),
         )
         append_progress(
             log_path,
@@ -1691,6 +1898,8 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
             step=0,
             phase="4b",
             warmup_steps=int(warmup_stats["steps"]),
+            warmup_tir_episodes=int(warmup_stats.get("tir_episodes", 0)),
+            warmup_tir_pool=len(math_tir_demos),
             warmup_mean_ce=round(float(warmup_stats["mean_ce"]), 4),
             warmup_last_ce=round(float(warmup_stats["last_ce"]), 4),
             warmup_wall_s=round(float(warmup_stats["wall_s"]), 2),
@@ -1749,6 +1958,9 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
         trainable_tensors=len(trainable_params),
         knowledge_db_loaded=kb is not None,
         curated_agentic_pool=len(curated_pool),
+        extra_tasks_loaded=extra_tasks_added,
+        math_tir_demos_loaded=len(math_tir_demos),
+        math_sft_replay_loaded=math_sft_iter is not None,
         eval_task_count=len(eval_pool),
         **coverage_fields(coverage),
     )
@@ -1770,10 +1982,10 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
         append_progress(log_path, event="checkpoint", step=step, phase="4b",
                         checkpoint_dir=str(ckpt_dir), **coverage_fields(coverage))
 
-    max_buffer_lag = 2
+    max_buffer_lag = 3
     max_waves = 3
     signal_group_buffer: deque[dict[str, Any]] = deque(
-        maxlen=max(8, args.prompts_per_step * 4)
+        maxlen=max(12, args.prompts_per_step * 6)
     )
     zero_var_streak = 0
 
@@ -1872,6 +2084,9 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
                             }
                         )
 
+                use_format_shaping = (
+                    args.format_shaping_until_step > 0 and step < args.format_shaping_until_step
+                )
                 wave_results = rollout_multiplexed_agentic_groups(
                     omni,
                     tokenizer,
@@ -1889,6 +2104,7 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
                     top_p=args.top_p,
                     device=device,
                     compute_old_logprobs=False,
+                    allow_format_shaping=use_format_shaping,
                 )
                 round_results.extend(wave_results)
                 if coverage is not None:
@@ -1941,7 +2157,7 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
                 )
                 if coverage is not None and (
                     coverage.coverage_complete
-                    or coverage.coverage_metrics()["scored"] - last_saved_scored >= args.save_interval * 6
+                    or coverage.coverage_metrics()["scored"] - last_saved_scored >= max(500, args.save_interval * 2)
                 ):
                     save_training_state()
                 continue
@@ -2021,25 +2237,28 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
             t_replay_start = time.monotonic()
             sft_loss_val = 0.0
             cpt_loss_val = 0.0
-            has_sft = sft_iter is not None and args.sft_replay_weight > 0.0
-            has_cpt = cpt_iter is not None and args.cpt_replay_weight > 0.0
-            run_sft = has_sft and (not has_cpt or (step % 2 == 0))
-            run_cpt = has_cpt and (not has_sft or (step % 2 == 1))
-            if run_sft:
-                sft_scale = args.sft_replay_weight * (2.0 if has_cpt else 1.0)
-                sft_batch = next(sft_iter)
-                sft_loss = compute_supervised_replay_loss(omni, sft_batch, device)
-                sft_loss_val = float(sft_loss.item())
-                (sft_loss * sft_scale).backward()
-                del sft_batch, sft_loss
-
-            if run_cpt:
-                cpt_scale = args.cpt_replay_weight * (2.0 if has_sft else 1.0)
-                cpt_batch = next(cpt_iter)
-                cpt_loss = compute_supervised_replay_loss(omni, cpt_batch, device)
-                cpt_loss_val = float(cpt_loss.item())
-                (cpt_loss * cpt_scale).backward()
-                del cpt_batch, cpt_loss
+            math_sft_loss_val = 0.0
+            active_replays: list[tuple[str, Any, float]] = []
+            if sft_iter is not None and args.sft_replay_weight > 0.0:
+                active_replays.append(("sft", sft_iter, float(args.sft_replay_weight)))
+            if cpt_iter is not None and args.cpt_replay_weight > 0.0:
+                active_replays.append(("cpt", cpt_iter, float(args.cpt_replay_weight)))
+            if math_sft_iter is not None and args.math_sft_replay_weight > 0.0:
+                active_replays.append(("math_sft", math_sft_iter, float(args.math_sft_replay_weight)))
+            if active_replays:
+                r_name, r_iter, r_weight = active_replays[step % len(active_replays)]
+                r_scale = r_weight * float(len(active_replays))
+                r_batch = next(r_iter)
+                r_loss = compute_supervised_replay_loss(omni, r_batch, device)
+                r_val = float(r_loss.item())
+                (r_loss * r_scale).backward()
+                del r_batch, r_loss
+                if r_name == "sft":
+                    sft_loss_val = r_val
+                elif r_name == "cpt":
+                    cpt_loss_val = r_val
+                else:
+                    math_sft_loss_val = r_val
             t_replay = time.monotonic() - t_replay_start
 
             # Compute exact pre-step `old_logprobs` only for surplus `has_signal` groups entering `signal_group_buffer`
@@ -2086,6 +2305,7 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
                     clip_frac=total_clip,
                     sft_replay_loss=sft_loss_val,
                     cpt_replay_loss=cpt_loss_val,
+                    math_sft_replay_loss=math_sft_loss_val,
                     grad_norm=grad_norm,
                     rl_tokens=rl_tokens,
                     used_buffered_groups=used_buffered_groups,
@@ -2100,10 +2320,22 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
                     t_opt_warp=round(t_opt_warp, 3),
                     task_success_rate=sum(r >= args.min_correct_reward for r in all_rewards) / max(len(all_rewards), 1),
                     format_only_rate=sum(0 < r < args.min_correct_reward for r in all_rewards) / max(len(all_rewards), 1),
+                    format_shaping_active=(
+                        args.format_shaping_until_step > 0 and (step - 1) < args.format_shaping_until_step
+                    ),
                     **coverage_fields(coverage),
                 )
 
-            if step == 1 or step % args.save_interval == 0 or finished:
+            if (
+                step == 1
+                or step % args.save_interval == 0
+                or finished
+                or (
+                    coverage is not None
+                    and coverage.coverage_metrics()["scored"] - last_saved_scored
+                    >= max(500, args.save_interval * 2)
+                )
+            ):
                 save_training_state()
             step_wall_t0 = time.monotonic()
 
@@ -2163,6 +2395,8 @@ def train_phase4b_agentic(args: argparse.Namespace) -> int:
             sft_ds.close()
         if cpt_ds is not None:
             cpt_ds.close()
+        if math_sft_ds is not None:
+            math_sft_ds.close()
 
     return 0
 

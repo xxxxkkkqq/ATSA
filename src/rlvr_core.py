@@ -18,6 +18,7 @@ Implements the four-pillar Phase 4 design (`docs/omni-modal-and-execution-plan.m
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 import math
 from typing import Any
 
@@ -26,7 +27,9 @@ from torch import nn
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
+from src.core.blocks import _use_extended_triton
 from src.omni_core import CE_SHARD_ROWS, HIDDEN, VOCAB, require_cuda
+from src.omni_triton_kernels import triton_ce_bwd_inplace_vec, triton_ce_logprobs
 
 
 def compute_rloo_advantages(rewards: torch.Tensor | list[float]) -> tuple[torch.Tensor, bool]:
@@ -74,6 +77,18 @@ def sharded_selected_logprobs(
     n_rows = hidden.shape[0]
     out = torch.empty((n_rows,), dtype=torch.float32, device=hidden.device)
     if n_rows == 0:
+        return out
+    use_triton_lp = _use_extended_triton(hidden) and not torch.cuda.is_current_stream_capturing()
+    if use_triton_lp:
+        eff_rows = max(int(shard_rows), 1024)
+        logits_buf = torch.empty((min(eff_rows, n_rows), VOCAB), dtype=hidden.dtype, device=hidden.device)
+        w_t = weight.t()
+        for start in range(0, n_rows, eff_rows):
+            end = min(start + eff_rows, n_rows)
+            logits_c = logits_buf[: end - start]
+            torch.matmul(hidden[start:end], w_t, out=logits_c)
+            logp_c, _ = triton_ce_logprobs(logits_c, targets[start:end])
+            out[start:end].copy_(logp_c)
         return out
     for start in range(0, n_rows, shard_rows):
         end = min(start + shard_rows, n_rows)
@@ -164,6 +179,105 @@ def sharded_rloo_kl_loss(
         return total_tok.sum(), surr.sum(), kl_tok.sum(), is_clipped.sum()
 
     if torch.is_grad_enabled() and (hidden.requires_grad or weight.requires_grad):
+        use_triton_rloo = (
+            _use_extended_triton(hidden) and not torch.cuda.is_current_stream_capturing()
+        )
+        if use_triton_rloo:
+            eff_rows = max(int(shard_rows), 1024)
+            norm = 1.0 if wt is not None else inv_rows
+
+            class _TritonRLOOKL1PassFn(torch.autograd.Function):
+                @staticmethod
+                def forward(ctx, h_in: torch.Tensor, w_in: torch.Tensor):
+                    need_h = bool(h_in.requires_grad)
+                    need_w = bool(w_in.requires_grad)
+                    grad_h = torch.empty_like(h_in) if need_h else None
+                    grad_w = torch.zeros_like(w_in) if need_w else None
+                    acc = torch.zeros((4,), dtype=torch.float32, device=h_in.device)
+                    logits_buf = torch.empty(
+                        (min(eff_rows, n_rows), VOCAB), dtype=h_in.dtype, device=h_in.device
+                    )
+                    w_t = w_in.t()
+                    for start in range(0, n_rows, eff_rows):
+                        end = min(start + eff_rows, n_rows)
+                        cur = end - start
+                        hc = h_in[start:end]
+                        yc = targets[start:end]
+                        logits_c = logits_buf[:cur]
+                        with torch.no_grad():
+                            torch.matmul(hc, w_t, out=logits_c)
+                            logp_c, lse_c = triton_ce_logprobs(logits_c, yc)
+                        old_c = old_lp[start:end]
+                        anc_c = anc_lp[start:end]
+                        adv_c = adv[start:end]
+                        wt_c = wt[start:end] if wt is not None else None
+                        with torch.enable_grad():
+                            lp_var = logp_c.detach().requires_grad_(True)
+                            ratio = torch.exp((lp_var - old_c).clamp(-20.0, 20.0))
+                            clipped_ratio = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high)
+                            unclipped = ratio * adv_c
+                            clipped = clipped_ratio * adv_c
+                            surr = -torch.minimum(unclipped, clipped)
+                            is_clipped = (clipped < unclipped).float()
+                            log_ref_ratio = (anc_c - lp_var).clamp(-20.0, 20.0)
+                            kl_tok = torch.exp(log_ref_ratio) - log_ref_ratio - 1.0
+                            total_tok = surr + kl_beta * kl_tok
+                            if wt_c is not None:
+                                t_s = (total_tok * wt_c).sum()
+                                p_s = (surr * wt_c).sum()
+                                k_s = (kl_tok * wt_c).sum()
+                                c_s = (is_clipped * wt_c).sum()
+                            else:
+                                t_s = total_tok.sum()
+                                p_s = surr.sum()
+                                k_s = kl_tok.sum()
+                                c_s = is_clipped.sum()
+                            (d_lp,) = torch.autograd.grad(t_s, lp_var)
+                        with torch.no_grad():
+                            acc[0].add_(t_s.detach())
+                            acc[1].add_(p_s.detach())
+                            acc[2].add_(k_s.detach())
+                            acc[3].add_(c_s.detach())
+                            if need_h or need_w:
+                                row_scales = (-d_lp.detach() * norm).contiguous()
+                                dlogits = triton_ce_bwd_inplace_vec(
+                                    logits_c, yc, lse_c, row_scales
+                                )
+                                if grad_h is not None:
+                                    torch.matmul(dlogits, w_in, out=grad_h[start:end])
+                                if grad_w is not None:
+                                    grad_w.addmm_(dlogits.t(), hc)
+                        del logp_c, lse_c, lp_var, d_lp
+                    del logits_buf
+                    ctx._grad_h = grad_h
+                    ctx._grad_w = grad_w
+                    _, pol_v, kl_v, clip_v = (acc * norm).tolist()
+                    metrics_holder["policy_loss"] = float(pol_v)
+                    metrics_holder["kl_div"] = float(kl_v)
+                    metrics_holder["clip_frac"] = float(clip_v)
+                    return acc[0] * norm
+
+                @staticmethod
+                @once_differentiable
+                def backward(ctx, grad_out: torch.Tensor):
+                    grad_h = ctx._grad_h
+                    grad_w = ctx._grad_w
+                    ctx._grad_h = None
+                    ctx._grad_w = None
+                    need_h = bool(ctx.needs_input_grad[0])
+                    need_w = bool(ctx.needs_input_grad[1])
+                    out_h = None
+                    out_w = None
+                    if need_h and grad_h is not None:
+                        grad_h.mul_(grad_out.to(dtype=grad_h.dtype))
+                        out_h = grad_h
+                    if need_w and grad_w is not None:
+                        grad_w.mul_(grad_out.to(dtype=grad_w.dtype))
+                        out_w = grad_w
+                    return out_h, out_w
+
+            loss = _TritonRLOOKL1PassFn.apply(hidden, weight)
+            return loss, metrics_holder
 
         class _ChunkedRLOOKLFn(torch.autograd.Function):
             @staticmethod
@@ -197,35 +311,82 @@ def sharded_rloo_kl_loss(
             @once_differentiable
             def backward(ctx, grad_out: torch.Tensor):
                 h_in, w_in = ctx.saved_tensors
-                need_h = bool(ctx.needs_input_grad[0])
-                need_w = bool(ctx.needs_input_grad[1])
-                grad_h = torch.empty_like(h_in) if need_h else None
-                grad_w = torch.zeros_like(w_in) if need_w else None
-                scale = grad_out.float() if wt is not None else (grad_out.float() * inv_rows)
-                for start in range(0, n_rows, shard_rows):
-                    end = min(start + shard_rows, n_rows)
-                    hc = h_in[start:end].detach().requires_grad_(need_h)
-                    wc = w_in.detach().requires_grad_(need_w) if need_w else w_in
-                    with torch.enable_grad():
-                        t_s, _, _, _ = _chunk_surrogate(
-                            hc,
-                            wc,
-                            targets[start:end],
-                            old_lp[start:end],
-                            anc_lp[start:end],
-                            adv[start:end],
-                            wt[start:end] if wt is not None else None,
-                        )
-                        torch.autograd.backward(t_s, scale)
-                    if grad_h is not None and hc.grad is not None:
-                        grad_h[start:end].copy_(hc.grad)
-                    if grad_w is not None and wc.grad is not None:
-                        grad_w.add_(wc.grad)
-                    del hc, wc, t_s
-                return grad_h, grad_w
+                dev_ctx = torch.cuda.device(h_in.device) if h_in.is_cuda else nullcontext()
+                with dev_ctx:
+                    need_h = bool(ctx.needs_input_grad[0])
+                    need_w = bool(ctx.needs_input_grad[1])
+                    grad_h = torch.empty_like(h_in) if need_h else None
+                    grad_w = torch.zeros_like(w_in) if need_w else None
+                    scale = grad_out.float() if wt is not None else (grad_out.float() * inv_rows)
+                    for start in range(0, n_rows, shard_rows):
+                        end = min(start + shard_rows, n_rows)
+                        hc = h_in[start:end].detach().requires_grad_(need_h)
+                        wc = w_in.detach().requires_grad_(need_w) if need_w else w_in
+                        with torch.enable_grad():
+                            t_s, _, _, _ = _chunk_surrogate(
+                                hc,
+                                wc,
+                                targets[start:end],
+                                old_lp[start:end],
+                                anc_lp[start:end],
+                                adv[start:end],
+                                wt[start:end] if wt is not None else None,
+                            )
+                            torch.autograd.backward(t_s, scale)
+                        if grad_h is not None and hc.grad is not None:
+                            grad_h[start:end].copy_(hc.grad)
+                        if grad_w is not None and wc.grad is not None:
+                            grad_w.add_(wc.grad)
+                        del hc, wc, t_s
+                    return grad_h, grad_w
 
         loss = _ChunkedRLOOKLFn.apply(hidden, weight)
         return loss, metrics_holder
+
+    if (
+        not torch.is_grad_enabled()
+        and _use_extended_triton(hidden)
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        eff_rows = max(int(shard_rows), 1024)
+        logits_buf = torch.empty(
+            (min(eff_rows, n_rows), VOCAB), dtype=hidden.dtype, device=hidden.device
+        )
+        w_t = weight.t()
+        acc_eval = torch.zeros((4,), dtype=torch.float32, device=hidden.device)
+        for start in range(0, n_rows, eff_rows):
+            end = min(start + eff_rows, n_rows)
+            logits_c = logits_buf[: end - start]
+            torch.matmul(hidden[start:end], w_t, out=logits_c)
+            logp, _ = triton_ce_logprobs(logits_c, targets[start:end])
+            ratio = torch.exp((logp - old_lp[start:end]).clamp(-20.0, 20.0))
+            clipped_ratio = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high)
+            adv_c = adv[start:end]
+            unclipped = ratio * adv_c
+            clipped = clipped_ratio * adv_c
+            surr = -torch.minimum(unclipped, clipped)
+            is_clipped = (clipped < unclipped).float()
+            log_ref_ratio = (anc_lp[start:end] - logp).clamp(-20.0, 20.0)
+            kl_tok = torch.exp(log_ref_ratio) - log_ref_ratio - 1.0
+            total_tok = surr + kl_beta * kl_tok
+            if wt is not None:
+                wt_c = wt[start:end]
+                acc_eval[0].add_((total_tok * wt_c).sum())
+                acc_eval[1].add_((surr * wt_c).sum())
+                acc_eval[2].add_((kl_tok * wt_c).sum())
+                acc_eval[3].add_((is_clipped * wt_c).sum())
+            else:
+                acc_eval[0].add_(total_tok.sum())
+                acc_eval[1].add_(surr.sum())
+                acc_eval[2].add_(kl_tok.sum())
+                acc_eval[3].add_(is_clipped.sum())
+        norm = 1.0 if wt is not None else inv_rows
+        _, pol_v, kl_v, clip_v = (acc_eval * norm).tolist()
+        return acc_eval[0] * norm, {
+            "policy_loss": float(pol_v),
+            "kl_div": float(kl_v),
+            "clip_frac": float(clip_v),
+        }
 
     tot_parts: list[torch.Tensor] = []
     acc_eval = torch.zeros((3,), dtype=torch.float32, device=hidden.device)

@@ -215,13 +215,15 @@ class CudaGraphGreedyDecode:
         current = torch.cuda.current_stream(cache.device)
         stream = torch.cuda.Stream(device=cache.device)
         stream.wait_stream(current)
+        warmup_iters = 1 if _GRAPH_KERNEL_JIT_WARMED else 2
         with torch.cuda.stream(stream):
-            for _ in range(2):
+            for _ in range(warmup_iters):
                 cache.step(self.input_ids).argmax(dim=-1)
                 restore()
         stream.synchronize()
-        gc.collect()
-        torch.cuda.empty_cache()
+        if not _GRAPH_KERNEL_JIT_WARMED:
+            gc.collect()
+            torch.cuda.empty_cache()
         with torch.cuda.stream(stream):
             with torch.cuda.graph(self.graph, stream=stream):
                 logits = cache.step(self.input_ids)
@@ -290,13 +292,15 @@ class CudaGraphTopPSampleDecode:
         current = torch.cuda.current_stream(cache.device)
         stream = torch.cuda.Stream(device=cache.device)
         stream.wait_stream(current)
+        warmup_iters = 1 if _GRAPH_KERNEL_JIT_WARMED else 2
         with torch.cuda.stream(stream):
-            for _ in range(2):
+            for _ in range(warmup_iters):
                 _sample_from_logits(cache.step(self.input_ids))
                 restore()
         stream.synchronize()
-        gc.collect()
-        torch.cuda.empty_cache()
+        if not _GRAPH_KERNEL_JIT_WARMED:
+            gc.collect()
+            torch.cuda.empty_cache()
         with torch.cuda.stream(stream):
             with torch.cuda.graph(self.graph, stream=stream):
                 logits = cache.step(self.input_ids)
@@ -646,7 +650,7 @@ class PersistentRolloutEngine:
         exp_noise_slice = self._exp_noise_buf[:bucket, :k]
         rel = (probs / exp_noise_slice.clamp_min(1e-7)).argmax(dim=-1, keepdim=True)
         sampled = top_idx.gather(-1, rel).squeeze(-1)
-        greedy_tok = logits.argmax(dim=-1)
+        greedy_tok = top_idx[:, 0]
         out = torch.where(self._greedy_buf, greedy_tok, sampled)
         output_ids_slice.copy_(out)
 
@@ -788,6 +792,7 @@ class PersistentRolloutEngine:
         )
 
         stop_t = torch.tensor(list(stop_ids), dtype=torch.long, device=self.device)
+        n_stop = int(stop_t.numel())
         slot_max_t = torch.tensor(slot_max_list, dtype=torch.long, device=self.device)
         token_buf = torch.zeros((total_batch, wave_max_new), dtype=torch.long, device=self.device)
         tok0 = sample_top_p_logits(
@@ -796,7 +801,13 @@ class PersistentRolloutEngine:
         active0 = slot_max_t > 0
         token_buf[:, 0] = torch.where(active0, tok0, 0)
         gen_lens = active0.to(torch.long)
-        done_active = (gen_lens >= slot_max_t) | torch.isin(tok0, stop_t)
+        if n_stop == 0:
+            hit_stop0 = torch.zeros_like(active0)
+        elif n_stop <= 8:
+            hit_stop0 = (tok0.unsqueeze(1) == stop_t.unsqueeze(0)).any(dim=1)
+        else:
+            hit_stop0 = torch.isin(tok0, stop_t)
+        done_active = (gen_lens >= slot_max_t) | hit_stop0
 
         if wave_max_new == 1:
             tok_cpu = token_buf.tolist()
@@ -892,6 +903,7 @@ class PersistentRolloutEngine:
         self._greedy_buf.fill_(bool(is_greedy))
 
         active_orig = self._iota_i64[:total_batch].clone()
+        active_slot_max = slot_max_t
         cur_tok = tok0.clone()
         n_active = total_batch
         b_curr = self._pick_bucket(n_active)
@@ -914,6 +926,7 @@ class PersistentRolloutEngine:
                     keep_local = torch.nonzero(alive_mask, as_tuple=False).squeeze(-1)
                     self._compact_live_rows(keep_local, n_alive, b_next)
                     active_orig = active_orig.index_select(0, keep_local)
+                    active_slot_max = active_slot_max.index_select(0, keep_local)
                     cur_tok = cur_tok.index_select(0, keep_local)
                     done_active = torch.zeros((n_alive,), dtype=torch.bool, device=self.device)
                     n_active = n_alive
@@ -933,8 +946,15 @@ class PersistentRolloutEngine:
             cur_tok = torch.where(still_alive, sampled, cur_tok)
             token_buf[active_orig, step_idx] = torch.where(still_alive, sampled, 0)
             gen_lens[active_orig] += still_alive.to(torch.long)
-            reached_max = (step_idx + 1) >= slot_max_t.index_select(0, active_orig)
-            done_active = done_active | reached_max | torch.isin(sampled, stop_t)
+            reached_max = (step_idx + 1) >= active_slot_max
+            if n_stop == 0:
+                done_active = done_active | reached_max
+            elif n_stop <= 8:
+                done_active = (
+                    done_active | reached_max | (sampled.unsqueeze(1) == stop_t.unsqueeze(0)).any(dim=1)
+                )
+            else:
+                done_active = done_active | reached_max | torch.isin(sampled, stop_t)
 
         tok_cpu = token_buf.tolist()
         len_cpu = gen_lens.tolist()

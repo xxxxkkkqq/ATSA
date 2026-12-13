@@ -17,7 +17,7 @@ from torch import nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-DONOR_MODEL_DIR = Path("/home/xkq/桌面/Turing-Language-Lab/models/qwen3.5-0.8b-base")
+DONOR_MODEL_DIR = Path(__file__).resolve().parents[1] / "models/qwen3.5-0.8b-base"
 IMAGE_PAD_ID = 248056
 VIDEO_PAD_ID = 248057
 AUDIO_PAD_ID = 248076

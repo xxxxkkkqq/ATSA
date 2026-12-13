@@ -209,42 +209,76 @@ def evaluate_omni_single_turn(
     sample_per_domain: int,
     device: Any,
     verifier_pool: ThreadPoolExecutor,
+    batch_size: int = 16,
 ) -> dict[str, Any]:
     import torch
     from src.omni_data import VISION_ANCHORS, decode_image_bytes
+    from src.omni_inference import generate_batch
     from src.omni_vision import IMAGE_PAD_ID
 
     omni.eval()
     stop_ids, _ = resolve_chat_stop_ids(tokenizer)
-    raw_generations: list[tuple[dict[str, Any], str, list[int], float]] = []
+    raw_generations: list[tuple[dict[str, Any], str, list[int], float] | None] = [None] * len(tasks)
+    text_indices: list[tuple[int, dict[str, Any], list[int]]] = []
+    vision_indices: list[tuple[int, dict[str, Any], list[int], list[dict[str, Any]]]] = []
+    for idx, task in enumerate(tasks):
+        prompt_ids = encode_prompt_prefix(tokenizer, task["prompt"], max_prompt_tokens)
+        refs = task.get("media_refs") or []
+        img_refs = [r for r in refs if r.get("type") == "image"]
+        if img_refs:
+            vision_indices.append((idx, task, prompt_ids, img_refs))
+        else:
+            text_indices.append((idx, task, prompt_ids))
 
+    t_start = time.monotonic()
+    done = 0
+    bs = max(1, int(batch_size))
     with torch.no_grad():
-        for task in tasks:
+        for start in range(0, len(text_indices), bs):
+            chunk = text_indices[start : start + bs]
             t0 = time.monotonic()
-            prompt_ids = encode_prompt_prefix(tokenizer, task["prompt"], max_prompt_tokens)
-            refs = task.get("media_refs") or []
-            img_refs = [r for r in refs if r.get("type") == "image"]
+            batch_out = generate_batch(
+                omni,
+                [p for _, _, p in chunk],
+                max_new_tokens=max_new_tokens,
+                temperature=0.0,
+                stop_ids=stop_ids,
+                decode_cache="incremental",
+            )
+            dt_per = (time.monotonic() - t0) / max(len(chunk), 1)
+            for (orig_idx, task, _), gen_ids in zip(chunk, batch_out["token_ids"]):
+                g_list = list(gen_ids)
+                body_ids = g_list[:-1] if (g_list and g_list[-1] in stop_ids) else g_list
+                resp_txt = tokenizer.decode(body_ids, skip_special_tokens=False)
+                raw_generations[orig_idx] = (task, resp_txt, g_list, dt_per)
+            done += len(chunk)
+            print(
+                f"[single_turn] {done}/{len(tasks)} ({time.monotonic() - t_start:.1f}s)",
+                flush=True,
+            )
+
+        for orig_idx, task, prompt_ids, img_refs in vision_indices:
+            t0 = time.monotonic()
             prompt_t = torch.tensor(prompt_ids, dtype=torch.long)
             vision_out = None
-            if img_refs:
-                img_pads = torch.nonzero(prompt_t == IMAGE_PAD_ID, as_tuple=False).flatten()
-                if img_pads.numel() == len(img_refs) * VISION_ANCHORS:
-                    v_tensors = []
-                    v_eps = []
-                    v_fvis = []
-                    for idx, ref in enumerate(img_refs):
-                        first_vis = int(img_pads[idx * VISION_ANCHORS].item())
-                        raw = media.fetch_image_bytes(ref)
-                        v_tensors.append(
-                            decode_image_bytes(raw, device=device, max_dim=max_image_dim)
-                        )
-                        v_eps.append(0)
-                        v_fvis.append(first_vis)
-                    vision_out = omni.vision.forward_items(
-                        videos_or_images=v_tensors,
-                        episode_ids=v_eps,
-                        first_visible=v_fvis,
+            img_pads = torch.nonzero(prompt_t == IMAGE_PAD_ID, as_tuple=False).flatten()
+            if img_pads.numel() == len(img_refs) * VISION_ANCHORS:
+                v_tensors = []
+                v_eps = []
+                v_fvis = []
+                for idx, ref in enumerate(img_refs):
+                    first_vis = int(img_pads[idx * VISION_ANCHORS].item())
+                    raw = media.fetch_image_bytes(ref)
+                    v_tensors.append(
+                        decode_image_bytes(raw, device=device, max_dim=max_image_dim)
                     )
+                    v_eps.append(0)
+                    v_fvis.append(first_vis)
+                vision_out = omni.vision.forward_items(
+                    videos_or_images=v_tensors,
+                    episode_ids=v_eps,
+                    first_visible=v_fvis,
+                )
 
             gen_ids = _generate_omni_greedy(
                 omni,
@@ -257,10 +291,17 @@ def evaluate_omni_single_turn(
             dt = time.monotonic() - t0
             body_ids = gen_ids[:-1] if (gen_ids and gen_ids[-1] in stop_ids) else gen_ids
             resp_txt = tokenizer.decode(body_ids, skip_special_tokens=False)
-            raw_generations.append((task, resp_txt, gen_ids, dt))
+            raw_generations[orig_idx] = (task, resp_txt, gen_ids, dt)
+            done += 1
+            if done % 25 == 0 or done == len(tasks):
+                print(
+                    f"[single_turn] {done}/{len(tasks)} ({time.monotonic() - t_start:.1f}s)",
+                    flush=True,
+                )
 
+    ordered = [g for g in raw_generations if g is not None]
     return _summarize_single_turn_generations(
-        raw_generations,
+        ordered,
         allow_explicit_think=False,
         sample_per_domain=sample_per_domain,
         verifier_pool=verifier_pool,
@@ -279,8 +320,10 @@ def evaluate_omni_agentic(
     max_episode_tokens: int,
     sample_per_domain: int,
     device: Any,
+    batch_size: int = 16,
 ) -> dict[str, Any]:
     import torch
+    from src.omni_inference import generate_batch
     from tools.prepare_omni_dataset import IM_END, IM_START
 
     omni.eval()
@@ -292,96 +335,136 @@ def evaluate_omni_agentic(
     total_searches = 0
     total_runs = 0
     leaks = 0
+    bs = max(1, int(batch_size))
+    t_start = time.monotonic()
 
     with torch.no_grad():
-        for task in tasks:
-            chat = (
-                f"{IM_START}system\n{sys_text}{IM_END}\n"
-                f"{IM_START}user\n{task['prompt'].strip()}{IM_END}\n"
-                f"{IM_START}assistant\n"
-            )
-            seq = tokenizer.encode(chat, add_special_tokens=False)
-            assistant_turns: list[str] = []
-            submitted: list[str] = []
-            num_searches = 0
-
-            for turn_i in range(max_turns):
-                if len(seq) >= max_episode_tokens:
-                    break
-                gen_ids = _generate_omni_greedy(
-                    omni,
-                    seq,
-                    vision_out=None,
-                    max_new_tokens=min(max_turn_tokens, max_episode_tokens - len(seq)),
-                    stop_ids=stop_ids,
-                    device=device,
-                )
-                seq.extend(gen_ids)
-                hit_stop = bool(gen_ids and gen_ids[-1] in stop_ids)
-                body_ids = gen_ids[:-1] if hit_stop else gen_ids
-                if not hit_stop:
-                    seq.append(im_end_id)
-                turn_txt = tokenizer.decode(body_ids, skip_special_tokens=False)
-                assistant_turns.append(turn_txt)
-
-                parsed = parse_harness_action(turn_txt, DEFAULT_EVAL_HARNESS)
-                if parsed.kind == "submit_answer":
-                    submitted.append(parsed.payload)
-                    break
-                if turn_i + 1 >= max_turns:
-                    break
-                if parsed.kind == "run_python":
-                    total_runs += 1
-                    obs_body = sandbox_pool.submit_python(
-                        parsed.payload, DEFAULT_EVAL_HARNESS, timeout_seconds=2.5
-                    ).result(timeout=6.0)
-                    obs_hdr = "Sandbox Output"
-                elif parsed.kind == "search_docs":
-                    num_searches += 1
-                    hits = kb.search(parsed.payload, top_k=3) if kb is not None else []
-                    obs_body = format_search_serp(parsed.payload, hits)
-                    obs_hdr = "Search Results"
-                else:
-                    obs_body = parsed.error or "Invalid tool call."
-                    obs_hdr = "Protocol Error"
-
-                obs_block = (
-                    f"\n{IM_START}user\n[{obs_hdr}]\n{obs_body.strip()}{IM_END}\n"
+        for start in range(0, len(tasks), bs):
+            wave_tasks = tasks[start : start + bs]
+            states: list[dict[str, Any]] = []
+            for task in wave_tasks:
+                chat = (
+                    f"{IM_START}system\n{sys_text}{IM_END}\n"
+                    f"{IM_START}user\n{task['prompt'].strip()}{IM_END}\n"
                     f"{IM_START}assistant\n"
                 )
-                obs_ids = tokenizer.encode(obs_block, add_special_tokens=False)
-                if len(seq) + len(obs_ids) + 16 >= max_episode_tokens:
-                    break
-                seq.extend(obs_ids)
-
-            if any(has_explicit_cot_leak(t) for t in assistant_turns):
-                leaks += 1
-            total_turns += len(assistant_turns)
-            total_searches += num_searches
-            verifier_kind = str(task.get("verifier") or "math")
-            score = score_agentic_episode(
-                submitted_answers=submitted,
-                gold_answer=str(task.get("gold_answer") or ""),
-                num_searches=num_searches,
-                assistant_turns=assistant_turns,
-                verifier=verifier_kind,
-                test_code=str(task.get("test_code") or ""),
-                search_toll=0.0,
-                min_correct_reward=1.0,
-            )
-            fam = str(task.get("agentic_family") or verifier_kind)
-            per_family.setdefault(fam, []).append(score)
-            fam_samples = samples_by_family.setdefault(fam, [])
-            if len(fam_samples) < sample_per_domain:
-                fam_samples.append(
+                states.append(
                     {
-                        "task_id": task.get("task_id"),
-                        "family": fam,
-                        "score": score,
-                        "turns": assistant_turns,
-                        "submitted": submitted,
+                        "task": task,
+                        "seq": tokenizer.encode(chat, add_special_tokens=False),
+                        "assistant_turns": [],
+                        "submitted": [],
+                        "num_searches": 0,
+                        "done": False,
                     }
                 )
+
+            for turn_i in range(max_turns):
+                active = [
+                    st for st in states if not st["done"] and len(st["seq"]) < max_episode_tokens
+                ]
+                if not active:
+                    break
+                turn_budget = min(
+                    max_turn_tokens,
+                    max(1, max_episode_tokens - min(len(st["seq"]) for st in active)),
+                )
+                batch_out = generate_batch(
+                    omni,
+                    [st["seq"] for st in active],
+                    max_new_tokens=turn_budget,
+                    temperature=0.0,
+                    stop_ids=stop_ids,
+                    decode_cache="incremental",
+                )
+                pending_python: list[tuple[dict[str, Any], Any]] = []
+                immediate_obs: list[tuple[dict[str, Any], str, str]] = []
+                for st, raw_gen in zip(active, batch_out["token_ids"]):
+                    rem_cap = max(0, max_episode_tokens - len(st["seq"]))
+                    gen_ids = list(raw_gen)[:rem_cap]
+                    st["seq"].extend(gen_ids)
+                    hit_stop = bool(gen_ids and gen_ids[-1] in stop_ids)
+                    body_ids = gen_ids[:-1] if hit_stop else gen_ids
+                    if not hit_stop:
+                        st["seq"].append(im_end_id)
+                    turn_txt = tokenizer.decode(body_ids, skip_special_tokens=False)
+                    st["assistant_turns"].append(turn_txt)
+
+                    parsed = parse_harness_action(turn_txt, DEFAULT_EVAL_HARNESS)
+                    if parsed.kind == "submit_answer":
+                        st["submitted"].append(parsed.payload)
+                        st["done"] = True
+                    elif turn_i + 1 >= max_turns:
+                        st["done"] = True
+                    elif parsed.kind == "run_python":
+                        total_runs += 1
+                        fut = sandbox_pool.submit_python(
+                            parsed.payload, DEFAULT_EVAL_HARNESS, timeout_seconds=2.5
+                        )
+                        pending_python.append((st, fut))
+                    elif parsed.kind == "search_docs":
+                        st["num_searches"] += 1
+                        hits = kb.search(parsed.payload, top_k=3) if kb is not None else []
+                        obs_body = format_search_serp(parsed.payload, hits)
+                        immediate_obs.append((st, "Search Results", obs_body))
+                    else:
+                        obs_body = parsed.error or "Invalid tool call."
+                        immediate_obs.append((st, "Protocol Error", obs_body))
+
+                for st, fut in pending_python:
+                    obs_body = fut.result(timeout=8.0)
+                    immediate_obs.append((st, "Sandbox Output", obs_body))
+
+                for st, obs_hdr, obs_body in immediate_obs:
+                    obs_block = (
+                        f"\n{IM_START}user\n[{obs_hdr}]\n{obs_body.strip()}{IM_END}\n"
+                        f"{IM_START}assistant\n"
+                    )
+                    obs_ids = tokenizer.encode(obs_block, add_special_tokens=False)
+                    if len(st["seq"]) + len(obs_ids) + 16 >= max_episode_tokens:
+                        st["done"] = True
+                    else:
+                        st["seq"].extend(obs_ids)
+
+            for st in states:
+                task = st["task"]
+                assistant_turns = st["assistant_turns"]
+                submitted = st["submitted"]
+                num_searches = st["num_searches"]
+                if any(has_explicit_cot_leak(t) for t in assistant_turns):
+                    leaks += 1
+                total_turns += len(assistant_turns)
+                total_searches += num_searches
+                verifier_kind = str(task.get("verifier") or "math")
+                score = score_agentic_episode(
+                    submitted_answers=submitted,
+                    gold_answer=str(task.get("gold_answer") or ""),
+                    num_searches=num_searches,
+                    assistant_turns=assistant_turns,
+                    verifier=verifier_kind,
+                    test_code=str(task.get("test_code") or ""),
+                    search_toll=0.0,
+                    min_correct_reward=1.0,
+                )
+                fam = str(task.get("agentic_family") or verifier_kind)
+                per_family.setdefault(fam, []).append(score)
+                fam_samples = samples_by_family.setdefault(fam, [])
+                if len(fam_samples) < sample_per_domain:
+                    fam_samples.append(
+                        {
+                            "task_id": task.get("task_id"),
+                            "family": fam,
+                            "score": score,
+                            "turns": assistant_turns,
+                            "submitted": submitted,
+                        }
+                    )
+            done_n = min(start + bs, len(tasks))
+            cur_scores = [s for vals in per_family.values() for s in vals]
+            print(
+                f"[agentic] {done_n}/{len(tasks)} pass@1={100.0 * sum(cur_scores) / max(len(cur_scores), 1):.2f}% ({time.monotonic() - t_start:.1f}s)",
+                flush=True,
+            )
 
     all_scores = [s for vals in per_family.values() for s in vals]
     n = max(len(all_scores), 1)
@@ -416,7 +499,7 @@ def evaluate_hf_single_turn(
     tok = AutoTokenizer.from_pretrained(repo_or_dir)
     model = AutoModelForCausalLM.from_pretrained(
         repo_or_dir,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
     ).to(device=device)
     model.eval()
     stop_ids, _ = resolve_chat_stop_ids(tok)
@@ -435,7 +518,7 @@ def evaluate_hf_single_turn(
                     enable_thinking=enable_thinking,
                 )
                 prompt_ids = tok.encode(rendered, add_special_tokens=False)[-max_prompt_tokens:]
-            except Exception:
+            except (TypeError, ValueError, RuntimeError):
                 prompt_ids = encode_prompt_prefix(tok, task["prompt"], max_prompt_tokens)
 
             inp = torch.tensor([prompt_ids], dtype=torch.long, device=device)
@@ -626,8 +709,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional cap per domain for rapid sanity checks (default: full eval set).",
     )
     p.add_argument("--sample-per-domain", type=int, default=3)
+    p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--max-prompt-tokens", type=int, default=1536)
     p.add_argument("--max-new-tokens", type=int, default=512)
+    p.add_argument("--max-turn-tokens", type=int, default=512)
     p.add_argument("--hf-think-max-new-tokens", type=int, default=2048)
     p.add_argument("--max-image-dim", type=int, default=640)
     p.add_argument("--verifier-workers", type=int, default=8)
@@ -729,6 +814,7 @@ def main(argv: list[str] | None = None) -> int:
                     sample_per_domain=args.sample_per_domain,
                     device=device,
                     verifier_pool=verifier_pool,
+                    batch_size=args.batch_size,
                 )
                 if p4b_tasks:
                     row["agentic"] = evaluate_omni_agentic(
@@ -738,10 +824,11 @@ def main(argv: list[str] | None = None) -> int:
                         kb=kb,
                         sandbox_pool=sandbox_pool,
                         max_turns=5,
-                        max_turn_tokens=256,
+                        max_turn_tokens=args.max_turn_tokens,
                         max_episode_tokens=3072,
                         sample_per_domain=args.sample_per_domain,
                         device=device,
+                        batch_size=args.batch_size,
                     )
                 del omni
                 gc.collect()

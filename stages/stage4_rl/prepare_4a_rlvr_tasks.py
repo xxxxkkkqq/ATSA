@@ -43,17 +43,10 @@ if str(ROOT) not in sys.path:
 from src.rlvr_verifiers import (  # noqa: E402
     _clean_latex_math,
     _try_float,
-    compute_box_iou,
     extract_last_boxed,
     extract_lean4_statement,
-    has_explicit_cot_leak,
     has_lean_sorry_or_admit,
     score_verifiable_task,
-    verify_bbox_grounding,
-    verify_lean4_proof,
-    verify_math_answer,
-    verify_python_unit_tests,
-    verify_short_qa_or_mcq,
 )
 from tools.prepare_omni_dataset import format_anchor_span  # noqa: E402
 

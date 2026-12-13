@@ -20,6 +20,7 @@ from src.core.blocks import (
     SLOTS,
     DonorBlock,
     PackedBatch,
+    _add_donor_norm,
     _cfg,
     effective_train_otf_kv_threshold,
 )
@@ -654,9 +655,10 @@ def substep_sweep1_root(
     local = _local_gqa_attention(
         q.reshape(n, 8, 1, 256), lk.reshape(n, 4, 2, 256), lv.reshape(n, 4, 2, 256)
     ).reshape(n, 1, 8, 256)
-    mixed = engine.core.controller.mix_heads(r, g, temporal, local, index)
-    u = r + block.self_attn.o_proj((mixed * gate.sigmoid()).reshape(n, 1, 2048))
-    r_next = u + block.mlp(block.post_attention_layernorm(u))
+    gated = engine.core.controller.mix_heads_gated(r, g, temporal, local, gate, index)
+    o_out = block.self_attn.o_proj(gated.reshape(n, 1, 2048))
+    u, normed_u = _add_donor_norm(r, o_out, block.post_attention_layernorm)
+    r_next = u + block.mlp(normed_u)
     g_next = engine.core.controller.update_goals_root(r, g)
     c_next = engine.core.controller.write_scratch(r_next, g, c)
     return r_next, g_next, c_next
@@ -818,9 +820,12 @@ def eval_sweep1_chunk(
                 lkc.reshape(ns, 4, 2, 256),
                 lvc.reshape(ns, 4, 2, 256),
             ).reshape(ns, 1, 8, 256)
-            mixedc = engine.core.controller.mix_heads(rc, gc, t_in, localc, step_i)
-            uc = rc + b_mod.self_attn.o_proj((mixedc * gate_in.sigmoid()).reshape(ns, 1, 2048))
-            rn_o = uc + b_mod.mlp(b_mod.post_attention_layernorm(uc))
+            gatedc = engine.core.controller.mix_heads_gated(
+                rc, gc, t_in, localc, gate_in, step_i
+            )
+            o_out = b_mod.self_attn.o_proj(gatedc.reshape(ns, 1, 2048))
+            uc, normed_uc = _add_donor_norm(rc, o_out, b_mod.post_attention_layernorm)
+            rn_o = uc + b_mod.mlp(normed_uc)
             gn_o = engine.core.controller.update_goals_root(rc, gc)
             cn_o = engine.core.controller.write_scratch(rn_o, gc, cc)
             return rn_o, gn_o, cn_o

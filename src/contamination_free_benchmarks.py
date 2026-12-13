@@ -419,7 +419,7 @@ def _format_mmmu_pro_prompt_and_refs(
     """Construct `<|vision_start|>...<|vision_end|>` prompt, clean text prompt, and `media_refs`."""
     try:
         opts = ast.literal_eval(options_raw) if isinstance(options_raw, str) else list(options_raw)
-    except Exception:
+    except (SyntaxError, ValueError, TypeError):
         opts = [options_raw]
     letters = "ABCDEFGHIJ"
     opt_lines = [f"({letters[idx]}) { str(opt).strip() }" for idx, opt in enumerate(opts[:10])]

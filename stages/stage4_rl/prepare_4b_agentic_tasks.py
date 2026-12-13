@@ -48,7 +48,6 @@ if str(ROOT) not in sys.path:
 
 from src.agentic_rl import _verify_python_submission_isolated, score_agentic_episode  # noqa: E402
 from stages.stage4_rl.prepare_4a_rlvr_tasks import (  # noqa: E402
-    DEFAULT_MIXED_DIR,
     DEFAULT_PREPARED_DIR,
     DEFAULT_SOURCES_DIR,
     is_valid_closed_form_math_gold,

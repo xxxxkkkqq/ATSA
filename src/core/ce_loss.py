@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 from src.core.blocks import (
@@ -14,6 +15,7 @@ from src.core.blocks import (
     VOCAB,
     PackedBatch,
     _cfg,
+    _use_extended_triton,
     require_cuda,
 )
 from src.omni_triton_kernels import triton_ce_bwd_inplace, triton_ce_fwd
@@ -167,6 +169,73 @@ class _TritonShardedCEFn(torch.autograd.Function):
         return grad_h, grad_w, None, None, None
 
 
+class _TritonShardedCE1PassFn(torch.autograd.Function):
+    """Single-pass Liger-style sharded tied CE eliminating backward lm_head logit recomputation."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        h_in: torch.Tensor,
+        w_in: torch.Tensor,
+        targets: torch.Tensor,
+        effective_rows: int,
+        holder: dict[str, int],
+    ):
+        n_rows = int(h_in.shape[0])
+        need_h = bool(h_in.requires_grad)
+        need_w = bool(w_in.requires_grad)
+        grad_h = torch.empty_like(h_in) if need_h else None
+        grad_w = torch.zeros_like(w_in) if need_w else None
+        total_loss = torch.zeros((), dtype=torch.float32, device=h_in.device)
+        total_corr = torch.zeros((), dtype=torch.int64, device=h_in.device)
+        scale_unit = torch.full((), 1.0 / float(n_rows), dtype=torch.float32, device=h_in.device)
+        buf_rows = min(effective_rows, n_rows)
+        logits_buf = torch.empty((buf_rows, w_in.shape[0]), dtype=h_in.dtype, device=h_in.device)
+        w_t = w_in.t()
+        with torch.no_grad():
+            for start in range(0, n_rows, effective_rows):
+                end = min(start + effective_rows, n_rows)
+                cur = end - start
+                hc = h_in[start:end]
+                yc = targets[start:end]
+                logits_c = logits_buf[:cur]
+                torch.matmul(hc, w_t, out=logits_c)
+                lsum, csum, lse_c = triton_ce_fwd(logits_c, yc)
+                total_loss.add_(lsum)
+                total_corr.add_(csum)
+                if need_h or need_w:
+                    dlogits = triton_ce_bwd_inplace(logits_c, yc, lse_c, scale_unit)
+                    if grad_h is not None:
+                        torch.matmul(dlogits, w_in, out=grad_h[start:end])
+                    if grad_w is not None:
+                        grad_w.addmm_(dlogits.t(), hc)
+                del lse_c
+        del logits_buf
+        ctx._grad_h = grad_h
+        ctx._grad_w = grad_w
+        holder["correct"] = int(total_corr.item())
+        return total_loss / n_rows
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        grad_h = ctx._grad_h
+        grad_w = ctx._grad_w
+        ctx._grad_h = None
+        ctx._grad_w = None
+        need_h = bool(ctx.needs_input_grad[0])
+        need_w = bool(ctx.needs_input_grad[1])
+        out_h = None
+        out_w = None
+        if need_h and grad_h is not None:
+            grad_h.mul_(grad_out.to(dtype=grad_h.dtype))
+            out_h = grad_h
+        if need_w and grad_w is not None:
+            grad_w.mul_(grad_out.to(dtype=grad_w.dtype))
+            out_w = grad_w
+        return out_h, out_w, None, None, None
+
+
 class _ChunkedShardedCEFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -196,27 +265,29 @@ class _ChunkedShardedCEFn(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         h_in, w_in, targets = ctx.saved_tensors
-        shard_rows: int = ctx.shard_rows
-        n_rows = int(h_in.shape[0])
-        need_h = bool(ctx.needs_input_grad[0])
-        need_w = bool(ctx.needs_input_grad[1])
-        grad_h = torch.empty_like(h_in) if need_h else None
-        grad_w = torch.zeros_like(w_in) if need_w else None
-        scale = grad_out.float() / n_rows
-        for start in range(0, n_rows, shard_rows):
-            end = min(start + shard_rows, n_rows)
-            hc = h_in[start:end].detach().requires_grad_(need_h)
-            wc = w_in.detach().requires_grad_(need_w) if need_w else w_in
-            yc = targets[start:end]
-            with torch.enable_grad():
-                loss_c = F.cross_entropy(F.linear(hc, wc).float(), yc, reduction="sum")
-                torch.autograd.backward(loss_c, scale)
-            if grad_h is not None and hc.grad is not None:
-                grad_h[start:end].copy_(hc.grad)
-            if grad_w is not None and wc.grad is not None:
-                grad_w.add_(wc.grad)
-            del hc, wc, loss_c
-        return grad_h, grad_w, None, None, None
+        dev_ctx = torch.cuda.device(h_in.device) if h_in.is_cuda else nullcontext()
+        with dev_ctx:
+            shard_rows: int = ctx.shard_rows
+            n_rows = int(h_in.shape[0])
+            need_h = bool(ctx.needs_input_grad[0])
+            need_w = bool(ctx.needs_input_grad[1])
+            grad_h = torch.empty_like(h_in) if need_h else None
+            grad_w = torch.zeros_like(w_in) if need_w else None
+            scale = grad_out.float() / n_rows
+            for start in range(0, n_rows, shard_rows):
+                end = min(start + shard_rows, n_rows)
+                hc = h_in[start:end].detach().requires_grad_(need_h)
+                wc = w_in.detach().requires_grad_(need_w) if need_w else w_in
+                yc = targets[start:end]
+                with torch.enable_grad():
+                    loss_c = F.cross_entropy(F.linear(hc, wc).float(), yc, reduction="sum")
+                    torch.autograd.backward(loss_c, scale)
+                if grad_h is not None and hc.grad is not None:
+                    grad_h[start:end].copy_(hc.grad)
+                if grad_w is not None and wc.grad is not None:
+                    grad_w.add_(wc.grad)
+                del hc, wc, loss_c
+            return grad_h, grad_w, None, None, None
 
 
 def sharded_tied_ce_loss(
@@ -249,9 +320,14 @@ def sharded_tied_ce_loss(
     use_triton_ce = hidden.is_cuda and not torch.cuda.is_current_stream_capturing()
     if use_triton_ce and use_checkpoint:
         holder_fast: dict[str, int] = {}
-        loss_fast = _TritonShardedCEFn.apply(
-            hidden, weight, targets, effective_rows, holder_fast
-        )
+        if _use_extended_triton(hidden) and n_rows <= 32768:
+            loss_fast = _TritonShardedCE1PassFn.apply(
+                hidden, weight, targets, effective_rows, holder_fast
+            )
+        else:
+            loss_fast = _TritonShardedCEFn.apply(
+                hidden, weight, targets, effective_rows, holder_fast
+            )
         return loss_fast, holder_fast["correct"]
 
     if not torch.is_grad_enabled() and use_triton_ce:

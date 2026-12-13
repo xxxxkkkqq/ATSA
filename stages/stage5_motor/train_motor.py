@@ -38,7 +38,6 @@ from src.omni_motor import (  # noqa: E402
     NUM_MOTOR_KEYS,
     ActionMotorHead,
     mulaw_dequantize_delta,
-    mulaw_quantize_delta,
 )
 from src.phase_trainer_common import (  # noqa: E402
     DEFAULT_DONOR_DIR,

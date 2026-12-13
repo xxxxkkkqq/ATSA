@@ -102,8 +102,12 @@ def sample_harness_spec(
     if curriculum == "staircase" and step is not None and max_updates is not None:
         progress = min(max(step / float(max(max_updates, 1)), 0.0), 1.0)
         if progress < 0.30:
-            # Stage 1: native Qwen `<tool_call>` / fenced directive with canonical names
-            protocol = rng.choices(("xml_tag", "fenced_directive"), weights=(0.75, 0.25), k=1)[0]
+            # Stage 1: all 3 protocols with canonical tool names & Linux POSIX so none are forgotten
+            protocol = rng.choices(
+                ("xml_tag", "json_function", "fenced_directive"),
+                weights=(0.50, 0.30, 0.20),
+                k=1,
+            )[0]
             return HarnessSpec(
                 protocol=protocol,
                 os_persona="linux_posix",
@@ -789,10 +793,11 @@ def generate_protocol_warmup_episode(
     spec: HarnessSpec,
     kb: OfflineKnowledgeSearch | None = None,
 ) -> dict[str, Any]:
-    """Build a self-verified multi-turn demonstration teaching `spec`'s tool & submit syntax."""
+    """Build a self-verified multi-turn demonstration teaching `spec`'s tool, error-repair & submit syntax."""
     rng = random.Random(seed)
-    mode = seed % 5
+    mode = seed % 6
     use_search = (seed % 3 == 0)
+    retry_turn: tuple[str, str, str] | None = None
 
     if mode == 0:
         primes = [17, 19, 23, 29, 31, 37, 41, 43, 47, 53]
@@ -856,10 +861,15 @@ def generate_protocol_warmup_episode(
         )
         search_q = "linear recurrence modulo arithmetic"
         gold, verifier, test_code = ans, "math", ""
-    else:
+    elif mode == 4:
+        # Multi-turn error-recovery coding demo: missing offset -> AssertionError -> fixed & verified
         k_div = rng.randint(2, 7)
         offset = rng.randint(1, 5)
         fn_name = rng.choice(("solve_sum", "filtered_total", "compute_score"))
+        buggy_code = (
+            f"def {fn_name}(nums: list[int]) -> int:\n"
+            f"    return sum(x for x in nums if x % {k_div} == 0)"
+        )
         sol_code = (
             f"def {fn_name}(nums: list[int]) -> int:\n"
             f"    return sum(x + {offset} for x in nums if x % {k_div} == 0)"
@@ -869,14 +879,86 @@ def generate_protocol_warmup_episode(
             f"the sum of `(x + {offset})` over all integers `x` in `nums` divisible by `{k_div}`."
         )
         sample_in = [k_div * i for i in range(1, 4)] + [k_div + 1]
+        buggy_v = sum(x for x in sample_in if x % k_div == 0)
         expected_v = sum(x + offset for x in sample_in if x % k_div == 0)
-        py_code = f"{sol_code}\nassert {fn_name}({sample_in!r}) == {expected_v}\nprint('OK')"
+        buggy_run = (
+            f"{buggy_code}\n"
+            f"got = {fn_name}({sample_in!r})\n"
+            f"assert got == {expected_v}, f'expected {expected_v}, got {{got}}'\n"
+            f"print('OK')"
+        )
+        ws_sep = "\\" if spec.os_persona == "windows_powershell" else "/"
+        buggy_err = (
+            f'Traceback (most recent call last):\n'
+            f'  File "{spec.workspace_root}{ws_sep}step.py", line 4, in <module>\n'
+            f"    assert got == {expected_v}, f'expected {expected_v}, got {{got}}'\n"
+            f"AssertionError: expected {expected_v}, got {buggy_v}"
+        )
+        retry_turn = (format_harness_action("run_python", buggy_run, spec), "Sandbox Output", buggy_err)
+        py_code = (
+            f"{sol_code}\n"
+            f"assert {fn_name}({sample_in!r}) == {expected_v}\n"
+            f"assert {fn_name}([]) == 0\n"
+            f"print('OK')"
+        )
         test_code = (
             f"assert {fn_name}({sample_in!r}) == {expected_v}\n"
             f"assert {fn_name}([]) == 0\n"
             f"assert {fn_name}([{k_div * 5}, {k_div * 5 + 1}]) == {k_div * 5 + offset}\n"
         )
         search_q = "python list comprehension sum modulo"
+        ans, gold, verifier = sol_code, "", "code_test"
+    else:
+        # Multi-turn edge-case error-recovery coding demo: empty-list ZeroDivisionError -> guarded fix
+        thresh = rng.randint(0, 4)
+        fn_name = rng.choice(("avg_above", "mean_filtered", "floor_avg_gt"))
+        buggy_code = (
+            f"def {fn_name}(nums: list[int]) -> int:\n"
+            f"    kept = [x for x in nums if x > {thresh}]\n"
+            f"    return sum(kept) // len(kept)"
+        )
+        sol_code = (
+            f"def {fn_name}(nums: list[int]) -> int:\n"
+            f"    kept = [x for x in nums if x > {thresh}]\n"
+            f"    return (sum(kept) // len(kept)) if kept else 0"
+        )
+        prompt = (
+            f"Write a Python function `{fn_name}(nums: list[int]) -> int` that returns "
+            f"the integer floor average of all integers `x > {thresh}` in `nums`, or `0` if none exist."
+        )
+        sample_ok = [thresh + 2, thresh - 1, thresh + 6]
+        expected_ok = ((thresh + 2) + (thresh + 6)) // 2
+        sample_empty = [thresh - 2, thresh]
+        buggy_run = (
+            f"{buggy_code}\n"
+            f"assert {fn_name}({sample_ok!r}) == {expected_ok}\n"
+            f"assert {fn_name}({sample_empty!r}) == 0\n"
+            f"print('OK')"
+        )
+        ws_sep = "\\" if spec.os_persona == "windows_powershell" else "/"
+        buggy_err = (
+            f'Traceback (most recent call last):\n'
+            f'  File "{spec.workspace_root}{ws_sep}step.py", line 5, in <module>\n'
+            f"    assert {fn_name}({sample_empty!r}) == 0\n"
+            f'  File "{spec.workspace_root}{ws_sep}step.py", line 3, in {fn_name}\n'
+            f"    return sum(kept) // len(kept)\n"
+            f"ZeroDivisionError: integer division or modulo by zero"
+        )
+        retry_turn = (format_harness_action("run_python", buggy_run, spec), "Sandbox Output", buggy_err)
+        py_code = (
+            f"{sol_code}\n"
+            f"assert {fn_name}({sample_ok!r}) == {expected_ok}\n"
+            f"assert {fn_name}({sample_empty!r}) == 0\n"
+            f"assert {fn_name}([]) == 0\n"
+            f"print('OK')"
+        )
+        test_code = (
+            f"assert {fn_name}({sample_ok!r}) == {expected_ok}\n"
+            f"assert {fn_name}({sample_empty!r}) == 0\n"
+            f"assert {fn_name}([]) == 0\n"
+            f"assert {fn_name}([{thresh + 10}]) == {thresh + 10}\n"
+        )
+        search_q = "python floor division empty list guard"
         ans, gold, verifier = sol_code, "", "code_test"
 
     if spec.os_persona == "windows_powershell" and (seed % 4 == 1) and verifier == "math":
@@ -892,6 +974,8 @@ def generate_protocol_warmup_episode(
         hits = kb.search(search_q, top_k=2) if kb is not None else []
         serp = format_search_serp(search_q, hits)
         turns.append((format_harness_action("search_docs", search_q, spec), "Search Results", serp))
+    if retry_turn is not None:
+        turns.append(retry_turn)
     sandbox_out = "OK" if verifier == "code_test" else ans
     turns.append((format_harness_action("run_python", py_code, spec), "Sandbox Output", sandbox_out))
     turns.append((format_harness_action("submit_answer", ans, spec), None, None))
@@ -905,6 +989,7 @@ def generate_protocol_warmup_episode(
         "py_code": py_code,
         "expected_stdout": sandbox_out,
         "submitted_answer": ans,
+        "has_error_recovery": retry_turn is not None,
     }
 
 

@@ -15,6 +15,7 @@ from src.core.blocks import (
     SWEEP2_TOKEN_CHUNK,
     DonorBlock,
     PackedBatch,
+    _add_donor_norm,
     _cfg,
     effective_train_otf_kv_threshold,
 )
@@ -102,9 +103,9 @@ def substep_sweep2_root(
             lv.reshape(mc, 4, 2, 256),
             None,
         ).reshape(mc, 1, 8, 256)
-        mixed = engine.core.controller.mix_heads(rc, gc, tempc, local, index)
-        u = rc + block.self_attn.o_proj((mixed * gatec.sigmoid()).reshape(mc, 1, 2048))
-        normed_u = block.post_attention_layernorm(u)
+        gated = engine.core.controller.mix_heads_gated(rc, gc, tempc, local, gatec, index)
+        o_out = block.self_attn.o_proj(gated.reshape(mc, 1, 2048))
+        u, normed_u = _add_donor_norm(rc, o_out, block.post_attention_layernorm)
         mlp_out = block.mlp(normed_u)
         if engine.sweep2_moe is not None and engine.enable_sweep2_moe:
             mlp_out = mlp_out + engine.sweep2_moe.forward_block(
@@ -296,9 +297,9 @@ def eval_sweep2_chunk(
                 lv.reshape(ms, 4, 2, 256),
                 None,
             ).reshape(ms, 1, 8, 256)
-            mixed = engine.core.controller.mix_heads(rc, gc, t_in, local, step_i)
-            u = rc + b_mod.self_attn.o_proj((mixed * gate_in.sigmoid()).reshape(ms, 1, 2048))
-            normed_u = b_mod.post_attention_layernorm(u)
+            gated = engine.core.controller.mix_heads_gated(rc, gc, t_in, local, gate_in, step_i)
+            o_out = b_mod.self_attn.o_proj(gated.reshape(ms, 1, 2048))
+            u, normed_u = _add_donor_norm(rc, o_out, b_mod.post_attention_layernorm)
             mlp_out = b_mod.mlp(normed_u)
             if engine.sweep2_moe is not None and engine.enable_sweep2_moe:
                 mlp_out = mlp_out + engine.sweep2_moe.forward_block(

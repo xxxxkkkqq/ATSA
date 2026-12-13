@@ -38,7 +38,6 @@ from tools.phase2b_sources import (  # noqa: E402
     THINK_END_TOKEN_ID,
     THINK_START_TOKEN_ID,
     TRACE_JSONL_SOURCE_IDS,
-    has_lean_sorry_or_admit,
     iter_coding_traces_jsonl_episodes,
     iter_fenicsx_pde_episodes,
     iter_goedel_lean4_episodes,

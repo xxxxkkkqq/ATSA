@@ -10,7 +10,6 @@ import math
 from src.core.blocks import (
     EVIDENCE,
     HIDDEN,
-    MEMORY_SCAN_CHUNK,
     PROCEDURE,
     ROPE_DIM,
     ROPE_THETA,
@@ -19,19 +18,24 @@ from src.core.blocks import (
     VOCAB,
     DonorBlock,
     DonorNorm,
-    PackedBatch,
     _ctrl_mix_heads_eager,
     _ctrl_update_goals_root_eager,
     _ctrl_write_scratch_eager,
     _local_gqa_nomask_eager,
+    _use_extended_triton,
     normalize_fp32,
     rms,
+)
+from src.omni_triton_kernels import (
+    triton_local_gqa_4slot,
+    triton_memory_prefix_chunk_bwd,
+    triton_memory_prefix_chunk_fwd,
+    triton_mix_gate_256,
 )
 import torch
 from torch import nn
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
-from torch.utils.checkpoint import checkpoint
 
 
 def _segmented_affine_scan(
@@ -94,14 +98,25 @@ class _SegmentedMemoryPrefix(torch.autograd.Function):
             ctx.chunked = False
             ctx.save_for_backward(beta, payload, prefix, is_start)
             return prefix
+        use_triton_mem = _use_extended_triton(beta) and beta.shape[1] == SLOTS
+        d_dim = int(payload.shape[1])
         if scan_chunk_size is not None and scan_chunk_size > 0 and n > scan_chunk_size:
-            prefix = payload.new_empty((n, SLOTS, HIDDEN))
-            carry = payload.new_zeros((SLOTS, HIDDEN))
+            prefix = payload.new_empty((n, SLOTS, d_dim))
+            carry = payload.new_zeros((SLOTS, d_dim))
             starts = list(range(0, n, scan_chunk_size))
-            chunk_carries = payload.new_empty((len(starts), SLOTS, HIDDEN))
+            chunk_carries = payload.new_empty((len(starts), SLOTS, d_dim))
             for c_idx, start in enumerate(starts):
                 end = min(start + scan_chunk_size, n)
                 chunk_carries[c_idx].copy_(carry)
+                if use_triton_mem:
+                    _, carry = triton_memory_prefix_chunk_fwd(
+                        beta[start:end],
+                        payload[start:end],
+                        is_start[start:end],
+                        carry,
+                        prefix_out=prefix[start:end],
+                    )
+                    continue
                 is_s = is_start[start:end, None, None]
                 bc = beta[start:end, :, None]
                 a_chunk = torch.where(is_s, 0.0, 1.0 - bc)
@@ -119,11 +134,16 @@ class _SegmentedMemoryPrefix(torch.autograd.Function):
             ctx.save_for_backward(beta, payload, is_start, chunk_carries)
             return prefix
         else:
-            a = torch.where(is_start[:, None, None], 0.0, 1.0 - beta[..., None])
-            b = beta[..., None] * payload[:, None, :]
-            states = _segmented_affine_scan(a, b, reverse=False, chunk_size=None)
-            shifted = torch.cat((states.new_zeros((1, SLOTS, HIDDEN)), states[:-1]), dim=0)
-            prefix = torch.where(is_start[:, None, None], 0.0, shifted)
+            if use_triton_mem:
+                prefix, _ = triton_memory_prefix_chunk_fwd(
+                    beta, payload, is_start, payload.new_zeros((SLOTS, d_dim))
+                )
+            else:
+                a = torch.where(is_start[:, None, None], 0.0, 1.0 - beta[..., None])
+                b = beta[..., None] * payload[:, None, :]
+                states = _segmented_affine_scan(a, b, reverse=False, chunk_size=None)
+                shifted = torch.cat((states.new_zeros((1, SLOTS, d_dim)), states[:-1]), dim=0)
+                prefix = torch.where(is_start[:, None, None], 0.0, shifted)
             ctx.chunked = False
         ctx.save_for_backward(beta, payload, prefix, is_start)
         return prefix
@@ -144,25 +164,50 @@ class _SegmentedMemoryPrefix(torch.autograd.Function):
         if beta.shape[0] == 0 or grad_prefix is None:
             return torch.zeros_like(beta), torch.zeros((n, HIDDEN), dtype=torch.float32, device=dev), None, None
         # prefix[t+1] depends on states[t] iff not is_start[t+1]
+        use_triton_mem = _use_extended_triton(beta) and beta.shape[1] == SLOTS
+        d_dim = int(payload_src.shape[1])
         if chunked and scan_chunk_size is not None:
             assert chunk_carries is not None
             grad_beta = torch.empty_like(beta)
-            grad_payload = torch.empty((n, HIDDEN), dtype=torch.float32, device=dev)
-            carry = torch.zeros((SLOTS, HIDDEN), dtype=torch.float32, device=dev)
+            grad_payload = torch.empty((n, d_dim), dtype=torch.float32, device=dev)
+            carry = torch.zeros((SLOTS, d_dim), dtype=torch.float32, device=dev)
             starts = list(range(0, n, scan_chunk_size))
             for c_idx in range(len(starts) - 1, -1, -1):
                 start = starts[c_idx]
                 end = min(start + scan_chunk_size, n)
                 m = end - start
                 pay_c = payload_src[start:end]
+                c_init = chunk_carries[c_idx]
+                if use_triton_mem:
+                    pre_c, _ = triton_memory_prefix_chunk_fwd(
+                        beta[start:end], pay_c, is_start[start:end], c_init
+                    )
+                    gs_chunk = torch.empty((m, SLOTS, d_dim), dtype=torch.float32, device=dev)
+                    if end < n:
+                        gs_chunk.copy_(grad_prefix[start + 1 : end + 1])
+                    else:
+                        if m > 1:
+                            gs_chunk[:-1].copy_(grad_prefix[start + 1 : end])
+                        gs_chunk[-1].zero_()
+                    gb_c, gp_c, carry = triton_memory_prefix_chunk_bwd(
+                        beta[start : min(end + 1, n)],
+                        pay_c,
+                        pre_c,
+                        is_start[start + 1 : min(end + 1, n)],
+                        gs_chunk,
+                        carry,
+                    )
+                    grad_beta[start:end].copy_(gb_c)
+                    grad_payload[start:end].copy_(gp_c)
+                    del pre_c, gs_chunk, gb_c, gp_c
+                    continue
                 bc_fwd = beta[start:end, :, None]
                 is_s_fwd = is_start[start:end, None, None]
                 a_fwd = torch.where(is_s_fwd, 0.0, 1.0 - bc_fwd)
                 b_fwd = bc_fwd * pay_c[:, None, :]
-                c_init = chunk_carries[c_idx]
                 b_fwd[0].add_(a_fwd[0] * c_init)
                 s_fwd = _segmented_affine_scan(a_fwd, b_fwd, reverse=False, chunk_size=None)
-                pre_c = pay_c.new_empty((m, SLOTS, HIDDEN))
+                pre_c = pay_c.new_empty((m, SLOTS, d_dim))
                 pre_c[0].copy_(torch.zeros_like(c_init) if bool(is_start[start]) else c_init)
                 if m > 1:
                     pre_c[1:].copy_(torch.where(is_start[start + 1 : end, None, None], 0.0, s_fwd[:-1]))
@@ -175,7 +220,7 @@ class _SegmentedMemoryPrefix(torch.autograd.Function):
                     if m > 1:
                         is_next_start[:-1].copy_(is_start[start + 1 : end])
                     is_next_start[-1] = True
-                gs_chunk = torch.empty((m, SLOTS, HIDDEN), dtype=torch.float32, device=dev)
+                gs_chunk = torch.empty((m, SLOTS, d_dim), dtype=torch.float32, device=dev)
                 if end < n:
                     gs_chunk.copy_(grad_prefix[start + 1 : end + 1])
                 else:
@@ -203,6 +248,20 @@ class _SegmentedMemoryPrefix(torch.autograd.Function):
                 del pre_c, gs_chunk, a_chunk, af_chunk
             return grad_beta, grad_payload, None, None
         assert prefix_src is not None
+        if use_triton_mem:
+            gs_full = torch.empty((n, SLOTS, d_dim), dtype=torch.float32, device=dev)
+            if n > 1:
+                gs_full[:-1].copy_(grad_prefix[1:])
+            gs_full[-1].zero_()
+            grad_beta, grad_payload, _ = triton_memory_prefix_chunk_bwd(
+                beta,
+                payload_src,
+                prefix_src,
+                is_start[1:],
+                gs_full,
+                torch.zeros((SLOTS, d_dim), dtype=torch.float32, device=dev),
+            )
+            return grad_beta, grad_payload, None, None
         is_end = torch.cat((is_start[1:], is_start.new_ones(1)), dim=0)
         grad_states = torch.cat(
             (grad_prefix[1:], grad_prefix.new_zeros((1, SLOTS, HIDDEN))), dim=0
@@ -246,32 +305,44 @@ class _SegmentedMemoryPrefixGather(torch.autograd.Function):
             return payload.new_empty((m_out, SLOTS, HIDDEN))
 
         ctx.empty = False
-        bank_m = payload.new_empty((m_out, SLOTS, HIDDEN))
-        carry = payload.new_zeros((SLOTS, HIDDEN))
+        use_triton_mem = _use_extended_triton(beta) and beta.shape[1] == SLOTS
+        d_dim = int(payload.shape[1])
+        bank_m = payload.new_empty((m_out, SLOTS, d_dim))
+        carry = payload.new_zeros((SLOTS, d_dim))
         starts = list(range(0, n, chunk))
-        chunk_carries = payload.new_empty((len(starts), SLOTS, HIDDEN))
-        p_buf = payload.new_empty((min(chunk, n), SLOTS, HIDDEN))
+        chunk_carries = payload.new_empty((len(starts), SLOTS, d_dim))
+        p_buf = payload.new_empty((min(chunk, n), SLOTS, d_dim))
         for c_idx, start in enumerate(starts):
             end = min(start + chunk, n)
             clen = end - start
             chunk_carries[c_idx].copy_(carry)
-            is_s = is_start[start:end, None, None]
-            bc = beta[start:end, :, None]
-            a_chunk = torch.where(is_s, 0.0, 1.0 - bc)
-            b_chunk = bc * payload[start:end, None, :]
-            b_chunk[0].add_(a_chunk[0] * carry)
-            s_chunk = _segmented_affine_scan(a_chunk, b_chunk, reverse=False, chunk_size=None)
-            p_chunk = p_buf[:clen]
-            p_chunk[0].copy_(torch.zeros_like(carry) if bool(is_start[start]) else carry)
-            if clen > 1:
-                p_chunk[1:].copy_(
-                    torch.where(is_start[start + 1 : end, None, None], 0.0, s_chunk[:-1])
+            if use_triton_mem:
+                p_chunk, next_carry = triton_memory_prefix_chunk_fwd(
+                    beta[start:end],
+                    payload[start:end],
+                    is_start[start:end],
+                    carry,
+                    prefix_out=p_buf[:clen],
                 )
+            else:
+                is_s = is_start[start:end, None, None]
+                bc = beta[start:end, :, None]
+                a_chunk = torch.where(is_s, 0.0, 1.0 - bc)
+                b_chunk = bc * payload[start:end, None, :]
+                b_chunk[0].add_(a_chunk[0] * carry)
+                s_chunk = _segmented_affine_scan(a_chunk, b_chunk, reverse=False, chunk_size=None)
+                p_chunk = p_buf[:clen]
+                p_chunk[0].copy_(torch.zeros_like(carry) if bool(is_start[start]) else carry)
+                if clen > 1:
+                    p_chunk[1:].copy_(
+                        torch.where(is_start[start + 1 : end, None, None], 0.0, s_chunk[:-1])
+                    )
+                next_carry = s_chunk[-1]
             in_range = (idx_m >= start) & (idx_m < end)
             if bool(in_range.any()):
                 pos_in_m = torch.nonzero(in_range, as_tuple=False).flatten()
                 bank_m[pos_in_m] = p_chunk[idx_m[pos_in_m] - start]
-            carry = s_chunk[-1]
+            carry = next_carry
         del p_buf
         ctx.save_for_backward(beta, payload, is_start, idx_m, chunk_carries)
         return bank_m
@@ -288,23 +359,48 @@ class _SegmentedMemoryPrefixGather(torch.autograd.Function):
         if grad_bank_m is None:
             return torch.zeros_like(beta), torch.zeros_like(payload_src), None, None, None
         chunk = ctx.scan_chunk_size
+        use_triton_mem = _use_extended_triton(beta) and beta.shape[1] == SLOTS
+        d_dim = int(payload_src.shape[1])
         grad_beta = torch.empty_like(beta)
         grad_payload = torch.empty_like(payload_src)
-        carry = torch.zeros((SLOTS, HIDDEN), dtype=torch.float32, device=dev)
+        carry = torch.zeros((SLOTS, d_dim), dtype=torch.float32, device=dev)
         starts = list(range(0, n, chunk))
         for c_idx in range(len(starts) - 1, -1, -1):
             start = starts[c_idx]
             end = min(start + chunk, n)
             clen = end - start
             pay_c = payload_src[start:end]
+            c_init = chunk_carries[c_idx]
+            if use_triton_mem:
+                pre_c, _ = triton_memory_prefix_chunk_fwd(
+                    beta[start:end], pay_c, is_start[start:end], c_init
+                )
+                gs_chunk = torch.zeros((clen, SLOTS, d_dim), dtype=torch.float32, device=dev)
+                hi_p = min(end + 1, n)
+                in_grad = (idx_m >= start + 1) & (idx_m < hi_p)
+                if bool(in_grad.any()):
+                    pos_g = torch.nonzero(in_grad, as_tuple=False).flatten()
+                    rel_p = idx_m[pos_g] - (start + 1)
+                    gs_chunk.index_add_(0, rel_p, grad_bank_m[pos_g])
+                gb_c, gp_c, carry = triton_memory_prefix_chunk_bwd(
+                    beta[start : min(end + 1, n)],
+                    pay_c,
+                    pre_c,
+                    is_start[start + 1 : min(end + 1, n)],
+                    gs_chunk,
+                    carry,
+                )
+                grad_beta[start:end].copy_(gb_c)
+                grad_payload[start:end].copy_(gp_c)
+                del pre_c, gs_chunk, gb_c, gp_c
+                continue
             bc_fwd = beta[start:end, :, None]
             is_s_fwd = is_start[start:end, None, None]
             a_fwd = torch.where(is_s_fwd, 0.0, 1.0 - bc_fwd)
             b_fwd = bc_fwd * pay_c[:, None, :]
-            c_init = chunk_carries[c_idx]
             b_fwd[0].add_(a_fwd[0] * c_init)
             s_fwd = _segmented_affine_scan(a_fwd, b_fwd, reverse=False, chunk_size=None)
-            pre_c = pay_c.new_empty((clen, SLOTS, HIDDEN))
+            pre_c = pay_c.new_empty((clen, SLOTS, d_dim))
             pre_c[0].copy_(torch.zeros_like(c_init) if bool(is_start[start]) else c_init)
             if clen > 1:
                 pre_c[1:].copy_(
@@ -410,6 +506,26 @@ class Controller(nn.Module):
         mod = self.mix[index]
         return _ctrl_mix_heads_eager(r, g, temporal, local, mod.weight, mod.bias)
 
+    def mix_heads_gated(
+        self,
+        r: torch.Tensor,
+        g: torch.Tensor,
+        temporal: torch.Tensor,
+        local: torch.Tensor,
+        gate: torch.Tensor,
+        index: int,
+    ) -> torch.Tensor:
+        if (
+            _use_extended_triton(r)
+            and temporal.numel() > 0
+            and temporal.shape[-2] == 8
+            and temporal.shape[-1] == 256
+        ):
+            mod = self.mix[index]
+            logits = F.linear(rms(r + 0.1 * g).float(), mod.weight.float(), mod.bias.float())
+            return triton_mix_gate_256(logits, temporal, local, gate)
+        return self.mix_heads(r, g, temporal, local, index) * gate.sigmoid()
+
     def terminal_read_root(
         self, r: torch.Tensor, g: torch.Tensor, c: torch.Tensor
     ) -> torch.Tensor:
@@ -480,6 +596,14 @@ def _local_gqa_attention(
 ) -> torch.Tensor:
     """Fast FP32 grouped local attention over 4 or 6 bank slots: q[B, 8, 1, 256], kv[B, S, 2, 256]."""
     if mask is None:
+        if (
+            _use_extended_triton(q)
+            and k.shape[0] > 0
+            and k.shape[1] == 4
+            and k.shape[2] == 2
+            and k.shape[3] == 256
+        ):
+            return triton_local_gqa_4slot(q, k, v)
         return _local_gqa_nomask_eager(q, k, v)
     bsz = k.shape[0]
     qf = q.float().reshape(bsz, 2, 4, 256)
@@ -514,23 +638,35 @@ class _FusedMemoryPrefixReadFn(torch.autograd.Function):
         carry = py_in.new_zeros((SLOTS, HIDDEN))
         p_buf = py_in.new_empty((min(sc, n), SLOTS, HIDDEN))
         out = torch.empty_like(r1_in)
+        use_triton_mem = _use_extended_triton(bt_in) and bt_in.shape[1] == SLOTS
         with torch.no_grad():
             for c_idx, s0 in enumerate(starts):
                 e0 = min(s0 + sc, n)
                 clen = e0 - s0
                 carries[c_idx].copy_(carry)
-                is_s = is_start[s0:e0, None, None]
-                bc_f = bt_in[s0:e0, :, None]
-                a_c = torch.where(is_s, 0.0, 1.0 - bc_f)
-                b_c = bc_f * py_in[s0:e0, None, :]
-                b_c[0].add_(a_c[0] * carry)
-                s_c = _segmented_affine_scan(a_c, b_c, reverse=False, chunk_size=None)
-                p_c = p_buf[:clen]
-                p_c[0].copy_(torch.zeros_like(carry) if bool(is_start[s0]) else carry)
-                if clen > 1:
-                    p_c[1:].copy_(
-                        torch.where(is_start[s0 + 1 : e0, None, None], 0.0, s_c[:-1])
+                if use_triton_mem:
+                    p_c, next_carry = triton_memory_prefix_chunk_fwd(
+                        bt_in[s0:e0],
+                        py_in[s0:e0],
+                        is_start[s0:e0],
+                        carry,
+                        prefix_out=p_buf[:clen],
                     )
+                else:
+                    is_s = is_start[s0:e0, None, None]
+                    bc_f = bt_in[s0:e0, :, None]
+                    a_c = torch.where(is_s, 0.0, 1.0 - bc_f)
+                    b_c = bc_f * py_in[s0:e0, None, :]
+                    b_c[0].add_(a_c[0] * carry)
+                    s_c = _segmented_affine_scan(a_c, b_c, reverse=False, chunk_size=None)
+                    p_c = p_buf[:clen]
+                    p_c[0].copy_(torch.zeros_like(carry) if bool(is_start[s0]) else carry)
+                    if clen > 1:
+                        p_c[1:].copy_(
+                            torch.where(is_start[s0 + 1 : e0, None, None], 0.0, s_c[:-1])
+                        )
+                    next_carry = s_c[-1]
+                    del a_c, b_c, s_c
                 m_lo = int(torch.searchsorted(idx_m, s0))
                 m_hi = int(torch.searchsorted(idx_m, e0))
                 for start in range(m_lo, m_hi, chunk):
@@ -543,8 +679,7 @@ class _FusedMemoryPrefixReadFn(torch.autograd.Function):
                     out[start:end].copy_(
                         (rc.float() + engine.alpha * mr[:, None] * mp).to(torch.bfloat16)
                     )
-                carry = s_c[-1]
-                del a_c, b_c, s_c
+                carry = next_carry
         del p_buf
         ctx.engine = engine
         ctx.scan_chunk = sc
@@ -579,6 +714,7 @@ class _FusedMemoryPrefixReadFn(torch.autograd.Function):
         grad_py = torch.empty_like(py_in) if need_py else None
 
         if need_read_bwd or need_bank:
+            use_triton_mem = _use_extended_triton(bt_in) and bt_in.shape[1] == SLOTS
             carry_b = torch.zeros((SLOTS, HIDDEN), dtype=torch.float32, device=dev_b)
             upper_boundary_grad: torch.Tensor | None = None
             for c_idx in range(len(starts) - 1, -1, -1):
@@ -586,20 +722,25 @@ class _FusedMemoryPrefixReadFn(torch.autograd.Function):
                 e0 = min(s0 + sc, n)
                 clen = e0 - s0
                 pay_c = py_in[s0:e0]
-                bc_f = bt_in[s0:e0, :, None]
-                is_sf = is_start[s0:e0, None, None]
-                a_f = torch.where(is_sf, 0.0, 1.0 - bc_f)
-                b_f = bc_f * pay_c[:, None, :]
                 c_init = carries[c_idx]
-                b_f[0].add_(a_f[0] * c_init)
-                s_f = _segmented_affine_scan(a_f, b_f, reverse=False, chunk_size=None)
-                pre_c = pay_c.new_empty((clen, SLOTS, HIDDEN))
-                pre_c[0].copy_(torch.zeros_like(c_init) if bool(is_start[s0]) else c_init)
-                if clen > 1:
-                    pre_c[1:].copy_(
-                        torch.where(is_start[s0 + 1 : e0, None, None], 0.0, s_f[:-1])
+                if use_triton_mem:
+                    pre_c, _ = triton_memory_prefix_chunk_fwd(
+                        bt_in[s0:e0], pay_c, is_start[s0:e0], c_init
                     )
-                del a_f, b_f, s_f
+                else:
+                    bc_f = bt_in[s0:e0, :, None]
+                    is_sf = is_start[s0:e0, None, None]
+                    a_f = torch.where(is_sf, 0.0, 1.0 - bc_f)
+                    b_f = bc_f * pay_c[:, None, :]
+                    b_f[0].add_(a_f[0] * c_init)
+                    s_f = _segmented_affine_scan(a_f, b_f, reverse=False, chunk_size=None)
+                    pre_c = pay_c.new_empty((clen, SLOTS, HIDDEN))
+                    pre_c[0].copy_(torch.zeros_like(c_init) if bool(is_start[s0]) else c_init)
+                    if clen > 1:
+                        pre_c[1:].copy_(
+                            torch.where(is_start[s0 + 1 : e0, None, None], 0.0, s_f[:-1])
+                        )
+                    del a_f, b_f, s_f
 
                 m_lo = int(torch.searchsorted(idx_m, s0))
                 m_hi = int(torch.searchsorted(idx_m, e0))
@@ -662,6 +803,21 @@ class _FusedMemoryPrefixReadFn(torch.autograd.Function):
                 if upper_boundary_grad is not None:
                     gs_c[-1].add_(upper_boundary_grad)
                 upper_boundary_grad = next_boundary_grad
+                if use_triton_mem:
+                    gb_c, gp_c, carry_b = triton_memory_prefix_chunk_bwd(
+                        bt_in[s0 : min(e0 + 1, n)],
+                        pay_c,
+                        pre_c,
+                        is_start[s0 + 1 : min(e0 + 1, n)],
+                        gs_c,
+                        carry_b,
+                    )
+                    if grad_bt is not None:
+                        grad_bt[s0:e0].copy_(gb_c)
+                    if grad_py is not None:
+                        grad_py[s0:e0].copy_(gp_c)
+                    del pre_c, gs_c, gb_c, gp_c
+                    continue
                 gs_c.masked_fill_(is_ns[:, None, None], 0.0)
 
                 a_c = bt_in.new_empty((clen, SLOTS, 1))

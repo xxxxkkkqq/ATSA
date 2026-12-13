@@ -227,7 +227,8 @@ class Phase4BAgenticRLTests(unittest.TestCase):
 
         # Every protocol warmup mode x protocol x OS round-trips, executes accurately, and scores >= 0.98
         with AsyncMicroSandboxPool(max_workers=4) as pool:
-            for seed in range(15):
+            saw_error_recovery = False
+            for seed in range(18):
                 proto = TOOL_PROTOCOLS[seed % len(TOOL_PROTOCOLS)]
                 os_p = OS_PERSONAS[seed % len(OS_PERSONAS)]
                 spec = HarnessSpec(proto, os_p, "exec_py", "lookup_reference", "finish_task")
@@ -237,8 +238,15 @@ class Phase4BAgenticRLTests(unittest.TestCase):
                 self.assertEqual(parsed[-1].kind, "submit_answer")
                 self.assertEqual(parsed[-1].payload, demo["submitted_answer"])
                 run_turns = [p for p in parsed if p.kind == "run_python"]
-                self.assertEqual(len(run_turns), 1)
-                stdout = pool.submit_python(run_turns[0].payload, spec, timeout_seconds=4.0).result(timeout=10.0)
+                if demo.get("has_error_recovery"):
+                    saw_error_recovery = True
+                    self.assertEqual(len(run_turns), 2)
+                    err_out = pool.submit_python(run_turns[0].payload, spec, timeout_seconds=4.0).result(timeout=10.0)
+                    self.assertIn("Traceback", err_out)
+                    self.assertTrue("AssertionError" in err_out or "ZeroDivisionError" in err_out)
+                else:
+                    self.assertEqual(len(run_turns), 1)
+                stdout = pool.submit_python(run_turns[-1].payload, spec, timeout_seconds=4.0).result(timeout=10.0)
                 self.assertEqual(stdout, demo["expected_stdout"])
                 n_searches = sum(1 for p in parsed if p.kind == "search_docs")
                 score = score_agentic_episode(
@@ -255,6 +263,7 @@ class Phase4BAgenticRLTests(unittest.TestCase):
                     parse_harness_action(format_harness_action("submit_answer", "99", spec), spec).payload,
                     "99",
                 )
+            self.assertTrue(saw_error_recovery)
 
     def test_code_test_agentic_scoring_and_prepared_phase4b_taskbank(self) -> None:
         from stages.stage4_rl.train_4b_agentic_rl import DEFAULT_TASKS_JSONL, load_curated_agentic_pool
@@ -702,6 +711,115 @@ class StandalonePhase3Phase4TrainersTests(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
 
+    def test_phase4b_math_tir_rendering_extra_merge_and_prepared_artifacts(self) -> None:
+        import json as _json
+        from stages.stage4_rl import train_4b_agentic_rl as p4b
+        from stages.stage4_rl.prepare_4b_math_tir_data import load_all_eval_exclusions
+        from stages.stage4_rl.prepare_4b_agentic_tasks import normalize_prompt_key
+        from src.contamination_free_benchmarks import normalize_decontam_fingerprint
+        from src.omni_data import OmniShardDataset
+
+        sample_demo = {
+            "demo_id": "unit_tir:1",
+            "problem": "Compute $7^3 + 5$.",
+            "gold_answer": "348",
+            "has_error_recovery": True,
+            "code_turns": [
+                {
+                    "code": "print(7**3 + missing_var)",
+                    "sandbox_out": "Traceback (most recent call last):\nNameError: name 'missing_var' is not defined",
+                },
+                {"code": "print(7**3 + 5)", "sandbox_out": "348"},
+            ],
+        }
+        for idx, proto in enumerate(TOOL_PROTOCOLS):
+            os_p = OS_PERSONAS[idx % len(OS_PERSONAS)]
+            spec = HarnessSpec(proto, os_p, "exec_py", "lookup_ref", "finish_task")
+            ep = p4b.render_tir_demo_episode(sample_demo, spec)
+            asst_turns = [t[0] for t in ep["turns"]]
+            parsed = [parse_harness_action(txt, spec) for txt in asst_turns]
+            self.assertEqual([a.kind for a in parsed], ["run_python", "run_python", "submit_answer"])
+            self.assertEqual(parsed[-1].payload, "348")
+            score = score_agentic_episode(
+                submitted_answers=[parsed[-1].payload],
+                gold_answer="348",
+                num_searches=0,
+                assistant_turns=asst_turns,
+                verifier="math",
+                allow_format_shaping=False,
+            )
+            self.assertEqual(score, 1.0)
+
+        # Deduplicated extra task merge leaves duplicates out and adds new tasks in memory
+        base_pool = [
+            {"task_id": "t1", "prompt": "Find 2+2.", "verifier": "math", "gold_answer": "4", "test_code": "", "family": "comp_math"}
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            extra_p = Path(tmp) / "extra.jsonl"
+            extra_p.write_text(
+                "\n".join(
+                    [
+                        _json.dumps({"task_id": "t1", "prompt": "Find 2+2.", "verifier": "math", "gold_answer": "4"}),
+                        _json.dumps({"task_id": "t2", "prompt": "Find 3*7.", "verifier": "math", "gold_answer": "21", "agentic_family": "comp_math"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            added = p4b.merge_extra_curated_tasks(base_pool, extra_p)
+            self.assertEqual(added, 1)
+            self.assertEqual(len(base_pool), 2)
+
+        # If prepared Stage 4B Math-TIR artifacts exist on disk, verify integrity & zero eval overlap
+        if p4b.DEFAULT_MATH_TIR_DEMOS_JSONL.is_file():
+            demos = p4b.load_math_tir_demos(p4b.DEFAULT_MATH_TIR_DEMOS_JSONL)
+            self.assertGreater(len(demos), 1000)
+            self.assertGreater(sum(1 for d in demos if d["has_error_recovery"]), 100)
+            for d in demos[:6]:
+                spec = HarnessSpec("json_function", "linux_posix", "run_python", "search_docs", "submit_answer")
+                ep = p4b.render_tir_demo_episode(d, spec)
+                parsed = [parse_harness_action(t[0], spec) for t in ep["turns"]]
+                self.assertEqual(parsed[-1].kind, "submit_answer")
+                self.assertEqual(parsed[-1].payload, d["gold_answer"])
+
+        if (p4b.DEFAULT_MATH_SFT_REPLAY_DIR / "manifest.json").is_file():
+            ds = OmniShardDataset(
+                p4b.DEFAULT_MATH_SFT_REPLAY_DIR,
+                split="train",
+                max_batch_tokens=2048,
+                max_episode_tokens=1024,
+                max_batch_images=0,
+                max_batch_videos=0,
+                max_batch_audios=0,
+                max_batch_episodes=8,
+                seed=7,
+            )
+            try:
+                ep_batch = next(ds._iter_packed_episode_batches(shuffle=False, infinite=False))
+                self.assertGreater(len(ep_batch), 0)
+                total_toks = 0
+                for ep_ids, ep_mask, length, refs, _ in ep_batch:
+                    self.assertEqual(length, len(ep_ids))
+                    self.assertEqual(len(refs), 0)
+                    self.assertTrue(any(ep_mask))
+                    total_toks += length
+                    # Verify zero <think>/<reasoning> special tokens (248068/248069)
+                    flat_ids = set(ep_ids.tolist() if hasattr(ep_ids, "tolist") else ep_ids)
+                    self.assertNotIn(248068, flat_ids)
+                    self.assertNotIn(248069, flat_ids)
+                self.assertGreater(total_toks, 0)
+            finally:
+                ds.close()
+
+        if p4b.DEFAULT_EXTRA_TASKS_JSONL.is_file():
+            pkeys, dfps = load_all_eval_exclusions()
+            extra_tasks = p4b.load_curated_agentic_pool(p4b.DEFAULT_EXTRA_TASKS_JSONL)
+            self.assertGreater(len(extra_tasks), 50)
+            for item in extra_tasks:
+                raw_prob = item["prompt"].split("\n\nYou may write Python/SymPy")[0].strip()
+                self.assertNotIn(normalize_prompt_key(raw_prob), pkeys)
+                self.assertNotIn(normalize_decontam_fingerprint(raw_prob), dfps)
+
     def test_eval_stage_progression_specs_stop_ids_and_dry_run(self) -> None:
         from src.phase_trainer_common import resolve_chat_stop_ids
         from tools import eval_stage_progression as esp
@@ -1021,6 +1139,55 @@ class StandalonePhase3Phase4TrainersTests(unittest.TestCase):
                     got_logits.float(), exp_logits.float(), dim=-1
                 )
                 self.assertTrue(bool((cos_step > 0.998).all()), str(cos_step))
+
+    def test_stage1_staircase_includes_json_and_pipeline_forwards_shaping_cutoff(self) -> None:
+        from stages.stage4_rl import run_stage4_pipeline as pipe
+        from stages.stage4_rl import train_4b_agentic_rl as p4b
+
+        rng = random.Random(2026)
+        seen = {
+            sample_harness_spec(rng, step=50, max_updates=1000, curriculum="staircase").protocol
+            for _ in range(80)
+        }
+        self.assertEqual(seen, set(TOOL_PROTOCOLS))
+
+        args_4b = p4b.parse_args(
+            [
+                "--mode",
+                "resume",
+                "--output-dir",
+                "/tmp/test-4b",
+                "--checkpoint-dir",
+                "/tmp/test-4b/ckpt",
+                "--format-shaping-until-step",
+                "150",
+            ]
+        )
+        self.assertEqual(args_4b.format_shaping_until_step, 150)
+
+        p_args = pipe.build_parser().parse_args(
+            [
+                "--oversubscribe-groups-4b",
+                "14",
+                "--kl-beta-4b",
+                "0.05",
+                "--format-shaping-until-step-4b",
+                "150",
+            ]
+        )
+        pipe.validate_args(p_args)
+        cmd = pipe._build_stage4b_cmd(
+            p_args,
+            init_ckpt=Path("/tmp/init"),
+            resume_ckpt=Path("/tmp/resume"),
+            containment_flags=[],
+        )
+        self.assertIn("--oversubscribe-groups", cmd)
+        self.assertIn("14", cmd)
+        self.assertIn("--kl-beta", cmd)
+        self.assertIn("0.05", cmd)
+        self.assertIn("--format-shaping-until-step", cmd)
+        self.assertIn("150", cmd)
 
 
 if __name__ == "__main__":

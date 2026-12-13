@@ -2,6 +2,8 @@
 
 Official open-source implementation of **Decoupling Sequence Reading from Target-Selective Latent Recurrence via Asymmetric Two-Sweep Modeling** (Keqin Xie, December 13, 2026).
 
+> **Paper (Preprint v1, December 13, 2026):** [Read PDF directly on GitHub](paper/atsa.pdf) · [Download Release Asset (`v1.0-preprint`)](https://github.com/xxxxkkkqq/ATSA/releases/tag/v1.0-preprint)
+
 ---
 
 ## Overview

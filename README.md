@@ -1,6 +1,6 @@
 # ATSA: Asymmetric Two-Sweep Architecture
 
-Official open-source implementation of **Decoupling Sequence Reading from Target-Selective Latent Recurrence via Asymmetric Two-Sweep Modeling** (Keqin Xie, 2026).
+Official open-source implementation of **Decoupling Sequence Reading from Target-Selective Latent Recurrence via Asymmetric Two-Sweep Modeling** (Keqin Xie, December 13, 2026).
 
 ---
 
@@ -113,10 +113,11 @@ python tools/atsa_jlens.py   --checkpoint /path/to/atsa_checkpoint_dir   --token
 ## Citation
 
 ```bibtex
-@article{xu2026atsa,
+@article{atsa2026,
   title   = {Decoupling Sequence Reading from Target-Selective Latent Recurrence via Asymmetric Two-Sweep Modeling},
-  author  = {Xu, Kaiqi},
+  author  = {Keqin Xie},
   year    = {2026},
+  month   = {dec},
   journal = {arXiv preprint},
   url     = {https://github.com/xxxxkkkqq/ATSA}
 }

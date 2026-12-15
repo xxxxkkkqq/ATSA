@@ -1,0 +1,13 @@
+ATSA (Asymmetric Two-Sweep Architecture)
+Copyright 2026 Keqin Xie
+
+New implementation code in src/ and tests/ is licensed under Apache-2.0.
+
+Exception: src/omni_optimizer.py adapts the optimizer step from
+TorchAO (torchao/optim/adam.py), Copyright (c) Meta Platforms, Inc. and
+affiliates, and retains the BSD 3-Clause license reproduced verbatim in
+src/TORCHAO_LICENSE. Its compiled-update cache and binding are new Apache-2.0
+code. The BSD terms govern the adapted step; the Apache-2.0 terms govern the
+rest of that file and the remaining src/ and tests/ code.
+
+Preserved research papers and source materials retain their original rights.

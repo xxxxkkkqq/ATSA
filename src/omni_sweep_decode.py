@@ -350,27 +350,51 @@ class SweepDecodeCache:
         r = r_anchor
         g = g_last[:, None, :]
         c = c_last[:, None, :, :]
+        controller = engine.core.controller
+        use_traj_refinement = bool(getattr(controller, "loop_refinement", False))
+        traj_slots: list[torch.Tensor] = []
         num_loops = max(1, int(getattr(engine, "sweep2_num_loops", 1)))
         anchor_alpha = float(getattr(engine, "sweep2_loop_anchor_alpha", 0.25))
         for loop_i in range(num_loops):
-            if loop_i > 0:
-                learned_alpha = engine.core.controller.loop_anchor_alpha(loop_i)
+            if loop_i > 0 and not use_traj_refinement:
+                learned_alpha = controller.loop_anchor_alpha(loop_i)
                 if learned_alpha is not None:
                     a_f = learned_alpha.to(dtype=r.dtype)
                     r = (1.0 - a_f) * r + a_f * r_anchor
                 elif anchor_alpha > 0.0:
                     r = (1.0 - anchor_alpha) * r + anchor_alpha * r_anchor
-            step_emb = engine.core.controller.loop_step_embedding(loop_i, r.dtype)
+            r_in, g_in, c_in = r, g, c
+            traj_bank = torch.cat(traj_slots, dim=2) if traj_slots else None
+            step_emb = controller.loop_step_embedding(loop_i, r.dtype)
             if step_emb is not None:
                 r = r + step_emb
             for index, (key, value) in enumerate(projected):
                 r, g, c = engine._substep_sweep2_root(
-                    r, g, c, key, value, packed.positions[last], schedule, index
+                    r, g, c, key, value, packed.positions[last], schedule, index,
+                    traj_bank=traj_bank,
                 )
-        return engine.core.final_norm(engine.core.controller.terminal_read_root(r, g, c))
+            if use_traj_refinement:
+                if loop_i > 0:
+                    r, g, c = controller.apply_loop_refinement(loop_i, r_in, g_in, c_in, r, g, c)
+                if loop_i < num_loops - 1:
+                    traj_slots.append(controller.trajectory_snapshot(r, g))
+        return engine.core.final_norm(controller.terminal_read_root(r, g, c))
 
     def _local_update(
-        self, r, g, c, q, gate, temporal, positions, index, rotary, mix_norm=None, *, is_sweep2: bool = False
+        self,
+        r,
+        g,
+        c,
+        q,
+        gate,
+        temporal,
+        positions,
+        index,
+        rotary,
+        mix_norm=None,
+        *,
+        is_sweep2: bool = False,
+        traj_bank: torch.Tensor | None = None,
     ):
         engine = self.engine
         controller = engine.core.controller
@@ -379,11 +403,14 @@ class SweepDecodeCache:
         if self.fused_norms:
             from src.omni_decode_sweep_kernels import local_bank_norm
 
-            normalized_bank = local_bank_norm(r, g, c, controller.slot, block.input_layernorm.weight)
+            normalized_bank = local_bank_norm(
+                r, g, c, controller.slot, block.input_layernorm.weight, traj_bank
+            )
         else:
-            bank = controller.local_bank_root(r, g, c)
+            bank = controller.local_bank_root(r, g, c, traj_bank)
             normalized_bank = block.input_layernorm(bank)
-        positions_local = positions[:, None, None].expand(batch, 1, 4)
+        n_slots = int(normalized_bank.shape[2])
+        positions_local = positions[:, None, None].expand(batch, 1, n_slots)
         key, value = self._key_value(index, normalized_bank, positions_local, rotary)
         if self.fused_norms:
             from src.omni_decode_sweep_kernels import local_attention_mix_gate
@@ -394,8 +421,8 @@ class SweepDecodeCache:
         else:
             local = _local_gqa_attention(
                 q.reshape(batch, 8, 1, 256),
-                key.reshape(batch, 4, 2, 256),
-                value.reshape(batch, 4, 2, 256), None,
+                key.reshape(batch, n_slots, 2, 256),
+                value.reshape(batch, n_slots, 2, 256), None,
             ).reshape(batch, 1, 8, 256)
             mixed = controller.mix_heads(r, g, temporal, local, index)
             gated = mixed * gate.sigmoid()
@@ -489,17 +516,22 @@ class SweepDecodeCache:
         r = r_anchor
         g = g_last[:, None, :]
         c = c_last[:, None, :, :]
+        controller = engine.core.controller
+        use_traj_refinement = bool(getattr(controller, "loop_refinement", False))
+        traj_slots: list[torch.Tensor] = []
         num_loops = max(1, int(getattr(engine, "sweep2_num_loops", 1)))
         anchor_alpha = float(getattr(engine, "sweep2_loop_anchor_alpha", 0.25))
         for loop_i in range(num_loops):
-            if loop_i > 0:
-                learned_alpha = engine.core.controller.loop_anchor_alpha(loop_i)
+            if loop_i > 0 and not use_traj_refinement:
+                learned_alpha = controller.loop_anchor_alpha(loop_i)
                 if learned_alpha is not None:
                     a_f = learned_alpha.to(dtype=r.dtype)
                     r = (1.0 - a_f) * r + a_f * r_anchor
                 elif anchor_alpha > 0.0:
                     r = (1.0 - anchor_alpha) * r + anchor_alpha * r_anchor
-            step_emb = engine.core.controller.loop_step_embedding(loop_i, r.dtype)
+            r_in, g_in, c_in = r, g, c
+            traj_bank = torch.cat(traj_slots, dim=2) if traj_slots else None
+            step_emb = controller.loop_step_embedding(loop_i, r.dtype)
             if step_emb is not None:
                 r = r + step_emb
             for index, block in enumerate(engine.core.procedure.values()):
@@ -507,9 +539,25 @@ class SweepDecodeCache:
                 q, gate = self._query(block, query_input, rotary)
                 temporal = self._attention(q[:, 0, None], index)
                 r, g, c = self._local_update(
-                    r, g, c, q, gate, temporal, positions, index, rotary, mix_norm, is_sweep2=True
+                    r,
+                    g,
+                    c,
+                    q,
+                    gate,
+                    temporal,
+                    positions,
+                    index,
+                    rotary,
+                    mix_norm,
+                    is_sweep2=True,
+                    traj_bank=traj_bank,
                 )
-        return self._norm(engine.core.final_norm, engine.core.controller.terminal_read_root(r, g, c))
+            if use_traj_refinement:
+                if loop_i > 0:
+                    r, g, c = controller.apply_loop_refinement(loop_i, r_in, g_in, c_in, r, g, c)
+                if loop_i < num_loops - 1:
+                    traj_slots.append(controller.trajectory_snapshot(r, g))
+        return self._norm(engine.core.final_norm, controller.terminal_read_root(r, g, c))
 
     @torch.no_grad()
     def append_tokens(self, evidence_new: torch.Tensor, chunk_lengths: list[int]) -> torch.Tensor:
@@ -652,17 +700,22 @@ class SweepDecodeCache:
         r2 = r_anchor
         g2 = g_last[:, None, :]
         c2 = c_last[:, None, :, :]
+        controller = engine.core.controller
+        use_traj_refinement = bool(getattr(controller, "loop_refinement", False))
+        traj_slots: list[torch.Tensor] = []
         num_loops = max(1, int(getattr(engine, "sweep2_num_loops", 1)))
         anchor_alpha = float(getattr(engine, "sweep2_loop_anchor_alpha", 0.25))
         for loop_i in range(num_loops):
-            if loop_i > 0:
-                learned_alpha = engine.core.controller.loop_anchor_alpha(loop_i)
+            if loop_i > 0 and not use_traj_refinement:
+                learned_alpha = controller.loop_anchor_alpha(loop_i)
                 if learned_alpha is not None:
                     a_f = learned_alpha.to(dtype=r2.dtype)
                     r2 = (1.0 - a_f) * r2 + a_f * r_anchor
                 elif anchor_alpha > 0.0:
                     r2 = (1.0 - anchor_alpha) * r2 + anchor_alpha * r_anchor
-            step_emb = engine.core.controller.loop_step_embedding(loop_i, r2.dtype)
+            r_in, g_in, c_in = r2, g2, c2
+            traj_bank = torch.cat(traj_slots, dim=2) if traj_slots else None
+            step_emb = controller.loop_step_embedding(loop_i, r2.dtype)
             if step_emb is not None:
                 r2 = r2 + step_emb
             for index, block in enumerate(engine.core.procedure.values()):
@@ -670,9 +723,27 @@ class SweepDecodeCache:
                 q, gate = self._query(block, query_input, rotary_last)
                 temporal = self._attention(q[:, 0, None], index)
                 r2, g2, c2 = self._local_update(
-                    r2, g2, c2, q, gate, temporal, pos_last, index, rotary_last, mix_norm, is_sweep2=True
+                    r2,
+                    g2,
+                    c2,
+                    q,
+                    gate,
+                    temporal,
+                    pos_last,
+                    index,
+                    rotary_last,
+                    mix_norm,
+                    is_sweep2=True,
+                    traj_bank=traj_bank,
                 )
-        return self._norm(engine.core.final_norm, engine.core.controller.terminal_read_root(r2, g2, c2))
+            if use_traj_refinement:
+                if loop_i > 0:
+                    r2, g2, c2 = controller.apply_loop_refinement(
+                        loop_i, r_in, g_in, c_in, r2, g2, c2
+                    )
+                if loop_i < num_loops - 1:
+                    traj_slots.append(controller.trajectory_snapshot(r2, g2))
+        return self._norm(engine.core.final_norm, controller.terminal_read_root(r2, g2, c2))
 
     @torch.no_grad()
     def select(self, indices: torch.Tensor) -> None:

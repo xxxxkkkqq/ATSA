@@ -18,8 +18,11 @@ from src.core.blocks import (
     VOCAB,
     DonorBlock,
     DonorNorm,
+    GatedNorm,
     _ctrl_mix_heads_eager,
+    _ctrl_update_goals_root,
     _ctrl_update_goals_root_eager,
+    _ctrl_write_scratch,
     _ctrl_write_scratch_eager,
     _local_gqa_nomask_eager,
     _use_extended_triton,
@@ -28,6 +31,7 @@ from src.core.blocks import (
 )
 from src.omni_triton_kernels import (
     triton_local_gqa_4slot,
+    triton_local_gqa_varslot,
     triton_memory_prefix_chunk_bwd,
     triton_memory_prefix_chunk_fwd,
     triton_mix_gate_256,
@@ -473,18 +477,31 @@ class Controller(nn.Module):
         c0 = evidence.new_zeros((evidence.shape[0], 1, 2, 1024))
         return r0, g0, c0
 
-    def local_bank_root(self, r: torch.Tensor, g: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-        return torch.cat((r[:, :, None, :], g[:, :, None, :], c + self.slot), dim=-2)
+    def local_bank_root(
+        self,
+        r: torch.Tensor,
+        g: torch.Tensor,
+        c: torch.Tensor,
+        traj_bank: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        c_slotted = (
+            (c + self.slot)
+            if self.slot.dtype == c.dtype
+            else (c.float() + self.slot.float()).to(r.dtype)
+        )
+        if traj_bank is not None and traj_bank.shape[2] > 0:
+            return torch.cat((r[:, :, None, :], g[:, :, None, :], c_slotted, traj_bank), dim=-2)
+        return torch.cat((r[:, :, None, :], g[:, :, None, :], c_slotted), dim=-2)
 
     def update_goals_root(self, r: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
-        return _ctrl_update_goals_root_eager(
+        return _ctrl_update_goals_root(
             r, g, self.goal_gate_weight, self.goal_gate_bias, self.goal.weight, self.role[0]
         )
 
     def write_scratch(
         self, r_next: torch.Tensor, old_goal: torch.Tensor, old_scratch: torch.Tensor
     ) -> torch.Tensor:
-        return _ctrl_write_scratch_eager(
+        return _ctrl_write_scratch(
             r_next,
             old_goal,
             old_scratch,
@@ -529,7 +546,11 @@ class Controller(nn.Module):
     def terminal_read_root(
         self, r: torch.Tensor, g: torch.Tensor, c: torch.Tensor
     ) -> torch.Tensor:
-        bank = c[:, 0, :, :] + self.slot
+        bank = (
+            (c[:, 0, :, :] + self.slot)
+            if self.slot.dtype == c.dtype
+            else (c[:, 0, :, :].float() + self.slot.float()).to(r.dtype)
+        )
         query = rms(r[:, 0, :].float() + g[:, 0, :].float())
         keys = rms(bank.float())
         scores = (keys * query[:, None, :]).sum(-1) / math.sqrt(1024.0)
@@ -571,6 +592,56 @@ class Controller(nn.Module):
         logits = self.loop_anchor_logit
         idx = min(int(loop_i), int(logits.shape[0]) - 1)
         return torch.sigmoid(logits[idx])
+
+    def enable_loop_refinement(
+        self, *, max_loops: int = 8, init_bias: float = -2.2
+    ) -> Controller:
+        """Attach warm-start-exact trajectory append-bank + state-dependent monotonic refinement gate."""
+        if getattr(self, "loop_refinement", False):
+            return self
+        dev = self.slot.device
+        self.loop_refine_weight = nn.Parameter(
+            torch.zeros(int(max_loops), 2 * HIDDEN, dtype=torch.float32, device=dev)
+        )
+        self.loop_refine_bias = nn.Parameter(
+            torch.full((int(max_loops),), float(init_bias), dtype=torch.float32, device=dev)
+        )
+        self.loop_refinement: bool = True
+        return self
+
+    def trajectory_snapshot(self, r: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+        """Return normalized read-only trajectory slot `[M, 1, 1, 1024]` in `r.dtype`."""
+        return normalize_fp32(r + 0.1 * g).to(dtype=r.dtype).unsqueeze(2)
+
+    def apply_loop_refinement(
+        self,
+        loop_i: int,
+        r_in: torch.Tensor,
+        g_in: torch.Tensor,
+        c_in: torch.Tensor,
+        rn: torch.Tensor,
+        gn: torch.Tensor,
+        cn: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """State-dependent per-token monotonic refinement gate for Pass-2 `loop_i >= 1`."""
+        if loop_i <= 0 or not getattr(self, "loop_refinement", False):
+            return rn, gn, cn
+        w_all = self.loop_refine_weight
+        b_all = self.loop_refine_bias
+        idx = min(int(loop_i), int(w_all.shape[0]) - 1)
+        s_f = r_in[:, 0].float() + 0.1 * g_in[:, 0].float()
+        d_f = rn[:, 0].float() - r_in[:, 0].float()
+        s_n = s_f * torch.rsqrt(s_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        d_n = d_f * torch.rsqrt(d_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        feat = torch.cat((s_n, d_n), dim=-1)
+        logit = (feat @ w_all[idx].float()) * (1.0 / 32.0) + b_all[idx].float()
+        gate_prob = torch.sigmoid(logit)[:, None, None]
+        r_out = ((1.0 - gate_prob) * r_in.float() + gate_prob * rn.float()).to(r_in.dtype)
+        g_out = ((1.0 - gate_prob) * g_in.float() + gate_prob * gn.float()).to(g_in.dtype)
+        c_out = ((1.0 - gate_prob[..., None]) * c_in.float() + gate_prob[..., None] * cn.float()).to(
+            c_in.dtype
+        )
+        return r_out, g_out, c_out
 
 
 class MemoryCell(nn.Module):
@@ -689,16 +760,17 @@ class CoreBackbone(nn.Module):
 def _local_gqa_attention(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor | None = None
 ) -> torch.Tensor:
-    """Fast FP32 grouped local attention over 4 or 6 bank slots: q[B, 8, 1, 256], kv[B, S, 2, 256]."""
+    """Fast FP32 grouped local attention over 4..16 bank slots: q[B, 8, 1, 256], kv[B, S, 2, 256]."""
     if mask is None:
         if (
             _use_extended_triton(q)
+            and q.dtype in (torch.bfloat16, torch.float16, torch.float32)
             and k.shape[0] > 0
-            and k.shape[1] == 4
+            and 4 <= int(k.shape[1]) <= 16
             and k.shape[2] == 2
             and k.shape[3] == 256
         ):
-            return triton_local_gqa_4slot(q, k, v)
+            return triton_local_gqa_varslot(q, k, v)
         return _local_gqa_nomask_eager(q, k, v)
     bsz = k.shape[0]
     qf = q.float().reshape(bsz, 2, 4, 256)

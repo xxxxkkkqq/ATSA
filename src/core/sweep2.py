@@ -38,6 +38,7 @@ def substep_sweep2_root(
     schedule: Sweep2Schedule,
     index: int,
     outer_checkpointed: bool = False,
+    traj_bank: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     block: DonorBlock = engine.core.procedure[str(PROCEDURE[index])]
     m = r.shape[0]
@@ -89,18 +90,20 @@ def substep_sweep2_root(
         qc: torch.Tensor,
         gatec: torch.Tensor,
         tempc: torch.Tensor,
+        trajc: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         mc = rc.shape[0]
-        bank = engine.core.controller.local_bank_root(rc, gc, cc)
+        bank = engine.core.controller.local_bank_root(rc, gc, cc, trajc)
+        n_slots = int(bank.shape[2])
         lk, lv = block.self_attn.key_value(
             block.input_layernorm(bank),
-            posc[:, None, None].expand(mc, 1, 4),
+            posc[:, None, None].expand(mc, 1, n_slots),
             engine.core.inv_freq,
         )
         local = _local_gqa_attention(
             qc.reshape(mc, 8, 1, 256),
-            lk.reshape(mc, 4, 2, 256),
-            lv.reshape(mc, 4, 2, 256),
+            lk.reshape(mc, n_slots, 2, 256),
+            lv.reshape(mc, n_slots, 2, 256),
             None,
         ).reshape(mc, 1, 8, 256)
         gated = engine.core.controller.mix_heads_gated(rc, gc, tempc, local, gatec, index)
@@ -113,7 +116,7 @@ def substep_sweep2_root(
                 u,
                 normed_u,
                 record_stats=engine.training and torch.is_grad_enabled(),
-                outer_checkpointed=use_ckpt,
+                outer_checkpointed=(outer_checkpointed or (use_ckpt and m > token_chunk)),
             )
         r_next = u + mlp_out
         g_next = engine.core.controller.update_goals_root(rc, gc)
@@ -124,6 +127,7 @@ def substep_sweep2_root(
         r_chunks, g_chunks, c_chunks = [], [], []
         for start in range(0, m, token_chunk):
             end = start + token_chunk
+            tc = traj_bank[start:end] if traj_bank is not None else None
             rn, gn, cn = checkpoint(
                 _post_attn,
                 r[start:end],
@@ -133,13 +137,14 @@ def substep_sweep2_root(
                 q[start:end],
                 gate[start:end],
                 temporal[start:end],
+                tc,
                 use_reentrant=False,
             )
             r_chunks.append(rn)
             g_chunks.append(gn)
             c_chunks.append(cn)
         return torch.cat(r_chunks, dim=0), torch.cat(g_chunks, dim=0), torch.cat(c_chunks, dim=0)
-    return _post_attn(r, g, c, positions_m, q, gate, temporal)
+    return _post_attn(r, g, c, positions_m, q, gate, temporal, traj_bank)
 
 
 def build_sweep2_group_specs(
@@ -259,24 +264,32 @@ def eval_sweep2_chunk(
     grad_outer = torch.is_grad_enabled()
     grad_start_loop = max(0, num_loops - bptt_loops) if grad_outer else num_loops
     loop_deltas: list[float] = []
+    controller = engine.core.controller
+    use_traj_refinement = bool(getattr(controller, "loop_refinement", False))
+    traj_slots: list[torch.Tensor] = []
 
     for loop_i in range(num_loops):
         if loop_i > 0:
-            learned_alpha = engine.core.controller.loop_anchor_alpha(loop_i)
-            if learned_alpha is not None:
-                a_f = learned_alpha.to(dtype=r.dtype)
-                r = (1.0 - a_f) * r + a_f * r_anchor
-            elif anchor_alpha > 0.0:
-                r = (1.0 - anchor_alpha) * r + anchor_alpha * r_anchor
+            if not use_traj_refinement:
+                learned_alpha = controller.loop_anchor_alpha(loop_i)
+                if learned_alpha is not None:
+                    a_f = learned_alpha.to(dtype=r.dtype)
+                    r = (1.0 - a_f) * r + a_f * r_anchor
+                elif anchor_alpha > 0.0:
+                    r = (1.0 - anchor_alpha) * r + anchor_alpha * r_anchor
             if grad_outer and loop_i == grad_start_loop:
                 r = r.detach()
                 g = g.detach()
                 c = c.detach()
+                if traj_slots:
+                    traj_slots = [t.detach() for t in traj_slots]
         r_prev = r if (not grad_outer and num_loops > 1) else None
         loop_grad = grad_outer and (loop_i >= grad_start_loop)
 
         with torch.set_grad_enabled(loop_grad):
-            step_emb = engine.core.controller.loop_step_embedding(loop_i, r.dtype)
+            r_in, g_in, c_in = r, g, c
+            traj_bank = torch.cat(traj_slots, dim=2) if traj_slots else None
+            step_emb = controller.loop_step_embedding(loop_i, r.dtype)
             if step_emb is not None:
                 r = r + step_emb
             for si in range(5):
@@ -312,25 +325,27 @@ def eval_sweep2_chunk(
                     q_in: torch.Tensor,
                     gate_in: torch.Tensor,
                     t_in: torch.Tensor,
+                    traj_in: torch.Tensor | None = None,
                     fixed_idx_in: torch.Tensor | None = None,
                     b_mod: DonorBlock = blk,
                     step_i: int = si,
                     rec_moe: bool = do_record_moe and loop_grad,
                 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                     ms = rc.shape[0]
-                    bank = engine.core.controller.local_bank_root(rc, gc, cc)
+                    bank = controller.local_bank_root(rc, gc, cc, traj_in)
+                    n_slots = int(bank.shape[2])
                     lk, lv = b_mod.self_attn.key_value(
                         b_mod.input_layernorm(bank),
-                        p1c[..., None].expand(ms, 1, 4),
+                        p1c[..., None].expand(ms, 1, n_slots),
                         engine.core.inv_freq,
                     )
                     local = _local_gqa_attention(
                         q_in.reshape(ms, 8, 1, 256),
-                        lk.reshape(ms, 4, 2, 256),
-                        lv.reshape(ms, 4, 2, 256),
+                        lk.reshape(ms, n_slots, 2, 256),
+                        lv.reshape(ms, n_slots, 2, 256),
                         None,
                     ).reshape(ms, 1, 8, 256)
-                    gated = engine.core.controller.mix_heads_gated(
+                    gated = controller.mix_heads_gated(
                         rc, gc, t_in, local, gate_in, step_i
                     )
                     o_out = b_mod.self_attn.o_proj(gated.reshape(ms, 1, 2048))
@@ -346,8 +361,8 @@ def eval_sweep2_chunk(
                             out_top_idx=moe_capture_idx,
                         )
                     rn_o = u + mlp_out
-                    gn_o = engine.core.controller.update_goals_root(rc, gc)
-                    cn_o = engine.core.controller.write_scratch(rn_o, gc, cc)
+                    gn_o = controller.update_goals_root(rc, gc)
+                    cn_o = controller.write_scratch(rn_o, gc, cc)
                     return rn_o, gn_o, cn_o
 
                 moe_slot = loop_i * 5 + si
@@ -362,6 +377,7 @@ def eval_sweep2_chunk(
                     for s in range(0, mc, sub_ckpt_limit):
                         e = min(s + sub_ckpt_limit, mc)
                         sub_fixed = step_saved_idx[s:e] if step_saved_idx is not None else None
+                        sub_traj = traj_bank[s:e] if traj_bank is not None else None
                         rs, gs, cs = checkpoint(
                             _post_s2,
                             r[s:e],
@@ -371,6 +387,7 @@ def eval_sweep2_chunk(
                             qc[s:e],
                             gatec[s:e],
                             tempc[s:e],
+                            sub_traj,
                             sub_fixed,
                             use_reentrant=False,
                         )
@@ -388,11 +405,18 @@ def eval_sweep2_chunk(
                         qc,
                         gatec,
                         tempc,
+                        traj_bank,
                         step_saved_idx,
                         use_reentrant=False,
                     )
                 else:
-                    r, g, c = _post_s2(r, g, c, pos1c, qc, gatec, tempc, step_saved_idx)
+                    r, g, c = _post_s2(r, g, c, pos1c, qc, gatec, tempc, traj_bank, step_saved_idx)
+
+            if use_traj_refinement:
+                if loop_i > 0:
+                    r, g, c = controller.apply_loop_refinement(loop_i, r_in, g_in, c_in, r, g, c)
+                if loop_i < num_loops - 1:
+                    traj_slots.append(controller.trajectory_snapshot(r, g))
 
         if r_prev is not None:
             rel_delta = float(

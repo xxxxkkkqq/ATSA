@@ -132,34 +132,89 @@ def maybe_attach_checkpoint_memory_rms_gate(checkpoint_dir: Path, model: Any) ->
 
 
 def maybe_attach_checkpoint_loop_step_conditioning(checkpoint_dir: Path, model: Any) -> bool:
-    """Enable learnable loop-step conditioning if the checkpoint contains those parameters."""
+    """Enable learnable loop-step conditioning / refinement if the checkpoint contains them."""
     manifest_path = Path(checkpoint_dir) / "manifest.json"
     if not manifest_path.is_file():
         return False
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     tensors = ((manifest.get("model") or {}).get("tensors")) or {}
+    target_engine = getattr(model, "engine", model)
+    controller = getattr(getattr(target_engine, "core", None), "controller", None)
+    if controller is None:
+        return False
+
+    attached_any = False
     loop_key = None
     for cand in ("engine.core.controller.loop_step_embed", "core.controller.loop_step_embed"):
         if cand in tensors:
             loop_key = cand
             break
-    if loop_key is None and not (
+    if loop_key is not None or (
         "engine.core.controller.loop_anchor_logit" in tensors
         or "core.controller.loop_anchor_logit" in tensors
     ):
-        return False
-    target_engine = getattr(model, "engine", model)
-    controller = getattr(getattr(target_engine, "core", None), "controller", None)
-    if controller is None or not hasattr(controller, "enable_loop_step_conditioning"):
-        return False
-    max_loops = 8
-    if loop_key is not None:
-        meta = tensors[loop_key]
-        shape = meta.get("shape") if isinstance(meta, dict) else meta
-        if isinstance(shape, list) and len(shape) >= 1 and int(shape[0]) >= 1:
-            max_loops = int(shape[0])
-    controller.enable_loop_step_conditioning(max_loops=max_loops)
-    return True
+        if hasattr(controller, "enable_loop_step_conditioning"):
+            max_loops = 8
+            if loop_key is not None:
+                meta = tensors[loop_key]
+                shape = meta.get("shape") if isinstance(meta, dict) else meta
+                if isinstance(shape, list) and len(shape) >= 1 and int(shape[0]) >= 1:
+                    max_loops = int(shape[0])
+            controller.enable_loop_step_conditioning(max_loops=max_loops)
+            attached_any = True
+
+    refine_key = None
+    for cand in ("engine.core.controller.loop_refine_weight", "core.controller.loop_refine_weight"):
+        if cand in tensors:
+            refine_key = cand
+            break
+    if refine_key is not None or (
+        "engine.core.controller.loop_refine_bias" in tensors
+        or "core.controller.loop_refine_bias" in tensors
+    ):
+        if hasattr(controller, "enable_loop_refinement"):
+            max_loops = 8
+            if refine_key is not None:
+                meta = tensors[refine_key]
+                shape = meta.get("shape") if isinstance(meta, dict) else meta
+                if isinstance(shape, list) and len(shape) >= 1 and int(shape[0]) >= 1:
+                    max_loops = int(shape[0])
+            controller.enable_loop_refinement(max_loops=max_loops)
+            attached_any = True
+    return attached_any
+
+
+def maybe_sync_checkpoint_param_dtypes(checkpoint_dir: Path, model: Any) -> int:
+    """Align floating-point parameter dtypes on `model` with `checkpoint_dir/manifest.json`."""
+    import torch
+
+    manifest_path = Path(checkpoint_dir) / "manifest.json"
+    if not manifest_path.is_file():
+        return 0
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    tensors = ((manifest.get("model") or {}).get("tensors")) or {}
+    if not tensors:
+        return 0
+    dtype_map = {
+        "torch.float32": torch.float32,
+        "torch.bfloat16": torch.bfloat16,
+        "torch.float16": torch.float16,
+    }
+    synced = 0
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            meta = tensors.get(name)
+            if not isinstance(meta, dict):
+                continue
+            want_dtype = dtype_map.get(str(meta.get("dtype", "")))
+            if (
+                want_dtype is not None
+                and param.is_floating_point()
+                and param.dtype != want_dtype
+            ):
+                param.data = param.data.to(dtype=want_dtype)
+                synced += 1
+    return synced
 
 
 def load_warmstart_model_weights(checkpoint_dir: Path, model: Any) -> int:
@@ -181,6 +236,7 @@ def load_warmstart_model_weights(checkpoint_dir: Path, model: Any) -> int:
         maybe_attach_checkpoint_moe(checkpoint_dir, model)
     maybe_attach_checkpoint_memory_rms_gate(checkpoint_dir, model)
     maybe_attach_checkpoint_loop_step_conditioning(checkpoint_dir, model)
+    maybe_sync_checkpoint_param_dtypes(checkpoint_dir, model)
 
     saved_tensors = load_file(str(model_path), device="cpu")
     if not saved_tensors:

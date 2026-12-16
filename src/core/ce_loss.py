@@ -315,12 +315,12 @@ def sharded_tied_ce_loss(
     if bool(((targets < 0) | (targets >= VOCAB)).any()):
         raise ValueError("target token ID is outside the native vocabulary")
     n_rows = hidden.shape[0]
-    effective_rows = min(shard_rows, 1024) if n_rows > 32768 else max(shard_rows, 2048)
+    effective_rows = min(shard_rows, 1024) if n_rows > 8192 else max(shard_rows, 1024)
     use_checkpoint = torch.is_grad_enabled() and (hidden.requires_grad or weight.requires_grad)
     use_triton_ce = hidden.is_cuda and not torch.cuda.is_current_stream_capturing()
     if use_triton_ce and use_checkpoint:
         holder_fast: dict[str, int] = {}
-        if _use_extended_triton(hidden) and n_rows <= 32768:
+        if _use_extended_triton(hidden) and n_rows <= 8192:
             loss_fast = _TritonShardedCE1PassFn.apply(
                 hidden, weight, targets, effective_rows, holder_fast
             )

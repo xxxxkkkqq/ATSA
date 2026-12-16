@@ -61,22 +61,29 @@ def _local_attention_mix_gate_kernel(
     Q, KEY, VALUE, LOGITS, TEMPORAL, GATE, OUT,
     Q_STRIDES: tl.constexpr, K_STRIDES: tl.constexpr, V_STRIDES: tl.constexpr,
     T_STRIDES: tl.constexpr, G_STRIDES: tl.constexpr,
+    NUM_SLOTS: tl.constexpr, BLOCK_S: tl.constexpr,
 ):
     row = tl.program_id(0)
     head = row % 8
     batch = row // 8
     kv_head = head // 4
     columns = tl.arange(0, 256)
-    slots = tl.arange(0, 4)
+    slots = tl.arange(0, BLOCK_S)
+    slot_valid = slots < NUM_SLOTS
     q = tl.load(Q + batch * Q_STRIDES[0] + head * Q_STRIDES[2] + columns).to(tl.float32)
     keys = tl.load(
         KEY + batch * K_STRIDES[0] + slots[:, None] * K_STRIDES[2] + kv_head * K_STRIDES[3] + columns[None, :],
+        mask=slot_valid[:, None],
+        other=0.0,
     ).to(tl.float32)
     scores = tl.sum(keys * q[None, :], 1) * (1.0 / 16.0)
-    exponentials = libdevice.exp(scores - tl.max(scores, 0))
+    scores = tl.where(slot_valid, scores, -float("inf"))
+    exponentials = tl.where(slot_valid, libdevice.exp(scores - tl.max(scores, 0)), 0.0)
     probabilities = tl.div_rn(exponentials, tl.sum(exponentials, 0))
     values = tl.load(
         VALUE + batch * V_STRIDES[0] + slots[:, None] * V_STRIDES[2] + kv_head * V_STRIDES[3] + columns[None, :],
+        mask=slot_valid[:, None],
+        other=0.0,
     ).to(tl.float32)
     local = tl.sum(probabilities[:, None] * values, 0).to(tl.bfloat16).to(tl.float32)
     temporal = tl.load(TEMPORAL + batch * T_STRIDES[0] + head * T_STRIDES[2] + columns).to(tl.float32)
@@ -155,24 +162,34 @@ def _scratch_finish_kernel(
 
 @triton.jit
 def _local_bank_norm_kernel(
-    R, G, C, SLOT, WEIGHT, OUT,
+    R, G, C, SLOT, TRAJ, WEIGHT, OUT,
     R_STRIDES: tl.constexpr, G_STRIDES: tl.constexpr, C_STRIDES: tl.constexpr,
+    TRAJ_STRIDES: tl.constexpr,
+    NUM_SLOTS: tl.constexpr, HAS_TRAJ: tl.constexpr,
     WIDTH: tl.constexpr, BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
-    item = row % 4
-    batch = row // 4
+    item = row % NUM_SLOTS
+    batch = row // NUM_SLOTS
     columns = tl.arange(0, BLOCK)
     valid = columns < WIDTH
     if item == 0:
         value = tl.load(R + batch * R_STRIDES[0] + columns, valid, 0).to(tl.float32)
     elif item == 1:
         value = tl.load(G + batch * G_STRIDES[0] + columns, valid, 0).to(tl.float32)
-    else:
+    elif item < 4:
         slot = item - 2
         scratch = tl.load(C + batch * C_STRIDES[0] + slot * C_STRIDES[2] + columns, valid, 0).to(tl.float32)
         slot_code = tl.load(SLOT + slot * WIDTH + columns, valid, 0).to(tl.float32)
         value = (scratch + slot_code).to(tl.bfloat16).to(tl.float32)
+    else:
+        if HAS_TRAJ:
+            t_idx = item - 4
+            value = tl.load(
+                TRAJ + batch * TRAJ_STRIDES[0] + t_idx * TRAJ_STRIDES[2] + columns, valid, 0
+            ).to(tl.float32)
+        else:
+            value = tl.zeros([BLOCK], dtype=tl.float32)
     normalized = value * tl.rsqrt(tl.sum(value * value, 0) / WIDTH + 1.0e-6)
     weight = tl.load(WEIGHT + columns, valid, 0).to(tl.float32)
     tl.store(OUT + row * WIDTH + columns, (normalized * (1.0 + weight)).to(tl.bfloat16), valid)
@@ -235,17 +252,21 @@ def local_attention_mix_gate(
     if (any(tensor.device != q.device or tensor.dtype != torch.bfloat16 or tensor.stride(-1) != 1
             for tensor in (q, key, value, temporal, gate))
             or tuple(temporal.shape) != shape or tuple(gate.shape) != shape
-            or tuple(key.shape) != (batch, 1, 4, 2, 256)
+            or key.ndim != 5 or key.shape[0] != batch or key.shape[1] != 1
+            or not (4 <= int(key.shape[2]) <= 16) or tuple(key.shape[3:]) != (2, 256)
             or value.shape != key.shape or logits.device != q.device
             or logits.dtype != torch.float32 or tuple(logits.shape) != shape[:-1]
             or not logits.is_contiguous()):
         raise ValueError("local attention requires matching CUDA BF16 tensors and contiguous FP32 head logits")
+    num_slots = int(key.shape[2])
+    block_s = triton.next_power_of_2(num_slots)
     output = torch.empty(shape, dtype=q.dtype, device=q.device)
     if batch:
         _local_attention_mix_gate_kernel[(batch * 8,)](
             q, key, value, logits, temporal, gate, output,
             tuple(q.stride()[:-1]), tuple(key.stride()[:-1]), tuple(value.stride()[:-1]),
             tuple(temporal.stride()[:-1]), tuple(gate.stride()[:-1]),
+            NUM_SLOTS=num_slots, BLOCK_S=block_s,
             num_warps=4, enable_fp_fusion=False,
         )
     return output
@@ -288,13 +309,30 @@ def scratch_finish(logits, projected, rate, old):
     return output
 
 
-def local_bank_norm(r, g, c, slot, weight):
+def local_bank_norm(r, g, c, slot, weight, traj_bank: torch.Tensor | None = None):
     _check_rows(r, g)
     batch, _, width = r.shape
-    output = torch.empty((batch, 1, 4, width), dtype=r.dtype, device=r.device)
-    _local_bank_norm_kernel[(batch * 4,)](
-        r, g, c, slot, weight, output,
-        tuple(r.stride()[:-1]), tuple(g.stride()[:-1]), tuple(c.stride()[:-1]),
-        width, width, num_warps=4, enable_fp_fusion=False,
-    )
+    has_traj = traj_bank is not None and int(traj_bank.shape[2]) > 0
+    if has_traj:
+        if (traj_bank.device != r.device or traj_bank.dtype != r.dtype
+                or traj_bank.ndim != 4 or traj_bank.shape[0] != batch
+                or traj_bank.shape[1] != 1 or traj_bank.shape[3] != width
+                or traj_bank.stride(-1) != 1):
+            raise ValueError("traj_bank must be CUDA BF16 [batch, 1, T, 1024] with unit last stride")
+        num_slots = 4 + int(traj_bank.shape[2])
+        traj_arg = traj_bank
+        traj_strides = tuple(traj_bank.stride()[:-1])
+    else:
+        num_slots = 4
+        traj_arg = c
+        traj_strides = tuple(c.stride()[:-1])
+    output = torch.empty((batch, 1, num_slots, width), dtype=r.dtype, device=r.device)
+    if batch:
+        _local_bank_norm_kernel[(batch * num_slots,)](
+            r, g, c, slot, traj_arg, weight, output,
+            tuple(r.stride()[:-1]), tuple(g.stride()[:-1]), tuple(c.stride()[:-1]),
+            traj_strides,
+            NUM_SLOTS=num_slots, HAS_TRAJ=has_traj,
+            WIDTH=width, BLOCK=width, num_warps=4, enable_fp_fusion=False,
+        )
     return output

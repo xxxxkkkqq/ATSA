@@ -13,6 +13,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
@@ -2499,3 +2500,881 @@ def triton_memory_prefix_chunk_bwd(
     )
     grad_beta = partial_dbeta.sum(dim=-1)
     return grad_beta, grad_pay, carry_rev_out
+
+
+# ============================================================================
+# Variable-Slot LocalGQA (S = 4..16) & Fused Controller Kernels
+# ============================================================================
+
+
+@triton.jit
+def _local_gqa_varslot_fwd_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    out_ptr,
+    probs_ptr,
+    stride_qm,
+    stride_qh,
+    stride_km,
+    stride_ks,
+    stride_kh,
+    stride_vm,
+    stride_vs,
+    stride_vh,
+    stride_om,
+    stride_oh,
+    stride_pm,
+    stride_ph,
+    NUM_SLOTS: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    m = tl.program_id(0).to(tl.int64)
+    kvh = tl.program_id(1).to(tl.int64)
+    slots = tl.arange(0, BLOCK_S)
+    cols = tl.arange(0, BLOCK_D)
+    slot_mask = slots < NUM_SLOTS
+
+    k_base = k_ptr + m * stride_km + kvh * stride_kh
+    v_base = v_ptr + m * stride_vm + kvh * stride_vh
+    k_tile = tl.load(
+        k_base + slots[:, None] * stride_ks + cols[None, :],
+        mask=slot_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    v_tile = tl.load(
+        v_base + slots[:, None] * stride_vs + cols[None, :],
+        mask=slot_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+
+    q_base = q_ptr + m * stride_qm + (kvh * 4) * stride_qh
+    o_base = out_ptr + m * stride_om + (kvh * 4) * stride_oh
+    p_base = probs_ptr + m * stride_pm + (kvh * 4) * stride_ph
+
+    for i in tl.static_range(4):
+        qi = tl.load(q_base + i * stride_qh + cols).to(tl.float32)
+        scores = tl.sum(k_tile * qi[None, :], axis=1) * 0.0625
+        scores = tl.where(slot_mask, scores, -float("inf"))
+        sm = tl.max(scores, axis=0)
+        exps = tl.where(slot_mask, tl.exp(scores - sm), 0.0)
+        probs = exps / tl.sum(exps, axis=0)
+        oi = tl.sum(probs[:, None] * v_tile, axis=0)
+        tl.store(o_base + i * stride_oh + cols, oi)
+        tl.store(p_base + i * stride_ph + slots, probs, mask=slot_mask)
+
+
+@triton.jit
+def _local_gqa_varslot_bwd_kernel(
+    do_ptr,
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    probs_ptr,
+    dq_ptr,
+    dk_ptr,
+    dv_ptr,
+    stride_dom,
+    stride_doh,
+    stride_qm,
+    stride_qh,
+    stride_km,
+    stride_ks,
+    stride_kh,
+    stride_vm,
+    stride_vs,
+    stride_vh,
+    stride_pm,
+    stride_ph,
+    stride_dqm,
+    stride_dqh,
+    stride_dkm,
+    stride_dks,
+    stride_dkh,
+    stride_dvm,
+    stride_dvs,
+    stride_dvh,
+    NUM_SLOTS: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    m = tl.program_id(0).to(tl.int64)
+    kvh = tl.program_id(1).to(tl.int64)
+    slots = tl.arange(0, BLOCK_S)
+    cols = tl.arange(0, BLOCK_D)
+    slot_mask = slots < NUM_SLOTS
+
+    k_base = k_ptr + m * stride_km + kvh * stride_kh
+    v_base = v_ptr + m * stride_vm + kvh * stride_vh
+    k_tile = tl.load(
+        k_base + slots[:, None] * stride_ks + cols[None, :],
+        mask=slot_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    v_tile = tl.load(
+        v_base + slots[:, None] * stride_vs + cols[None, :],
+        mask=slot_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+
+    dk_tile = tl.zeros([BLOCK_S, BLOCK_D], dtype=tl.float32)
+    dv_tile = tl.zeros([BLOCK_S, BLOCK_D], dtype=tl.float32)
+
+    q_base = q_ptr + m * stride_qm + (kvh * 4) * stride_qh
+    do_base = do_ptr + m * stride_dom + (kvh * 4) * stride_doh
+    dq_base = dq_ptr + m * stride_dqm + (kvh * 4) * stride_dqh
+    p_base = probs_ptr + m * stride_pm + (kvh * 4) * stride_ph
+
+    for i in tl.static_range(4):
+        qi = tl.load(q_base + i * stride_qh + cols).to(tl.float32)
+        doi = tl.load(do_base + i * stride_doh + cols).to(tl.float32)
+        pi = tl.load(p_base + i * stride_ph + slots, mask=slot_mask, other=0.0).to(tl.float32)
+
+        dv_tile += pi[:, None] * doi[None, :]
+        dpi = tl.sum(v_tile * doi[None, :], axis=1)
+        dot_dp = tl.sum(pi * dpi, axis=0)
+        dsi = pi * (dpi - dot_dp) * 0.0625
+
+        dqi = tl.sum(dsi[:, None] * k_tile, axis=0)
+        tl.store(dq_base + i * stride_dqh + cols, dqi)
+        dk_tile += dsi[:, None] * qi[None, :]
+
+    dk_base = dk_ptr + m * stride_dkm + kvh * stride_dkh
+    dv_base = dv_ptr + m * stride_dvm + kvh * stride_dvh
+    tl.store(
+        dk_base + slots[:, None] * stride_dks + cols[None, :],
+        dk_tile,
+        mask=slot_mask[:, None],
+    )
+    tl.store(
+        dv_base + slots[:, None] * stride_dvs + cols[None, :],
+        dv_tile,
+        mask=slot_mask[:, None],
+    )
+
+
+class _TritonLocalGQAVarSlotFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        m = int(k.shape[0])
+        num_slots = int(k.shape[1])
+        block_s = triton.next_power_of_2(num_slots)
+        q_3d = q.reshape(m, 8, 256)
+        if q_3d.stride(-1) != 1:
+            q_3d = q_3d.contiguous()
+        k_4d = k if k.stride(-1) == 1 else k.contiguous()
+        v_4d = v if v.stride(-1) == 1 else v.contiguous()
+        out = torch.empty((m, 8, 256), dtype=q.dtype, device=q.device)
+        probs = torch.empty((m, 8, num_slots), dtype=torch.float32, device=q.device)
+        _local_gqa_varslot_fwd_kernel[(m, 2)](
+            q_3d,
+            k_4d,
+            v_4d,
+            out,
+            probs,
+            q_3d.stride(0),
+            q_3d.stride(1),
+            k_4d.stride(0),
+            k_4d.stride(1),
+            k_4d.stride(2),
+            v_4d.stride(0),
+            v_4d.stride(1),
+            v_4d.stride(2),
+            out.stride(0),
+            out.stride(1),
+            probs.stride(0),
+            probs.stride(1),
+            NUM_SLOTS=num_slots,
+            BLOCK_S=block_s,
+            BLOCK_D=256,
+            num_warps=4,
+        )
+        ctx.save_for_backward(q_3d, k_4d, v_4d, probs)
+        ctx.q_shape = q.shape
+        ctx.num_slots = num_slots
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q_3d, k_4d, v_4d, probs = ctx.saved_tensors
+        m = int(k_4d.shape[0])
+        num_slots = ctx.num_slots
+        block_s = triton.next_power_of_2(num_slots)
+        do_3d = grad_out.reshape(m, 8, 256)
+        if do_3d.stride(-1) != 1:
+            do_3d = do_3d.contiguous()
+        dq = torch.empty((m, 8, 256), dtype=q_3d.dtype, device=q_3d.device)
+        dk = torch.empty((m, num_slots, 2, 256), dtype=k_4d.dtype, device=k_4d.device)
+        dv = torch.empty((m, num_slots, 2, 256), dtype=v_4d.dtype, device=v_4d.device)
+        _local_gqa_varslot_bwd_kernel[(m, 2)](
+            do_3d,
+            q_3d,
+            k_4d,
+            v_4d,
+            probs,
+            dq,
+            dk,
+            dv,
+            do_3d.stride(0),
+            do_3d.stride(1),
+            q_3d.stride(0),
+            q_3d.stride(1),
+            k_4d.stride(0),
+            k_4d.stride(1),
+            k_4d.stride(2),
+            v_4d.stride(0),
+            v_4d.stride(1),
+            v_4d.stride(2),
+            probs.stride(0),
+            probs.stride(1),
+            dq.stride(0),
+            dq.stride(1),
+            dk.stride(0),
+            dk.stride(1),
+            dk.stride(2),
+            dv.stride(0),
+            dv.stride(1),
+            dv.stride(2),
+            NUM_SLOTS=num_slots,
+            BLOCK_S=block_s,
+            BLOCK_D=256,
+            num_warps=4,
+        )
+        return dq.reshape(ctx.q_shape), dk, dv
+
+
+def triton_local_gqa_varslot(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Fused FP32 variable-slot local GQA attention: q[M, 8, (1,) 256], kv[M, S, 2, 256] -> [M, 8, 256]."""
+    m = int(k.shape[0])
+    if m == 0:
+        return q.new_empty((0, 8, 256))
+    if int(k.shape[1]) == 4:
+        return triton_local_gqa_4slot(q, k, v)
+    return _TritonLocalGQAVarSlotFn.apply(q, k, v)
+
+
+@triton.jit
+def _rms_unit_fwd_kernel(
+    x_ptr,
+    y_ptr,
+    rstd_ptr,
+    m,
+    d,
+    stride_x,
+    stride_y,
+    eps: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= m:
+        return
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < d
+    x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x * x, axis=0) / d + eps)
+    tl.store(rstd_ptr + row, rstd)
+    tl.store(y_ptr + row * stride_y + cols, x * rstd, mask=mask)
+
+
+@triton.jit
+def _rms_unit_bwd_kernel(
+    dy_ptr,
+    x_ptr,
+    rstd_ptr,
+    dx_ptr,
+    m,
+    d,
+    stride_dy,
+    stride_x,
+    stride_dx,
+    BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= m:
+        return
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < d
+    x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.load(rstd_ptr + row)
+    x_hat = x * rstd
+    dot = tl.sum(dy * x_hat, axis=0) / d
+    dx = rstd * (dy - x_hat * dot)
+    tl.store(dx_ptr + row * stride_dx + cols, dx, mask=mask)
+
+
+class _TritonRMSUnitFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        orig_shape = x.shape
+        d = int(orig_shape[-1])
+        x_2d = x.reshape(-1, d)
+        if x_2d.stride(-1) != 1:
+            x_2d = x_2d.contiguous()
+        m = int(x_2d.shape[0])
+        y_2d = torch.empty((m, d), dtype=x.dtype, device=x.device)
+        rstd = torch.empty((m,), dtype=torch.float32, device=x.device)
+        block_d = triton.next_power_of_2(d)
+        num_warps = 4 if block_d <= 256 else 8
+        _rms_unit_fwd_kernel[(m,)](
+            x_2d,
+            y_2d,
+            rstd,
+            m,
+            d,
+            x_2d.stride(0),
+            y_2d.stride(0),
+            eps=eps,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
+        ctx.save_for_backward(x_2d, rstd)
+        ctx.orig_shape = orig_shape
+        return y_2d.reshape(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, rstd = ctx.saved_tensors
+        m, d = x_2d.shape
+        dy_2d = grad_out.reshape(m, d)
+        if dy_2d.stride(-1) != 1:
+            dy_2d = dy_2d.contiguous()
+        dx_2d = torch.empty((m, d), dtype=x_2d.dtype, device=x_2d.device)
+        block_d = triton.next_power_of_2(d)
+        num_warps = 4 if block_d <= 256 else 8
+        _rms_unit_bwd_kernel[(m,)](
+            dy_2d,
+            x_2d,
+            rstd,
+            dx_2d,
+            m,
+            d,
+            dy_2d.stride(0),
+            x_2d.stride(0),
+            dx_2d.stride(0),
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
+        return dx_2d.reshape(ctx.orig_shape), None
+
+
+def triton_rms_unit(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Fused parameter-free FP32 unit RMSNorm: (x * rsqrt(mean(x^2) + eps)).to(x.dtype)."""
+    if x.numel() == 0:
+        return x
+    return _TritonRMSUnitFn.apply(x, eps)
+
+
+@triton.jit
+def _ctrl_goal_finish_fwd_kernel(
+    z_ptr,
+    g_ptr,
+    proj_ptr,
+    gw_ptr,
+    gb_ptr,
+    role_ptr,
+    out_ptr,
+    m,
+    d,
+    stride_z,
+    stride_g,
+    stride_p,
+    stride_o,
+    BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= m:
+        return
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < d
+    z = tl.load(z_ptr + row * stride_z + cols, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + row * stride_g + cols, mask=mask, other=0.0).to(tl.float32)
+    proj = tl.load(proj_ptr + row * stride_p + cols, mask=mask, other=0.0).to(tl.float32)
+    gw = tl.load(gw_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    gb = tl.load(gb_ptr).to(tl.float32)
+    role0 = tl.load(role_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+
+    gamma = tl.sigmoid(tl.sum(z * gw, axis=0) + gb)
+    target = libdevice.tanh(proj + role0)
+    out = (1.0 - gamma) * g + gamma * target
+    tl.store(out_ptr + row * stride_o + cols, out, mask=mask)
+
+
+@triton.jit
+def _ctrl_goal_finish_bwd_kernel(
+    dout_ptr,
+    z_ptr,
+    g_ptr,
+    proj_ptr,
+    gw_ptr,
+    gb_ptr,
+    role_ptr,
+    dz_ptr,
+    dg_ptr,
+    dproj_ptr,
+    partial_dgw_ptr,
+    partial_dgb_ptr,
+    partial_drole_ptr,
+    m,
+    d,
+    stride_do,
+    stride_z,
+    stride_g,
+    stride_p,
+    stride_dz,
+    stride_dg,
+    stride_dp,
+    num_ctas,
+    BLOCK_D: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < d
+    gw = tl.load(gw_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    gb = tl.load(gb_ptr).to(tl.float32)
+    role0 = tl.load(role_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+
+    acc_dgw = tl.zeros([BLOCK_D], dtype=tl.float32)
+    acc_drole = tl.zeros([BLOCK_D], dtype=tl.float32)
+    acc_dgb = 0.0
+
+    row = pid
+    while row < m:
+        dout = tl.load(dout_ptr + row * stride_do + cols, mask=mask, other=0.0).to(tl.float32)
+        z = tl.load(z_ptr + row * stride_z + cols, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(g_ptr + row * stride_g + cols, mask=mask, other=0.0).to(tl.float32)
+        proj = tl.load(proj_ptr + row * stride_p + cols, mask=mask, other=0.0).to(tl.float32)
+
+        gamma = tl.sigmoid(tl.sum(z * gw, axis=0) + gb)
+        target = libdevice.tanh(proj + role0)
+
+        dg = dout * (1.0 - gamma)
+        du = dout * gamma * (1.0 - target * target)
+        dgamma = tl.sum(tl.where(mask, dout * (target - g), 0.0), axis=0)
+        dlogit = dgamma * gamma * (1.0 - gamma)
+        dz = dlogit * gw
+
+        tl.store(dz_ptr + row * stride_dz + cols, dz, mask=mask)
+        tl.store(dg_ptr + row * stride_dg + cols, dg, mask=mask)
+        tl.store(dproj_ptr + row * stride_dp + cols, du, mask=mask)
+
+        acc_dgw += dlogit * z
+        acc_dgb += dlogit
+        acc_drole += du
+        row += num_ctas
+
+    tl.store(partial_dgw_ptr + pid * d + cols, acc_dgw, mask=mask)
+    tl.store(partial_dgb_ptr + pid, acc_dgb)
+    tl.store(partial_drole_ptr + pid * d + cols, acc_drole, mask=mask)
+
+
+class _TritonCtrlGoalFinishFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        z_rg: torch.Tensor,
+        g: torch.Tensor,
+        proj: torch.Tensor,
+        gw: torch.Tensor,
+        gb: torch.Tensor,
+        role0: torch.Tensor,
+    ) -> torch.Tensor:
+        orig_shape = g.shape
+        d = int(orig_shape[-1])
+        z_2d = z_rg.reshape(-1, d)
+        if z_2d.stride(-1) != 1:
+            z_2d = z_2d.contiguous()
+        g_2d = g.reshape(-1, d)
+        if g_2d.stride(-1) != 1:
+            g_2d = g_2d.contiguous()
+        p_2d = proj.reshape(-1, d)
+        if p_2d.stride(-1) != 1:
+            p_2d = p_2d.contiguous()
+        gw_c = gw.contiguous()
+        gb_c = gb.contiguous()
+        role_c = role0.contiguous()
+        m = int(g_2d.shape[0])
+        out_2d = torch.empty((m, d), dtype=g.dtype, device=g.device)
+        block_d = triton.next_power_of_2(d)
+        num_warps = 4 if block_d <= 256 else 8
+        _ctrl_goal_finish_fwd_kernel[(m,)](
+            z_2d,
+            g_2d,
+            p_2d,
+            gw_c,
+            gb_c,
+            role_c,
+            out_2d,
+            m,
+            d,
+            z_2d.stride(0),
+            g_2d.stride(0),
+            p_2d.stride(0),
+            out_2d.stride(0),
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
+        ctx.save_for_backward(z_2d, g_2d, p_2d, gw_c, gb_c, role_c)
+        ctx.orig_shape = orig_shape
+        ctx.gb_shape = gb.shape
+        return out_2d.reshape(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        z_2d, g_2d, p_2d, gw_c, gb_c, role_c = ctx.saved_tensors
+        m, d = g_2d.shape
+        do_2d = grad_out.reshape(m, d)
+        if do_2d.stride(-1) != 1:
+            do_2d = do_2d.contiguous()
+        dz_2d = torch.empty((m, d), dtype=z_2d.dtype, device=z_2d.device)
+        dg_2d = torch.empty((m, d), dtype=g_2d.dtype, device=g_2d.device)
+        dp_2d = torch.empty((m, d), dtype=p_2d.dtype, device=p_2d.device)
+        num_ctas = min(m, 256)
+        partial_dgw = torch.empty((num_ctas, d), dtype=torch.float32, device=g_2d.device)
+        partial_dgb = torch.empty((num_ctas,), dtype=torch.float32, device=g_2d.device)
+        partial_drole = torch.empty((num_ctas, d), dtype=torch.float32, device=g_2d.device)
+        block_d = triton.next_power_of_2(d)
+        num_warps = 4 if block_d <= 256 else 8
+        _ctrl_goal_finish_bwd_kernel[(num_ctas,)](
+            do_2d,
+            z_2d,
+            g_2d,
+            p_2d,
+            gw_c,
+            gb_c,
+            role_c,
+            dz_2d,
+            dg_2d,
+            dp_2d,
+            partial_dgw,
+            partial_dgb,
+            partial_drole,
+            m,
+            d,
+            do_2d.stride(0),
+            z_2d.stride(0),
+            g_2d.stride(0),
+            p_2d.stride(0),
+            dz_2d.stride(0),
+            dg_2d.stride(0),
+            dp_2d.stride(0),
+            num_ctas,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
+        return (
+            dz_2d.reshape(ctx.orig_shape),
+            dg_2d.reshape(ctx.orig_shape),
+            dp_2d.reshape(ctx.orig_shape),
+            partial_dgw.sum(dim=0).to(gw_c.dtype),
+            partial_dgb.sum().to(gb_c.dtype).reshape(ctx.gb_shape),
+            partial_drole.sum(dim=0).to(role_c.dtype),
+        )
+
+
+def triton_ctrl_goal_finish(
+    z_rg: torch.Tensor,
+    g: torch.Tensor,
+    proj: torch.Tensor,
+    gw: torch.Tensor,
+    gb: torch.Tensor,
+    role0: torch.Tensor,
+) -> torch.Tensor:
+    """Fused Controller goal-gate dot + tanh(proj + role0) + convex goal update."""
+    if g.numel() == 0:
+        return g.clone()
+    return _TritonCtrlGoalFinishFn.apply(z_rg, g, proj, gw, gb, role0)
+
+
+@triton.jit
+def _ctrl_scratch_finish_fwd_kernel(
+    z_ptr,
+    pay_ptr,
+    al_ptr,
+    old_ptr,
+    sw_ptr,
+    sb_ptr,
+    out_ptr,
+    m,
+    d,
+    stride_z,
+    stride_p,
+    stride_al,
+    stride_old_m,
+    stride_old_s,
+    stride_out_m,
+    stride_out_s,
+    BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= m:
+        return
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < d
+    z = tl.load(z_ptr + row * stride_z + cols, mask=mask, other=0.0).to(tl.float32)
+    pay_lin = tl.load(pay_ptr + row * stride_p + cols, mask=mask, other=0.0).to(tl.float32)
+    sw = tl.load(sw_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    sb = tl.load(sb_ptr).to(tl.float32)
+
+    rho = tl.sigmoid(tl.sum(z * sw, axis=0) + sb)
+    al0 = tl.load(al_ptr + row * stride_al + 0).to(tl.float32)
+    al1 = tl.load(al_ptr + row * stride_al + 1).to(tl.float32)
+    m_a = tl.maximum(al0, al1)
+    e0 = tl.exp(al0 - m_a)
+    e1 = tl.exp(al1 - m_a)
+    inv_e = 1.0 / (e0 + e1)
+    w0 = rho * (e0 * inv_e)
+    w1 = rho * (e1 * inv_e)
+
+    pay = libdevice.tanh(pay_lin)
+    old0 = tl.load(old_ptr + row * stride_old_m + 0 * stride_old_s + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    old1 = tl.load(old_ptr + row * stride_old_m + 1 * stride_old_s + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    tl.store(
+        out_ptr + row * stride_out_m + 0 * stride_out_s + cols,
+        (1.0 - w0) * old0 + w0 * pay,
+        mask=mask,
+    )
+    tl.store(
+        out_ptr + row * stride_out_m + 1 * stride_out_s + cols,
+        (1.0 - w1) * old1 + w1 * pay,
+        mask=mask,
+    )
+
+
+@triton.jit
+def _ctrl_scratch_finish_bwd_kernel(
+    dout_ptr,
+    z_ptr,
+    pay_ptr,
+    al_ptr,
+    old_ptr,
+    sw_ptr,
+    sb_ptr,
+    dz_ptr,
+    dpay_ptr,
+    dal_ptr,
+    dold_ptr,
+    partial_dsw_ptr,
+    partial_dsb_ptr,
+    m,
+    d,
+    stride_do_m,
+    stride_do_s,
+    stride_z,
+    stride_p,
+    stride_al,
+    stride_old_m,
+    stride_old_s,
+    stride_dz,
+    stride_dp,
+    stride_dal,
+    stride_dold_m,
+    stride_dold_s,
+    num_ctas,
+    BLOCK_D: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < d
+    sw = tl.load(sw_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    sb = tl.load(sb_ptr).to(tl.float32)
+
+    acc_dsw = tl.zeros([BLOCK_D], dtype=tl.float32)
+    acc_dsb = 0.0
+
+    row = pid
+    while row < m:
+        do0 = tl.load(dout_ptr + row * stride_do_m + 0 * stride_do_s + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        do1 = tl.load(dout_ptr + row * stride_do_m + 1 * stride_do_s + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        z = tl.load(z_ptr + row * stride_z + cols, mask=mask, other=0.0).to(tl.float32)
+        pay_lin = tl.load(pay_ptr + row * stride_p + cols, mask=mask, other=0.0).to(tl.float32)
+        old0 = tl.load(old_ptr + row * stride_old_m + 0 * stride_old_s + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        old1 = tl.load(old_ptr + row * stride_old_m + 1 * stride_old_s + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+
+        rho = tl.sigmoid(tl.sum(z * sw, axis=0) + sb)
+        al0 = tl.load(al_ptr + row * stride_al + 0).to(tl.float32)
+        al1 = tl.load(al_ptr + row * stride_al + 1).to(tl.float32)
+        m_a = tl.maximum(al0, al1)
+        e0 = tl.exp(al0 - m_a)
+        e1 = tl.exp(al1 - m_a)
+        inv_e = 1.0 / (e0 + e1)
+        a0 = e0 * inv_e
+        a1 = e1 * inv_e
+        w0 = rho * a0
+        w1 = rho * a1
+        pay = libdevice.tanh(pay_lin)
+
+        dold0 = do0 * (1.0 - w0)
+        dold1 = do1 * (1.0 - w1)
+        dpay = (do0 * w0 + do1 * w1) * (1.0 - pay * pay)
+
+        dw0 = tl.sum(tl.where(mask, do0 * (pay - old0), 0.0), axis=0)
+        dw1 = tl.sum(tl.where(mask, do1 * (pay - old1), 0.0), axis=0)
+        drho = dw0 * a0 + dw1 * a1
+        da0 = dw0 * rho
+        da1 = dw1 * rho
+        dot_da = a0 * da0 + a1 * da1
+        dal0 = a0 * (da0 - dot_da)
+        dal1 = a1 * (da1 - dot_da)
+
+        dlogit = drho * rho * (1.0 - rho)
+        dz = dlogit * sw
+
+        tl.store(dz_ptr + row * stride_dz + cols, dz, mask=mask)
+        tl.store(dpay_ptr + row * stride_dp + cols, dpay, mask=mask)
+        tl.store(dal_ptr + row * stride_dal + 0, dal0)
+        tl.store(dal_ptr + row * stride_dal + 1, dal1)
+        tl.store(dold_ptr + row * stride_dold_m + 0 * stride_dold_s + cols, dold0, mask=mask)
+        tl.store(dold_ptr + row * stride_dold_m + 1 * stride_dold_s + cols, dold1, mask=mask)
+
+        acc_dsw += dlogit * z
+        acc_dsb += dlogit
+        row += num_ctas
+
+    tl.store(partial_dsw_ptr + pid * d + cols, acc_dsw, mask=mask)
+    tl.store(partial_dsb_ptr + pid, acc_dsb)
+
+
+class _TritonCtrlScratchFinishFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        z: torch.Tensor,
+        pay_lin: torch.Tensor,
+        addr_logits: torch.Tensor,
+        old_scratch: torch.Tensor,
+        sw: torch.Tensor,
+        sb: torch.Tensor,
+    ) -> torch.Tensor:
+        z_shape = z.shape
+        old_shape = old_scratch.shape
+        al_shape = addr_logits.shape
+        d = int(z_shape[-1])
+        m = int(z.numel() // d)
+        z_2d = z.reshape(m, d)
+        if z_2d.stride(-1) != 1:
+            z_2d = z_2d.contiguous()
+        p_2d = pay_lin.reshape(m, d)
+        if p_2d.stride(-1) != 1:
+            p_2d = p_2d.contiguous()
+        al_2d = addr_logits.reshape(m, 2)
+        if al_2d.stride(-1) != 1:
+            al_2d = al_2d.contiguous()
+        old_3d = old_scratch.reshape(m, 2, d)
+        if old_3d.stride(-1) != 1:
+            old_3d = old_3d.contiguous()
+        sw_c = sw.contiguous()
+        sb_c = sb.contiguous()
+        out_3d = torch.empty((m, 2, d), dtype=old_scratch.dtype, device=old_scratch.device)
+        block_d = triton.next_power_of_2(d)
+        num_warps = 4 if block_d <= 256 else 8
+        _ctrl_scratch_finish_fwd_kernel[(m,)](
+            z_2d,
+            p_2d,
+            al_2d,
+            old_3d,
+            sw_c,
+            sb_c,
+            out_3d,
+            m,
+            d,
+            z_2d.stride(0),
+            p_2d.stride(0),
+            al_2d.stride(0),
+            old_3d.stride(0),
+            old_3d.stride(1),
+            out_3d.stride(0),
+            out_3d.stride(1),
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
+        ctx.save_for_backward(z_2d, p_2d, al_2d, old_3d, sw_c, sb_c)
+        ctx.z_shape = z_shape
+        ctx.al_shape = al_shape
+        ctx.old_shape = old_shape
+        ctx.sb_shape = sb.shape
+        return out_3d.reshape(old_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        z_2d, p_2d, al_2d, old_3d, sw_c, sb_c = ctx.saved_tensors
+        m, _, d = old_3d.shape
+        do_3d = grad_out.reshape(m, 2, d)
+        if do_3d.stride(-1) != 1:
+            do_3d = do_3d.contiguous()
+        dz_2d = torch.empty((m, d), dtype=z_2d.dtype, device=z_2d.device)
+        dp_2d = torch.empty((m, d), dtype=p_2d.dtype, device=p_2d.device)
+        dal_2d = torch.empty((m, 2), dtype=al_2d.dtype, device=al_2d.device)
+        dold_3d = torch.empty((m, 2, d), dtype=old_3d.dtype, device=old_3d.device)
+        num_ctas = min(m, 256)
+        partial_dsw = torch.empty((num_ctas, d), dtype=torch.float32, device=old_3d.device)
+        partial_dsb = torch.empty((num_ctas,), dtype=torch.float32, device=old_3d.device)
+        block_d = triton.next_power_of_2(d)
+        num_warps = 4 if block_d <= 256 else 8
+        _ctrl_scratch_finish_bwd_kernel[(num_ctas,)](
+            do_3d,
+            z_2d,
+            p_2d,
+            al_2d,
+            old_3d,
+            sw_c,
+            sb_c,
+            dz_2d,
+            dp_2d,
+            dal_2d,
+            dold_3d,
+            partial_dsw,
+            partial_dsb,
+            m,
+            d,
+            do_3d.stride(0),
+            do_3d.stride(1),
+            z_2d.stride(0),
+            p_2d.stride(0),
+            al_2d.stride(0),
+            old_3d.stride(0),
+            old_3d.stride(1),
+            dz_2d.stride(0),
+            dp_2d.stride(0),
+            dal_2d.stride(0),
+            dold_3d.stride(0),
+            dold_3d.stride(1),
+            num_ctas,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
+        return (
+            dz_2d.reshape(ctx.z_shape),
+            dp_2d.reshape(ctx.z_shape),
+            dal_2d.reshape(ctx.al_shape),
+            dold_3d.reshape(ctx.old_shape),
+            partial_dsw.sum(dim=0).to(sw_c.dtype),
+            partial_dsb.sum().to(sb_c.dtype).reshape(ctx.sb_shape),
+        )
+
+
+def triton_ctrl_scratch_finish(
+    z: torch.Tensor,
+    pay_lin: torch.Tensor,
+    addr_logits: torch.Tensor,
+    old_scratch: torch.Tensor,
+    sw: torch.Tensor,
+    sb: torch.Tensor,
+) -> torch.Tensor:
+    """Fused Controller scratch strength + 2-slot softmax address + tanh payload write."""
+    if old_scratch.numel() == 0:
+        return old_scratch.clone()
+    return _TritonCtrlScratchFinishFn.apply(z, pay_lin, addr_logits, old_scratch, sw, sb)

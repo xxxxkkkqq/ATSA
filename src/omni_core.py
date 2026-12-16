@@ -177,6 +177,7 @@ class OmniLanguageEngine(nn.Module):
         self.sweep2_bptt_loops: int = 2
         self.sweep2_loop_anchor_alpha: float = 0.25
         self.sweep2_early_stop_eps: float = 0.0
+        self.sweep2_unckpt_last_substeps: int = 0
         self.last_sweep2_loop_deltas: list[float] = []
         self.configure_long_context_chunking(
             long_context_chunking,
@@ -219,6 +220,34 @@ class OmniLanguageEngine(nn.Module):
     def enable_memory_rms_gate(self, *, init_gain: float = 0.05) -> MemoryCell:
         """Enable warm-start-compatible learnable RMS-matched MemoryCell read gate."""
         return self.memory.enable_rms_gate(init_gain=init_gain)
+
+    def enable_loop_refinement(
+        self, *, max_loops: int = 8, init_bias: float = -2.2
+    ) -> Controller:
+        """Enable warm-start-exact Pass-2 trajectory append-bank + monotonic refinement gate."""
+        return self.core.controller.enable_loop_refinement(
+            max_loops=max_loops, init_bias=init_bias
+        )
+
+    @torch.no_grad()
+    def promote_precision_gates_fp32(self) -> int:
+        """Promote sensitive 1D norms/gates/biases and small controller/memory slot tables to FP32."""
+        promoted_elems = 0
+        small_gate_2d_names = {
+            "core.controller.role",
+            "core.controller.slot",
+            "core.controller.address.weight",
+            "core.controller.loop_step_embed",
+            "core.controller.loop_refine_weight",
+            "memory.slot_code",
+        }
+        for name, param in self.named_parameters():
+            is_mix_weight = name.startswith("core.controller.mix.") and name.endswith(".weight")
+            if param.ndim <= 1 or name in small_gate_2d_names or is_mix_weight:
+                if param.dtype != torch.float32:
+                    param.data = param.data.to(dtype=torch.float32)
+                promoted_elems += int(param.numel())
+        return promoted_elems
 
     def configure_long_context_chunking(
         self,
@@ -287,9 +316,9 @@ class OmniLanguageEngine(nn.Module):
         layers = (*self.core.stem.items(), *self.core.evidence_layers.items())
         use_ckpt = self.gradient_checkpointing and torch.is_grad_enabled()
         src_group_thresh = (
-            24576
+            12288
             if (self.sweep2_moe is not None and self.enable_sweep2_moe)
-            else 36864
+            else 24576
         )
         if self.long_context_chunking and x.shape[0] > src_group_thresh:
             group_size = max(1, self.source_checkpoint_group)
@@ -517,27 +546,56 @@ class OmniLanguageEngine(nn.Module):
         grad_start_loop = max(0, num_loops - bptt_loops) if grad_outer else num_loops
         loop_deltas: list[float] = []
 
+        controller = self.core.controller
+        use_traj_refinement = bool(getattr(controller, "loop_refinement", False))
+        traj_slots: list[torch.Tensor] = []
+        eff_unckpt = int(self.sweep2_unckpt_last_substeps)
+        if eff_unckpt < 0:
+            m_active = int(r2.shape[0])
+            n_full = int(evidence.shape[0])
+            if m_active <= 4096 and n_full <= 4096:
+                eff_unckpt = 3
+            elif m_active <= 6144 and n_full <= 8192:
+                eff_unckpt = 2
+            elif m_active <= 8192 and n_full <= 8192:
+                eff_unckpt = 1
+            else:
+                eff_unckpt = 0
+        eff_unckpt = max(0, min(5, eff_unckpt))
+
         for loop_i in range(num_loops):
             if loop_i > 0:
-                learned_alpha = self.core.controller.loop_anchor_alpha(loop_i)
-                if learned_alpha is not None:
-                    a_f = learned_alpha.to(dtype=r2.dtype)
-                    r2 = (1.0 - a_f) * r2 + a_f * r_anchor
-                elif anchor_alpha > 0.0:
-                    r2 = (1.0 - anchor_alpha) * r2 + anchor_alpha * r_anchor
+                if not use_traj_refinement:
+                    learned_alpha = controller.loop_anchor_alpha(loop_i)
+                    if learned_alpha is not None:
+                        a_f = learned_alpha.to(dtype=r2.dtype)
+                        r2 = (1.0 - a_f) * r2 + a_f * r_anchor
+                    elif anchor_alpha > 0.0:
+                        r2 = (1.0 - anchor_alpha) * r2 + anchor_alpha * r_anchor
                 if grad_outer and loop_i == grad_start_loop:
                     r2 = r2.detach()
                     g2 = g2.detach()
                     c2 = c2.detach()
+                    if traj_slots:
+                        traj_slots = [t.detach() for t in traj_slots]
             r_prev = r2 if (not grad_outer and num_loops > 1) else None
             loop_grad = grad_outer and (loop_i >= grad_start_loop)
 
             with torch.set_grad_enabled(loop_grad):
-                step_emb = self.core.controller.loop_step_embedding(loop_i, r2.dtype)
+                r_in, g_in, c_in = r2, g2, c2
+                traj_bank = torch.cat(traj_slots, dim=2) if traj_slots else None
+                step_emb = controller.loop_step_embedding(loop_i, r2.dtype)
                 if step_emb is not None:
                     r2 = r2 + step_emb
                 for idx in range(5):
                     k_arch, v_arch = projected[idx]
+                    skip_top_s2_ckpt = (
+                        eff_unckpt > 0
+                        and loop_i == num_loops - 1
+                        and idx >= (5 - eff_unckpt)
+                    )
+                    do_s2_ckpt = use_ckpt and loop_grad and (not skip_top_s2_ckpt)
+                    suppress_inner_ckpt = do_s2_ckpt or skip_top_s2_ckpt
 
                     def run_sweep2(
                         r: torch.Tensor,
@@ -545,8 +603,9 @@ class OmniLanguageEngine(nn.Module):
                         c: torch.Tensor,
                         ka: torch.Tensor,
                         va: torch.Tensor,
+                        tb: torch.Tensor | None,
                         step_idx: int = idx,
-                        do_ckpt: bool = use_ckpt and loop_grad,
+                        no_inner_ckpt: bool = suppress_inner_ckpt,
                     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
                         if schedule.k_is_full_archive:
                             k_span, v_span = ka, va
@@ -566,14 +625,23 @@ class OmniLanguageEngine(nn.Module):
                             pos_m,
                             schedule,
                             step_idx,
-                            outer_checkpointed=do_ckpt,
+                            outer_checkpointed=no_inner_ckpt,
+                            traj_bank=tb,
                         )
 
                     r2, g2, c2 = (
-                        checkpoint(run_sweep2, r2, g2, c2, k_arch, v_arch, use_reentrant=False)
-                        if (use_ckpt and loop_grad)
-                        else run_sweep2(r2, g2, c2, k_arch, v_arch)
+                        checkpoint(run_sweep2, r2, g2, c2, k_arch, v_arch, traj_bank, use_reentrant=False)
+                        if do_s2_ckpt
+                        else run_sweep2(r2, g2, c2, k_arch, v_arch, traj_bank)
                     )
+
+                if use_traj_refinement:
+                    if loop_i > 0:
+                        r2, g2, c2 = controller.apply_loop_refinement(
+                            loop_i, r_in, g_in, c_in, r2, g2, c2
+                        )
+                    if loop_i < num_loops - 1:
+                        traj_slots.append(controller.trajectory_snapshot(r2, g2))
 
             if r_prev is not None:
                 rel_delta = float(
@@ -584,7 +652,7 @@ class OmniLanguageEngine(nn.Module):
                     break
 
         self.last_sweep2_loop_deltas = loop_deltas
-        return self.core.final_norm(self.core.controller.terminal_read_root(r2, g2, c2))
+        return self.core.final_norm(controller.terminal_read_root(r2, g2, c2))
 
 
 def load_language_parent_engine(

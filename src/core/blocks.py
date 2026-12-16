@@ -43,10 +43,13 @@ from flash_attn import flash_attn_varlen_func
 from src import runtime_config as runtime
 from src.omni_triton_kernels import (
     triton_add_donor_norm,
+    triton_ctrl_goal_finish,
+    triton_ctrl_scratch_finish,
     triton_donor_norm,
     triton_gated_norm,
     triton_gdn_beta_decay,
     triton_mul_sigmoid_256,
+    triton_rms_unit,
     triton_rotate_partial,
     triton_swiglu_packed,
 )
@@ -163,6 +166,27 @@ def _ctrl_update_goals_root_eager(
     return ((1.0 - gamma) * g.float() + gamma * target).to(g.dtype)
 
 
+def _ctrl_update_goals_root(
+    r: torch.Tensor,
+    g: torch.Tensor,
+    gw: torch.Tensor,
+    gb: torch.Tensor,
+    goal_w: torch.Tensor,
+    role0: torch.Tensor,
+) -> torch.Tensor:
+    if (
+        _use_extended_triton(r)
+        and r.numel() > 0
+        and r.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and r.shape[-1] <= 4096
+    ):
+        z_rg = triton_rms_unit(r + g, 1e-6)
+        r_norm = triton_rms_unit(r, 1e-6)
+        proj = F.linear(r_norm, goal_w if goal_w.dtype == r_norm.dtype else goal_w.to(r_norm.dtype))
+        return triton_ctrl_goal_finish(z_rg, g, proj, gw, gb, role0)
+    return _ctrl_update_goals_root_eager(r, g, gw, gb, goal_w, role0)
+
+
 def _ctrl_write_scratch_eager(
     r_next: torch.Tensor,
     old_goal: torch.Tensor,
@@ -179,6 +203,30 @@ def _ctrl_write_scratch_eager(
     pay = torch.tanh(F.linear(z, pw).float())
     write = (rho[..., None] * addr)[..., None]
     return ((1.0 - write) * old_scratch.float() + write * pay[..., None, :]).to(old_scratch.dtype)
+
+
+def _ctrl_write_scratch(
+    r_next: torch.Tensor,
+    old_goal: torch.Tensor,
+    old_scratch: torch.Tensor,
+    sw: torch.Tensor,
+    sb: torch.Tensor,
+    aw: torch.Tensor,
+    ab: torch.Tensor,
+    pw: torch.Tensor,
+) -> torch.Tensor:
+    if (
+        _use_extended_triton(r_next)
+        and old_scratch.numel() > 0
+        and r_next.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and old_scratch.shape[-2] == 2
+        and r_next.shape[-1] <= 4096
+    ):
+        z = triton_rms_unit(r_next + old_goal, 1e-6)
+        addr_logits = F.linear(z.float(), aw.float(), ab.float())
+        pay_lin = F.linear(z, pw if pw.dtype == z.dtype else pw.to(z.dtype))
+        return triton_ctrl_scratch_finish(z, pay_lin, addr_logits, old_scratch, sw, sb)
+    return _ctrl_write_scratch_eager(r_next, old_goal, old_scratch, sw, sb, aw, ab, pw)
 
 
 def _local_gqa_nomask_eager(
@@ -199,6 +247,13 @@ def require_cuda(tensor: torch.Tensor, name: str = "tensor") -> None:
 
 
 def rms(x: torch.Tensor) -> torch.Tensor:
+    if (
+        _use_extended_triton(x)
+        and x.numel() > 0
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and x.shape[-1] <= 4096
+    ):
+        return triton_rms_unit(x, 1e-6)
     y = x.float()
     return (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + 1e-6)).to(x.dtype)
 

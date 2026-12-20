@@ -1,0 +1,860 @@
+# Copyright 2026 Keqin Xie
+# SPDX-License-Identifier: Apache-2.0
+
+"""Shared EOS-isolated pretraining, document-bucket, anchor, and anti-forgetting replay streams."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import random
+import sqlite3
+from typing import Any
+
+import numpy as np
+from safetensors.torch import load_file
+import torch
+
+from src.core.blocks import PackedBatch, build_packed_metadata
+from src.core.ce_loss import build_sweep2_schedule
+from src.omni_data import _extract_episode_targets
+from src.sft_loss_mask import encode_assistant_only_episode
+
+DEFAULT_EOS_ID = 248044
+
+
+def _pack_pt_docs_to_gpu(
+    doc_arrays: list[np.ndarray], dev: torch.device
+) -> tuple[torch.Tensor, PackedBatch, object, torch.Tensor]:
+    """Pack intact PT documents (`[d_0, d_1, ...]`) with exact `cu_seqlens` isolation and zero cross-doc loss."""
+    lengths = [int(a.size) for a in doc_arrays if int(a.size) >= 2]
+    if not lengths:
+        raise ValueError("Cannot pack empty PT document list")
+    flat_np = np.concatenate([a for a in doc_arrays if int(a.size) >= 2], axis=0).astype(np.int64, copy=False)
+    flat_ids = torch.from_numpy(flat_np)
+    flat_mask = torch.ones(flat_ids.numel(), dtype=torch.bool)
+    cu = [0]
+    for ln in lengths:
+        cu.append(cu[-1] + ln)
+    pred_mask, targets = _extract_episode_targets(flat_ids, flat_mask, cu)
+    inp_gpu = flat_ids.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+    pred_gpu = pred_mask.pin_memory().to(dev, dtype=torch.bool, non_blocking=True)
+    tgt_gpu = targets.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+    packed_b = build_packed_metadata(lengths, dev)
+    schedule_b = build_sweep2_schedule(packed_b, pred_gpu, target_mask_cpu=pred_mask.numpy())
+    return inp_gpu, packed_b, schedule_b, tgt_gpu
+
+
+class ShardTokenStream:
+    """Memory-mapped uint32 shard stream with zero host-RAM bloat."""
+
+    def __init__(self, shards_dir: Path, split: str = "train", seq_len: int = 8192) -> None:
+        manifest = json.loads((shards_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.seq_len = int(seq_len)
+        if split == "val":
+            self.paths = [shards_dir / manifest["val_shard"]["file"]]
+        else:
+            self.paths = [shards_dir / s["file"] for s in manifest["train_shards"]]
+        self._shard_i = 0
+        self._offset = 0
+        self._shard_lens = [int(np.memmap(p, dtype=np.uint32, mode="r").size) for p in self.paths]
+        self._shard_fingerprints = [
+            (str(p.resolve()), length, int(p.stat().st_size), int(p.stat().st_mtime_ns))
+            for p, length in zip(self.paths, self._shard_lens, strict=True)
+        ]
+        self._total_tokens = max(1, sum(self._shard_lens))
+        self._mmap = np.memmap(self.paths[0], dtype=np.uint32, mode="r")
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "paths": self._shard_fingerprints,
+            "seq_len": self.seq_len,
+            "shard_i": int(self._shard_i),
+            "offset": int(self._offset),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        expected_paths = self._shard_fingerprints
+        if state.get("paths") != expected_paths or int(state.get("seq_len", -1)) != self.seq_len:
+            raise ValueError("legacy CPT shard inventory or sequence length changed across resume")
+        shard_i = int(state.get("shard_i", -1))
+        offset = int(state.get("offset", -1))
+        if not 0 <= shard_i < len(self.paths) or not 0 <= offset <= self._shard_lens[shard_i]:
+            raise ValueError("legacy CPT shard cursor is invalid")
+        self._shard_i = shard_i
+        self._offset = offset
+        self._mmap = np.memmap(self.paths[shard_i], dtype=np.uint32, mode="r")
+
+    def fast_forward(self, skip_chunks: int) -> None:
+        """O(1) arithmetic fast-forward across memory-mapped shards (zero array allocations)."""
+        if skip_chunks <= 0:
+            return
+        tok_skip = (int(skip_chunks) * (self.seq_len + 1)) % self._total_tokens
+        rem = tok_skip
+        for idx, slen in enumerate(self._shard_lens):
+            if rem < slen:
+                self._shard_i = idx
+                self._offset = rem
+                self._mmap = np.memmap(self.paths[idx], dtype=np.uint32, mode="r")
+                return
+            rem -= slen
+
+    def next_chunk(self, seq_len: int | None = None) -> np.ndarray:
+        need = int(seq_len or self.seq_len) + 1
+        out = np.empty(need, dtype=np.int64)
+        filled = 0
+        while filled < need:
+            avail = len(self._mmap) - self._offset
+            take = min(need - filled, avail)
+            if take > 0:
+                out[filled : filled + take] = self._mmap[self._offset : self._offset + take]
+                self._offset += take
+                filled += take
+            if filled < need:
+                self._shard_i = (self._shard_i + 1) % len(self.paths)
+                self._offset = 0
+                self._mmap = np.memmap(self.paths[self._shard_i], dtype=np.uint32, mode="r")
+        return out
+
+
+class BucketedDocumentStream:
+    """Zero-truncation EOS-aligned document stream partitioned by length (`8K / 16K / 32K / 64K`)
+    and ordered in progressive complexity/length bands with cross-domain mixing.
+    """
+
+    BUCKET_KEYS = (8192, 16384, 32768, 65536)
+
+    def __init__(
+        self,
+        shards_dir: Path,
+        *,
+        eos_id: int = DEFAULT_EOS_ID,
+        skip_tokens: int = 0,
+        seed: int = 20261214,
+        num_curriculum_bands: int = 4,
+    ) -> None:
+        manifest = json.loads((shards_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.paths = [shards_dir / s["file"] for s in manifest["train_shards"]]
+        if not self.paths:
+            raise ValueError(f"No CPT train shards found in {shards_dir}")
+        self.eos_id = int(eos_id)
+        self.seed = int(seed)
+        self.skip_tokens = int(skip_tokens)
+        self.num_curriculum_bands = int(num_curriculum_bands)
+        self.rng = random.Random(self.seed + 4242)
+        self._mmaps = [np.memmap(p, dtype=np.uint32, mode="r") for p in self.paths]
+        shard_lens = [int(mm.size) for mm in self._mmaps]
+        self._shard_fingerprints = [
+            (str(p.resolve()), length, int(p.stat().st_size), int(p.stat().st_mtime_ns))
+            for p, length in zip(self.paths, shard_lens, strict=True)
+        ]
+        self._total_tokens = max(1, sum(shard_lens))
+        total_tokens = self._total_tokens
+
+        rem = int(skip_tokens) % total_tokens if skip_tokens > 0 else 0
+        start_sh, start_off = 0, 0
+        for idx, slen in enumerate(shard_lens):
+            if rem < slen:
+                start_sh, start_off = idx, rem
+                break
+            rem -= slen
+        self.resume_shard = start_sh
+        self.resume_offset = start_off
+
+        raw_buckets: dict[int, list[tuple[int, int, int]]] = {k: [] for k in self.BUCKET_KEYS}
+        scan_order = list(range(start_sh, len(self.paths))) + list(range(0, start_sh))
+        self._scan_shards_into_buckets(scan_order, start_sh, start_off, raw_buckets)
+        if start_off > 0:
+            self._scan_shards_into_buckets(
+                [start_sh], start_sh, start_off, raw_buckets, end_off=start_off, prefix_before_start=True
+            )
+        if sum(len(v) for v in raw_buckets.values()) == 0:
+            self._scan_shards_into_buckets(list(range(len(self.paths))), 0, 0, raw_buckets)
+
+        self.buckets: dict[int, list[tuple[int, int, int]]] = {}
+        self.cursors: dict[int, int] = {}
+        for k in self.BUCKET_KEYS:
+            ordered = self._order_by_curriculum_bands(raw_buckets[k], num_curriculum_bands)
+            self.buckets[k] = ordered
+            self.cursors[k] = 0
+        self.inventory = {
+            "paths": self._shard_fingerprints,
+            "eos_id": self.eos_id,
+            "seed": self.seed,
+            "num_curriculum_bands": self.num_curriculum_bands,
+            "resume_shard": int(start_sh),
+            "resume_offset": int(start_off),
+            "skip_tokens": int(skip_tokens),
+            "bucket_sizes": {str(k): len(self.buckets[k]) for k in self.BUCKET_KEYS},
+            "bucket_digest": {
+                str(k): hashlib.sha256(
+                    json.dumps(self.buckets[k], separators=(",", ":")).encode()
+                ).hexdigest()
+                for k in self.BUCKET_KEYS
+            },
+        }
+
+    def _scan_shards_into_buckets(
+        self,
+        shard_indices: list[int],
+        start_sh: int,
+        start_off: int,
+        out_buckets: dict[int, list[tuple[int, int, int]]],
+        *,
+        end_off: int | None = None,
+        prefix_before_start: bool = False,
+    ) -> None:
+        max_win = 65536
+        for sh_i in shard_indices:
+            mm = self._mmaps[sh_i]
+            base_off = 0 if sh_i == start_sh and prefix_before_start else (start_off if sh_i == start_sh else 0)
+            shard_end = end_off if sh_i == start_sh and end_off is not None else int(mm.size)
+            if shard_end < base_off:
+                continue
+            sub = mm[base_off:shard_end]
+            eos_rel = np.flatnonzero(sub == self.eos_id)
+            prev = 0
+            starts_at_document_boundary = base_off == 0 or int(mm[base_off - 1]) == self.eos_id
+            if base_off > 0 and not starts_at_document_boundary and eos_rel.size > 0:
+                prev = int(eos_rel[0]) + 1
+                eos_rel = eos_rel[1:]
+            for rel_p in eos_rel:
+                end_rel = int(rel_p) + 1
+                ln = end_rel - prev
+                abs_start = base_off + prev
+                prev = end_rel
+                if ln < 2:
+                    continue
+                if ln <= 8192:
+                    out_buckets[8192].append((sh_i, abs_start, ln))
+                elif ln <= 16384:
+                    out_buckets[16384].append((sh_i, abs_start, ln))
+                elif ln <= 32768:
+                    out_buckets[32768].append((sh_i, abs_start, ln))
+                elif ln <= max_win:
+                    out_buckets[65536].append((sh_i, abs_start, ln))
+                else:
+                    pos = 0
+                    while pos + 2 <= ln:
+                        wlen = min(max_win, ln - pos)
+                        if wlen >= 256 or pos == 0:
+                            out_buckets[65536].append((sh_i, abs_start + pos, wlen))
+                        pos += max_win
+
+    def _order_by_curriculum_bands(
+        self, items: list[tuple[int, int, int]], num_bands: int
+    ) -> list[tuple[int, int, int]]:
+        if len(items) <= 1 or num_bands <= 1:
+            out = list(items)
+            self.rng.shuffle(out)
+            return out
+        by_len = sorted(items, key=lambda t: t[2])
+        n = len(by_len)
+        result: list[tuple[int, int, int]] = []
+        for b in range(num_bands):
+            lo = (b * n) // num_bands
+            hi = ((b + 1) * n) // num_bands
+            band = by_len[lo:hi]
+            self.rng.shuffle(band)
+            result.extend(band)
+        return result
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "inventory": self.inventory,
+            "cursors": {str(key): int(value) for key, value in self.cursors.items()},
+            "rng_state": self.rng.getstate(),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if state.get("inventory") != self.inventory:
+            raise ValueError("CPT corpus, resume offset, or bucket inventory changed across resume")
+        cursors = state.get("cursors")
+        expected = {str(key): len(self.buckets[key]) for key in self.BUCKET_KEYS}
+        if not isinstance(cursors, dict) or set(cursors) != set(expected):
+            raise ValueError("CPT bucket inventory changed across resume")
+        restored = {int(key): int(value) for key, value in cursors.items()}
+        if any(not 0 <= restored[key] < max(expected[str(key)], 1) for key in self.BUCKET_KEYS):
+            raise ValueError("invalid CPT bucket cursor")
+        self.cursors = restored
+        if "rng_state" not in state:
+            raise ValueError("CPT checkpoint is missing its RNG state")
+        self.rng.setstate(state["rng_state"])
+
+    def summary_str(self) -> str:
+        parts = []
+        for k in self.BUCKET_KEYS:
+            toks_m = sum(t[2] for t in self.buckets[k]) / 1e6
+            parts.append(f"<={k // 1024}K:{len(self.buckets[k])}({toks_m:.1f}M)")
+        return " ".join(parts)
+
+    def _pop_fitting(self, bkey: int, max_tokens: int, lookahead: int = 16) -> np.ndarray | None:
+        arr_list = self.buckets.get(bkey) or []
+        if not arr_list:
+            return None
+        n = len(arr_list)
+        cur = self.cursors[bkey] % n
+        for off in range(min(lookahead, n)):
+            idx = (cur + off) % n
+            sh_i, start, ln = arr_list[idx]
+            if ln <= max_tokens:
+                self.cursors[bkey] = (idx + 1) % n
+                return np.asarray(self._mmaps[sh_i][start : start + ln], dtype=np.int64)
+        return None
+
+    def next_batch(self, dev: torch.device, seq_len: int | None = None):
+        """Pack complete EOS-aligned documents up to ``seq_len``."""
+        target_len = int(seq_len or self.BUCKET_KEYS[0])
+        if target_len < 2:
+            raise ValueError("seq_len must be at least two tokens")
+        primary_key = next((k for k in self.BUCKET_KEYS if target_len <= k), self.BUCKET_KEYS[-1])
+        docs: list[np.ndarray] = []
+        total = 0
+
+        while total < target_len:
+            rem = target_len - total
+            cand = self._pop_fitting(primary_key, rem, lookahead=(4 if docs else 32))
+            if cand is None:
+                break
+            docs.append(cand)
+            total += int(cand.size)
+            if total >= int(target_len * 0.94):
+                break
+
+        for fallback_key in (32768, 16384, 8192):
+            if fallback_key > target_len:
+                continue
+            while target_len - total >= 256:
+                cand = self._pop_fitting(fallback_key, target_len - total, lookahead=24)
+                if cand is None:
+                    break
+                docs.append(cand)
+                total += int(cand.size)
+
+        if not docs:
+            for key in self.BUCKET_KEYS:
+                cand = self._pop_fitting(key, target_len, lookahead=64)
+                if cand is not None:
+                    docs.append(cand)
+                    break
+        if not docs:
+            raise RuntimeError("BucketedDocumentStream contains zero valid documents")
+        return _pack_pt_docs_to_gpu(docs, dev)
+
+
+class AnchorPaperStream:
+    """EOS-aligned cyclic stream over a packed anchor shard."""
+
+    def __init__(
+        self, bin_path: Path, *, eos_id: int = DEFAULT_EOS_ID, seed: int = 20261215
+    ) -> None:
+        self.path = Path(bin_path).resolve()
+        self.eos_id = int(eos_id)
+        self.seed = int(seed)
+        self.rng = random.Random(seed + 1337)
+        self._mmap = np.memmap(self.path, dtype=np.uint32, mode="r")
+        self._token_count = int(self._mmap.size)
+        self._fingerprint = (
+            str(self.path), self._token_count, int(self.path.stat().st_size),
+            int(self.path.stat().st_mtime_ns),
+        )
+        self._content_hash = hashlib.sha256(memoryview(self._mmap).cast("B")).hexdigest()
+        eos_pos = np.flatnonzero(self._mmap == self.eos_id)
+        self._papers: list[tuple[int, int]] = []
+        prev = 0
+        for p in eos_pos:
+            end = int(p) + 1
+            if end - prev >= 2:
+                self._papers.append((prev, end - prev))
+            prev = end
+        if prev + 2 <= int(self._mmap.size):
+            self._papers.append((prev, int(self._mmap.size) - prev))
+        if not self._papers:
+            self._papers.append((0, int(self._mmap.size)))
+        self._paper_inventory = tuple(sorted(self._papers))
+        self.rng.shuffle(self._papers)
+        self._paper_idx = 0
+        self._within_off = 0
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "fingerprint": self._fingerprint,
+            "content_hash": self._content_hash,
+            "eos_id": self.eos_id,
+            "seed": self.seed,
+            "token_count": self._token_count,
+            "papers": list(self._papers),
+            "paper_idx": int(self._paper_idx),
+            "within_offset": int(self._within_off),
+            "rng_state": self.rng.getstate(),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if state.get("fingerprint") != self._fingerprint:
+            raise ValueError("anchor shard content or file metadata changed across resume")
+        if state.get("content_hash") != self._content_hash:
+            raise ValueError("anchor shard content changed across resume")
+        if int(state.get("eos_id", self.eos_id)) != self.eos_id:
+            raise ValueError("anchor EOS id changed across resume")
+        if int(state.get("seed", -1)) != self.seed:
+            raise ValueError("anchor seed changed across resume")
+        if int(state.get("token_count", self._token_count)) != self._token_count:
+            raise ValueError("anchor shard size changed across resume")
+        saved_path = state.get("path")
+        if saved_path is not None and Path(str(saved_path)).resolve() != self.path.resolve():
+            raise ValueError("anchor shard changed across resume")
+        papers = [tuple(map(int, item)) for item in state.get("papers", [])]
+        expected_papers = list(self._paper_inventory)
+        if sorted(papers) != expected_papers:
+            raise ValueError("anchor paper inventory changed across resume")
+        idx = int(state.get("paper_idx", 0))
+        within = int(state.get("within_offset", 0))
+        if not 0 <= idx < len(papers):
+            raise ValueError("invalid anchor paper cursor")
+        if not 0 <= within <= papers[idx][1]:
+            raise ValueError("invalid anchor within-paper cursor")
+        self._papers = papers
+        self._paper_idx = idx
+        self._within_off = within
+        if "rng_state" not in state:
+            raise ValueError("anchor checkpoint is missing its RNG state")
+        self.rng.setstate(state["rng_state"])
+
+    def next_batch(self, dev: torch.device, seq_len: int = 8192):
+        target_len = int(seq_len)
+        if target_len < 2:
+            raise ValueError("seq_len must be at least two tokens")
+        docs: list[np.ndarray] = []
+        total = 0
+        while total < target_len:
+            rem = target_len - total
+            if rem < 512 and docs:
+                break
+            p_start, p_len = self._papers[self._paper_idx]
+            avail = p_len - self._within_off
+            if avail <= rem:
+                docs.append(np.asarray(self._mmap[p_start + self._within_off : p_start + p_len], dtype=np.int64))
+                total += avail
+                self._within_off = 0
+                self._paper_idx = (self._paper_idx + 1) % len(self._papers)
+                if self._paper_idx == 0:
+                    self.rng.shuffle(self._papers)
+            else:
+                take = rem
+                docs.append(np.asarray(self._mmap[p_start + self._within_off : p_start + self._within_off + take], dtype=np.int64))
+                total += take
+                self._within_off += take
+                if p_len - self._within_off < 256:
+                    self._within_off = 0
+                    self._paper_idx = (self._paper_idx + 1) % len(self._papers)
+                break
+        if not docs:
+            raise RuntimeError("AnchorPaperStream produced an empty batch")
+        return _pack_pt_docs_to_gpu(docs, dev)
+
+
+class PriorReplayStream:
+    """Streams masked text-only packed episodes from prior Phase-2 shards for anti-forgetting."""
+
+    def __init__(
+        self,
+        replay_dir: Path,
+        seq_len: int = 8192,
+        seed: int = 20261214,
+        max_ep_len: int | None = None,
+    ) -> None:
+        self.replay_dir = Path(replay_dir)
+        self.seq_len = int(seq_len)
+        self.max_ep_len = int(max_ep_len) if max_ep_len is not None else max(int(seq_len), 65536)
+        self.rng = random.Random(seed + 777)
+        db_path = self.replay_dir / "index.sqlite"
+        if not db_path.is_file():
+            raise FileNotFoundError(f"Missing index.sqlite in replay_dir={self.replay_dir}")
+
+        con = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True)
+        try:
+            shard_files = dict(
+                con.execute("SELECT shard_id, filename FROM shards WHERE split='train'").fetchall()
+            )
+            by_shard: dict[str, list[tuple[int, int]]] = {}
+            for sh_id, off, ln in con.execute(
+                "SELECT shard_id, offset, length FROM episodes "
+                "WHERE split='train' AND modality='text' AND targets > 0 AND length >= 2 AND length <= ?",
+                (self.max_ep_len,),
+            ):
+                fname = shard_files.get(int(sh_id))
+                if fname is not None:
+                    by_shard.setdefault(str(fname), []).append((int(off), int(ln)))
+        finally:
+            con.close()
+
+        self._shard_entries: list[tuple[str, list[tuple[int, int]]]] = sorted(by_shard.items())
+        if not self._shard_entries:
+            raise FileNotFoundError(f"No text train episodes <= {self.max_ep_len} in {self.replay_dir}")
+        self._shard_fingerprints = []
+        for fname, _entries in self._shard_entries:
+            shard_path = self.replay_dir / fname
+            stat = shard_path.stat()
+            self._shard_fingerprints.append(
+                (fname, int(stat.st_size), int(stat.st_mtime_ns), int(stat.st_ino))
+            )
+        self._shard_order: list[int] = []
+        self._cur_ids: torch.Tensor | None = None
+        self._cur_mask: torch.Tensor | None = None
+        self._cur_eps: list[tuple[int, int]] = []
+        self._ep_cursor = 0
+        self._cur_shard_idx: int | None = None
+        self._inventory_digest = self._make_inventory_digest()
+
+    def _make_inventory_digest(self) -> str:
+        payload = [
+            (name, size, mtime_ns, inode, [(int(off), int(ln)) for off, ln in entries])
+            for (name, entries), (_name, size, mtime_ns, inode) in zip(
+                self._shard_entries, self._shard_fingerprints, strict=True
+            )
+        ]
+        return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "inventory_digest": self._inventory_digest,
+            "seq_len": self.seq_len,
+            "max_ep_len": self.max_ep_len,
+            "rng_state": self.rng.getstate(),
+            "shard_order": list(self._shard_order),
+            "current_shard_idx": self._cur_shard_idx,
+            "current_episodes": list(self._cur_eps),
+            "episode_cursor": int(self._ep_cursor),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if state.get("inventory_digest") != self._inventory_digest:
+            raise ValueError("prior replay corpus/index inventory changed across resume")
+        if int(state.get("seq_len", -1)) != self.seq_len or int(state.get("max_ep_len", -1)) != self.max_ep_len:
+            raise ValueError("prior replay length configuration changed across resume")
+        shard_order = list(map(int, state.get("shard_order", [])))
+        if len(shard_order) != len(set(shard_order)):
+            raise ValueError("prior replay pending shard order contains duplicates")
+        if any(not 0 <= idx < len(self._shard_entries) for idx in shard_order):
+            raise ValueError("prior replay has an invalid pending shard order")
+        cur_idx = state.get("current_shard_idx")
+        current_eps = [tuple(map(int, item)) for item in state.get("current_episodes", [])]
+        cursor = int(state.get("episode_cursor", 0))
+        if cur_idx is None:
+            if current_eps or cursor != 0:
+                raise ValueError("prior replay checkpoint has inconsistent empty-shard state")
+            self._cur_ids = None
+            self._cur_mask = None
+            self._cur_eps = []
+            self._cur_shard_idx = None
+            self._ep_cursor = 0
+        else:
+            cur_idx = int(cur_idx)
+            if not 0 <= cur_idx < len(self._shard_entries):
+                raise ValueError("prior replay has an invalid current shard")
+            valid_eps = set(self._shard_entries[cur_idx][1])
+            if any(item not in valid_eps for item in current_eps) or sorted(current_eps) != sorted(valid_eps):
+                raise ValueError("prior replay current episode inventory changed across resume")
+            if not 0 <= cursor <= len(current_eps):
+                raise ValueError("prior replay episode cursor is invalid")
+            fname, _ = self._shard_entries[cur_idx]
+            shard = load_file(str(self.replay_dir / fname))
+            if "input_ids" not in shard or "target_mask" not in shard:
+                raise ValueError(f"prior replay shard is missing required tensors: {fname}")
+            self._cur_ids = shard["input_ids"]
+            self._cur_mask = shard["target_mask"]
+            self._cur_eps = current_eps
+            self._cur_shard_idx = cur_idx
+            self._ep_cursor = cursor
+        if "rng_state" not in state:
+            raise ValueError("prior replay checkpoint is missing its RNG state")
+        self._shard_order = shard_order
+        self.rng.setstate(state["rng_state"])
+
+    def _load_next_shard(self) -> None:
+        if not self._shard_order:
+            self._shard_order = list(range(len(self._shard_entries)))
+            self.rng.shuffle(self._shard_order)
+        idx = self._shard_order.pop()
+        fname, eps = self._shard_entries[idx]
+        d = load_file(str(self.replay_dir / fname))
+        self._cur_ids = d["input_ids"]
+        self._cur_mask = d["target_mask"]
+        self._cur_shard_idx = idx
+        self._cur_eps = list(eps)
+        self.rng.shuffle(self._cur_eps)
+        self._ep_cursor = 0
+
+    def next_batch(self, dev: torch.device, seq_len: int | None = None):
+        target_len = int(seq_len) if seq_len is not None else self.seq_len
+        while True:
+            ep_ids: list[torch.Tensor] = []
+            ep_masks: list[torch.Tensor] = []
+            lengths: list[int] = []
+            total = 0
+            while total < target_len:
+                if self._cur_ids is None or self._ep_cursor >= len(self._cur_eps):
+                    self._load_next_shard()
+                off, ln = self._cur_eps[self._ep_cursor]
+                if ln > target_len:
+                    self._ep_cursor += 1
+                    continue
+                if lengths and total + ln > target_len:
+                    break
+                self._ep_cursor += 1
+                assert self._cur_ids is not None and self._cur_mask is not None
+                ep_ids.append(self._cur_ids[off : off + ln])
+                ep_masks.append(self._cur_mask[off : off + ln])
+                lengths.append(ln)
+                total += ln
+                if total >= int(target_len * 0.88):
+                    break
+
+            if not lengths:
+                continue
+            flat_ids = torch.cat(ep_ids, dim=0).to(dtype=torch.long)
+            flat_mask = torch.cat(ep_masks, dim=0).to(dtype=torch.bool)
+            cu = [0]
+            for ln in lengths:
+                cu.append(cu[-1] + ln)
+            pred_mask, targets = _extract_episode_targets(flat_ids, flat_mask, cu)
+            if targets.numel() == 0:
+                continue
+            inp_gpu = flat_ids.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+            pred_gpu = pred_mask.pin_memory().to(dev, dtype=torch.bool, non_blocking=True)
+            tgt_gpu = targets.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+            packed_b = build_packed_metadata(lengths, dev)
+            schedule_b = build_sweep2_schedule(
+                packed_b, pred_gpu, target_mask_cpu=pred_mask.numpy()
+            )
+            return inp_gpu, packed_b, schedule_b, tgt_gpu
+
+
+class OldPTReplayStream:
+    """Memory-mapped random-shard stream over general pretraining shards."""
+
+    def __init__(
+        self,
+        shards_dir: Path,
+        seq_len: int = 8192,
+        seed: int = 20261215,
+        start_shard: int = 15,
+        end_shard: int = 26,
+    ) -> None:
+        manifest = json.loads((shards_dir / "manifest.json").read_text(encoding="utf-8"))
+        all_paths = [shards_dir / s["file"] for s in manifest["train_shards"]]
+        sliced = all_paths[start_shard : end_shard + 1]
+        self.paths = sliced if sliced else all_paths
+        self.seq_len = int(seq_len)
+        self.seed = int(seed)
+        self.rng = random.Random(seed + 2026)
+        self._mmaps = [np.memmap(p, dtype=np.uint32, mode="r") for p in self.paths]
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "paths": [
+                (
+                    str(path.resolve()), int(len(mm)), int(path.stat().st_size),
+                    int(path.stat().st_mtime_ns), int(path.stat().st_ino),
+                )
+                for path, mm in zip(self.paths, self._mmaps, strict=True)
+            ],
+            "seq_len": self.seq_len,
+            "seed": self.seed,
+            "rng_state": self.rng.getstate(),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        expected = [
+            (
+                str(path.resolve()), int(len(mm)), int(path.stat().st_size),
+                int(path.stat().st_mtime_ns), int(path.stat().st_ino),
+            )
+            for path, mm in zip(self.paths, self._mmaps, strict=True)
+        ]
+        if state.get("paths") != expected or int(state.get("seq_len", -1)) != self.seq_len:
+            raise ValueError("old PT replay inventory or sequence length changed across resume")
+        if int(state.get("seed", -1)) != self.seed:
+            raise ValueError("old PT replay seed changed across resume")
+        if "rng_state" not in state:
+            raise ValueError("old PT replay checkpoint is missing its RNG state")
+        self.rng.setstate(state["rng_state"])
+
+    def next_chunk(self, seq_len: int | None = None) -> np.ndarray:
+        need = int(seq_len or self.seq_len) + 1
+        mm = self.rng.choice(self._mmaps)
+        max_off = max(0, len(mm) - need)
+        off = self.rng.randint(0, max_off)
+        return np.array(mm[off : off + need], dtype=np.int64)
+
+
+class SFTv3ReplayStream:
+    """Zero-RAM-bloat multi-bucket stream over SFT v3 (`b_2k`, `b_8k`, `b_32k`, `b_long`)
+    with strict assistant-only loss masking and zero truncation across `8K..64K` steps.
+    """
+
+    def __init__(
+        self,
+        sft_dir: Path,
+        tokenizer_dir: Path,
+        seed: int = 20261215,
+    ) -> None:
+        from transformers import AutoTokenizer
+
+        self.sft_dir = Path(sft_dir)
+        self.rng = random.Random(seed + 9001)
+        self.seed = int(seed)
+        self.tok = AutoTokenizer.from_pretrained(
+            str(tokenizer_dir), trust_remote_code=True, local_files_only=True
+        )
+        self._handles: dict[str, tuple[object, int, tuple[int, int, int]]] = {}
+        for bname in ("train_b_2k.jsonl", "train_b_8k.jsonl", "train_b_32k.jsonl", "train_b_long.jsonl"):
+            p = self.sft_dir / bname
+            if p.is_file() and p.stat().st_size > 0:
+                stat = p.stat()
+                self._handles[bname] = (
+                    p.open("rb"), int(stat.st_size),
+                    (int(stat.st_size), int(stat.st_mtime_ns), int(stat.st_ino)),
+                )
+        if not self._handles:
+            raise FileNotFoundError(f"No SFT v3 bucket files found in {self.sft_dir}")
+
+    def state_dict(self) -> dict[str, Any]:
+        inventory = {
+            name: {
+                "path": str((self.sft_dir / name).resolve()),
+                "fingerprint": fingerprint,
+            }
+            for name, (_fh, _size, fingerprint) in self._handles.items()
+        }
+        return {"inventory": inventory, "seed": self.seed, "rng_state": self.rng.getstate()}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        inventory = {
+            name: {
+                "path": str((self.sft_dir / name).resolve()),
+                "fingerprint": fingerprint,
+            }
+            for name, (_fh, _size, fingerprint) in self._handles.items()
+        }
+        if state.get("inventory") != inventory:
+            raise ValueError("SFT v3 replay files changed across resume")
+        if int(state.get("seed", -1)) != self.seed:
+            raise ValueError("SFT v3 replay seed changed across resume")
+        if "rng_state" not in state:
+            raise ValueError("SFT v3 replay checkpoint is missing its RNG state")
+        self.rng.setstate(state["rng_state"])
+
+    def _sample_from_candidates(
+        self, bucket_names: tuple[str, ...], max_len: int, max_tries: int = 40
+    ) -> tuple[list[int], list[bool]] | None:
+        avail = [b for b in bucket_names if b in self._handles]
+        if not avail:
+            avail = list(self._handles.keys())
+        for _ in range(max_tries):
+            bname = self.rng.choice(avail)
+            fh, fsize, _fingerprint = self._handles[bname]
+            pos = self.rng.randint(0, max(0, fsize - 2))
+            fh.seek(pos)
+            if pos > 0:
+                fh.readline()
+            raw = fh.readline()
+            if not raw:
+                fh.seek(0)
+                raw = fh.readline()
+            if not raw or len(raw) > max_len * 28:
+                continue
+            try:
+                rec = json.loads(raw.decode("utf-8", errors="replace"))
+                msgs = rec.get("messages") or []
+                ep = encode_assistant_only_episode(
+                    self.tok, msgs, tools=rec.get("tools"), forbid_explicit_cot=True
+                )
+            except Exception:
+                continue
+            ln = len(ep.input_ids)
+            if 2 <= ln <= max_len and any(ep.target_mask):
+                return ep.input_ids, ep.target_mask
+        return None
+
+    def next_batch(self, dev: torch.device, seq_len: int = 8192):
+        target_len = int(seq_len)
+        if target_len >= 65536:
+            primary_tier = ("train_b_long.jsonl", "train_b_32k.jsonl")
+        elif target_len >= 16384:
+            primary_tier = ("train_b_32k.jsonl", "train_b_8k.jsonl")
+        else:
+            primary_tier = ("train_b_2k.jsonl", "train_b_8k.jsonl")
+        short_tier = ("train_b_2k.jsonl", "train_b_8k.jsonl")
+
+        while True:
+            ep_ids: list[torch.Tensor] = []
+            ep_masks: list[torch.Tensor] = []
+            lengths: list[int] = []
+            total = 0
+
+            first = self._sample_from_candidates(primary_tier, target_len, max_tries=48)
+            if first is None:
+                first = self._sample_from_candidates(short_tier, target_len, max_tries=48)
+            if first is None:
+                raise RuntimeError(f"Failed to sample a valid SFT v3 episode <= {target_len}")
+            ep_ids.append(torch.tensor(first[0], dtype=torch.long))
+            ep_masks.append(torch.tensor(first[1], dtype=torch.bool))
+            lengths.append(len(first[0]))
+            total += len(first[0])
+
+            while target_len - total >= 384 and total < int(target_len * 0.90):
+                rem = target_len - total
+                tier = primary_tier if rem > 8192 else short_tier
+                nxt = self._sample_from_candidates(tier, rem, max_tries=16)
+                if nxt is None:
+                    break
+                ep_ids.append(torch.tensor(nxt[0], dtype=torch.long))
+                ep_masks.append(torch.tensor(nxt[1], dtype=torch.bool))
+                lengths.append(len(nxt[0]))
+                total += len(nxt[0])
+
+            flat_ids = torch.cat(ep_ids, dim=0)
+            flat_mask = torch.cat(ep_masks, dim=0)
+            cu = [0]
+            for ln in lengths:
+                cu.append(cu[-1] + ln)
+            pred_mask, targets = _extract_episode_targets(flat_ids, flat_mask, cu)
+            if targets.numel() == 0:
+                continue
+            inp_gpu = flat_ids.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+            pred_gpu = pred_mask.pin_memory().to(dev, dtype=torch.bool, non_blocking=True)
+            tgt_gpu = targets.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+            packed_b = build_packed_metadata(lengths, dev)
+            schedule_b = build_sweep2_schedule(
+                packed_b, pred_gpu, target_mask_cpu=pred_mask.numpy()
+            )
+            return inp_gpu, packed_b, schedule_b, tgt_gpu
+
+
+def build_eos_isolated_pt_batch(
+    inp_1d: torch.Tensor, eos_id: int, dev: torch.device
+) -> tuple[PackedBatch, torch.Tensor]:
+    """Split a PT token chunk at `eos_id` boundaries so GDN/Attention/MemoryCell never bleed across documents,
+    and mask `eos_id -> next_doc_first_token` phantom cross-document CE loss.
+    """
+    seq_len = int(inp_1d.numel())
+    eos_pos = torch.nonzero(inp_1d == int(eos_id), as_tuple=False).flatten().tolist()
+    lengths: list[int] = []
+    prev = 0
+    for pos in eos_pos:
+        end = int(pos) + 1
+        if end > prev:
+            lengths.append(end - prev)
+            prev = end
+    if prev < seq_len:
+        lengths.append(seq_len - prev)
+    if not lengths:
+        lengths = [seq_len]
+    packed = build_packed_metadata(lengths, dev)
+    pred_mask = inp_1d != int(eos_id)
+    if not bool(pred_mask.any().item()):
+        pred_mask = torch.ones(seq_len, device=dev, dtype=torch.bool)
+    return packed, pred_mask

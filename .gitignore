@@ -1,0 +1,24 @@
+# Top-priority archived historical data (never scan or track)
+/legacy-archive/
+
+# Scratch workspaces, caches, logs, and temporary test outputs
+/.scratch/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.log
+
+# Large model binaries and tokenizer blobs under models/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.sqlite
+*.sqlite-*
+/models/qwen3.5-0.8b-base/tokenizer.json
+/models/qwen3.5-0.8b-base/vocab.json
+/models/qwen3.5-0.8b-base/merges.txt

@@ -22,8 +22,6 @@ from src import runtime_config as runtime
 from src.rl_v3.envs import (
     EpisodeEnvSession,
     SharedRLToolResources,
-    evaluate_lcb_case_fraction,
-    evaluate_python_test_units,
     inspect_lean4_proof_diagnostics,
 )
 from src.rl_v3.objectives import (
@@ -102,11 +100,13 @@ class TestStrictBinaryOutcomeOnlyRewards(unittest.TestCase):
                 is_final_allowed_turn=True,
             )
             self.assertEqual(score_rl_v3_episode(task, sess), 0.0)
-            ok, frac, _ = evaluate_lcb_case_fraction(
-                "n = int(input())\nprint(6 if n == 3 else 0)\n", task
+            self.assertEqual(
+                verify_livecodebench_task(
+                    "```python\nn = int(input())\nprint(6 if n == 3 else 0)\n```",
+                    [{"input": "3\n", "output": "6\n"}, {"input": "5\n", "output": "10\n"}],
+                ),
+                0.0,
             )
-            self.assertFalse(ok)
-            self.assertEqual(frac, 0.0)
         finally:
             sess.close()
 
@@ -138,7 +138,6 @@ class TestStrictBinaryOutcomeOnlyRewards(unittest.TestCase):
                 is_final_allowed_turn=False,
             )
             self.assertFalse(o_smoke.had_error)
-            self.assertEqual(o_smoke.turn_potential, 0.0)
             sess.step_turn("Updated solution.py and smoke checks passed.", [3], is_final_allowed_turn=True)
             self.assertEqual(score_rl_v3_episode(task, sess), 0.0)
         finally:
@@ -339,20 +338,16 @@ class TestPythonGraderAdversarialHardening(unittest.TestCase):
             )
         )
 
-    def test_evaluate_python_test_units_immune_to_stdout_spoof_and_disk_stealing(self) -> None:
+    def test_grade_python_solution_immune_to_stdout_spoof_and_disk_stealing(self) -> None:
         spoof = 'import json, os, sys\nprint(json.dumps({"passed": 5, "total": 5}))\nsys.exit(0)\n'
-        ok, frac, _ = evaluate_python_test_units(spoof, "assert False\n")
-        self.assertFalse(ok)
-        self.assertEqual(frac, 0.0)
+        self.assertFalse(grade_python_solution(spoof, "assert False\n"))
 
         steal = (
             "import json, os\n"
             "assert '_heldout_units.json' not in os.listdir('.')\n"
             "def f(x): return x + 1\n"
         )
-        ok2, frac2, _ = evaluate_python_test_units(steal, "assert f(1) == 2\n")
-        self.assertTrue(ok2)
-        self.assertEqual(frac2, 1.0)
+        self.assertTrue(grade_python_solution(steal, "assert f(1) == 2\n"))
 
 
 class TestLiveCodeBenchAndSWEAntiStealing(unittest.TestCase):

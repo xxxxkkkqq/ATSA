@@ -319,6 +319,7 @@ class CoverageFirstTaskSamplerTests(unittest.TestCase):
 
     def test_checkpoint_ordering_pruning_and_stage4_pipeline_coverage_dry_run(self) -> None:
         from pathlib import Path
+        import shutil
         import subprocess
         import sys
         import tempfile
@@ -362,7 +363,19 @@ class CoverageFirstTaskSamplerTests(unittest.TestCase):
                 d.mkdir()
                 (d / "manifest.json").write_text("{}", encoding="utf-8")
                 (d / "model.safetensors").write_bytes(b"ok")
+                (d / "training_state.safetensors").write_bytes(b"ok")
+                (d / "warp_state.safetensors").write_bytes(b"ok")
+                if "-coverage-" in name:
+                    (d / "coverage_state.json").write_text("{}", encoding="utf-8")
             self.assertEqual(_latest_step_checkpoint(ckpt_root).name, "step-00000011-coverage-00000210")
+            incomplete = ckpt_root / "step-00000012-coverage-00000220"
+            incomplete.mkdir()
+            (incomplete / "manifest.json").write_text("{}", encoding="utf-8")
+            (incomplete / "model.safetensors").write_bytes(b"ok")
+            (incomplete / "training_state.safetensors").write_bytes(b"ok")
+            (incomplete / "warp_state.safetensors").write_bytes(b"ok")
+            self.assertEqual(_latest_step_checkpoint(ckpt_root).name, "step-00000011-coverage-00000210")
+            shutil.rmtree(incomplete)
             prune_old_checkpoints(ckpt_root, keep_last=2)
             remaining = sorted(p.name for p in ckpt_root.iterdir())
             self.assertEqual(

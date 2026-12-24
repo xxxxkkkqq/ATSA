@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from src import rlvr_python_grader as grader
 from src import rlvr_verifiers as verifiers
@@ -32,6 +32,55 @@ def fenced(code: str, language: str = "lean4") -> str:
 
 
 class LiveCodeBenchPayloadIntegrityTests(unittest.TestCase):
+    def test_rl_stdin_default_budget_covers_repeated_bwrap_startup(self) -> None:
+        inputs = [str(i) for i in range(103)]
+        tests_io = {"inputs": inputs, "outputs": inputs.copy()}
+        task = {"verifier_type": "code_lcb", "verifier_payload": {"tests_io": tests_io, "fn_name": ""}}
+        solution = fenced("print(input())", "python")
+        sandbox = Mock()
+        sandbox.is_bwrap_available.return_value = True
+
+        def run_case(args, *, input_text, **kwargs):
+            clock.return_value += 0.04
+            return subprocess.CompletedProcess(args, 0, stdout=input_text)
+
+        sandbox.run_sandboxed_python.side_effect = run_case
+        with (
+            patch.dict(sys.modules, {"src.rl_v3.sandbox": sandbox}),
+            patch.object(time, "monotonic", return_value=0.0) as clock,
+        ):
+            self.assertEqual(verifiers.score_verifiable_task(task, solution), 1.0)
+            calls = sandbox.run_sandboxed_python.call_args_list
+            self.assertEqual([call.kwargs["input_text"] for call in calls], inputs)
+            self.assertEqual(len({call.kwargs["workspace_dir"] for call in calls}), len(inputs))
+
+            explicit = {**task, "timeout_seconds": 3.0}
+            self.assertEqual(verifiers.score_verifiable_task(explicit, solution), 0.0)
+            sandbox.is_bwrap_available.return_value = False
+            self.assertEqual(verifiers.score_verifiable_task(task, solution), 0.0)
+
+            sandbox.is_bwrap_available.return_value = True
+            tests_io["outputs"][-1] = "wrong"
+            self.assertEqual(verifiers.score_verifiable_task(task, solution), 0.0)
+
+    def test_rl_stdin_default_budget_is_bounded_for_large_suites(self) -> None:
+        tests_io = {"inputs": ["1"] * 1000, "outputs": ["1"] * 1000}
+        task = {"verifier_type": "code_lcb", "verifier_payload": {"tests_io": tests_io}}
+        sandbox = Mock()
+        sandbox.is_bwrap_available.return_value = True
+
+        def run_case(args, **kwargs):
+            clock.return_value += 0.5
+            return subprocess.CompletedProcess(args, 0, stdout="1")
+
+        sandbox.run_sandboxed_python.side_effect = run_case
+        with (
+            patch.dict(sys.modules, {"src.rl_v3.sandbox": sandbox}),
+            patch.object(time, "monotonic", return_value=0.0) as clock,
+        ):
+            self.assertEqual(verifiers.score_verifiable_task(task, "print(1)"), 0.0)
+            self.assertEqual(clock.return_value, 15.0)
+
     def test_json_and_compressed_json_are_supported(self) -> None:
         cases = [{"input": "[1]", "output": "1", "testtype": "functional"}]
         encoded = base64.b64encode(zlib.compress(json.dumps(cases).encode())).decode()
@@ -180,6 +229,46 @@ class PythonRewardIntegrityTests(unittest.TestCase):
                 submitted_answers=[attack], num_searches=0, assistant_turns=[attack],
                 verifier="code_test", test_code="assert False",
             ), 0.0)
+
+
+class LeanTargetTests(unittest.TestCase):
+    def test_recover_only_unambiguous_legacy_prompt_labels(self) -> None:
+        helper = "def helper (n : Nat) : Nat := n\n"
+        header = helper + "theorem helper_id (n : Nat) : helper n = n :="
+        prompt = fenced(header + " by sorry")
+        for label in ("helper", "helper_id(n"):
+            payload = {"required_header": label, "statement": prompt}
+            task = {"prompt": prompt, "verifier_payload": payload}
+            self.assertEqual(verifiers.resolve_lean4_target(task), ("helper_id", header))
+            self.assertIsNone(verifiers.resolve_lean4_target({**task, "statement": header}))
+        for invalid in (
+            helper,
+            header + " by sorry\ntheorem other : True := by sorry",
+            header.replace(":= n\n", ":= sorry\n") + " by sorry",
+            "theorem incomplete : True ↔ True where\n  mp := by sorry",
+        ):
+            self.assertIsNone(verifiers.resolve_lean4_target({"prompt": fenced(invalid)}))
+
+    def test_check_declared_name_namespace_and_all_requested_goals(self) -> None:
+        stmt = "namespace Demo\ntheorem only : True := by sorry\nend Demo"
+        for names, definitions, expected in (
+            (["Demo.only"], [], True), (["Other.only"], [], False),
+            (["Demo.only", "Demo.extra"], [], False), (["Demo.only"], ["Demo.witness"], False),
+        ):
+            payload = {"formal_statement": stmt, "theorem_names": names, "definition_names": definitions}
+            self.assertEqual(verifiers.resolve_lean4_target({"verifier_payload": payload}) is not None, expected)
+
+    def test_mathlib_signature_after_doc_fence_and_completed_theorem(self) -> None:
+        prefix = "/-\n" + fenced("example : True := by trivial") + "\n-/\ntheorem earlier : True := by trivial"
+        signature = "theorem target : True := by"
+        source = prefix + "\n\n" + signature
+        payload = {"context_prefix": prefix, "signature_with_by": signature, "declaration": "target"}
+        task = {"prompt": fenced(source + "\n  sorry"), "verifier_payload": payload}
+        self.assertEqual(verifiers.resolve_lean4_target(task), ("target", source.removesuffix(" by")))
+        self.assertIsNotNone(verifiers.bind_lean4_response(fenced(source + " trivial"), task))
+        self.assertIsNone(verifiers.resolve_lean4_target({**task, "prompt": fenced("theorem other : True := by sorry")}))
+        payload["declaration"] = "earlier"
+        self.assertIsNone(verifiers.resolve_lean4_target(task))
 
 
 class LeanRewardIntegrityTests(unittest.TestCase):

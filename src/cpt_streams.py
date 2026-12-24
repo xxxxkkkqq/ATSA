@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import random
 import sqlite3
+import subprocess
 from typing import Any
 
 import numpy as np
@@ -38,9 +39,14 @@ def _pack_pt_docs_to_gpu(
     for ln in lengths:
         cu.append(cu[-1] + ln)
     pred_mask, targets = _extract_episode_targets(flat_ids, flat_mask, cu)
-    inp_gpu = flat_ids.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
-    pred_gpu = pred_mask.pin_memory().to(dev, dtype=torch.bool, non_blocking=True)
-    tgt_gpu = targets.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+    if dev.type == "cuda":
+        inp_gpu = flat_ids.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+        pred_gpu = pred_mask.pin_memory().to(dev, dtype=torch.bool, non_blocking=True)
+        tgt_gpu = targets.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+    else:
+        inp_gpu = flat_ids.to(dev, dtype=torch.long)
+        pred_gpu = pred_mask.to(dev, dtype=torch.bool)
+        tgt_gpu = targets.to(dev, dtype=torch.long)
     packed_b = build_packed_metadata(lengths, dev)
     schedule_b = build_sweep2_schedule(packed_b, pred_gpu, target_mask_cpu=pred_mask.numpy())
     return inp_gpu, packed_b, schedule_b, tgt_gpu
@@ -622,9 +628,14 @@ class PriorReplayStream:
             pred_mask, targets = _extract_episode_targets(flat_ids, flat_mask, cu)
             if targets.numel() == 0:
                 continue
-            inp_gpu = flat_ids.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
-            pred_gpu = pred_mask.pin_memory().to(dev, dtype=torch.bool, non_blocking=True)
-            tgt_gpu = targets.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+            if dev.type == "cuda":
+                inp_gpu = flat_ids.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+                pred_gpu = pred_mask.pin_memory().to(dev, dtype=torch.bool, non_blocking=True)
+                tgt_gpu = targets.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+            else:
+                inp_gpu = flat_ids.to(dev, dtype=torch.long)
+                pred_gpu = pred_mask.to(dev, dtype=torch.bool)
+                tgt_gpu = targets.to(dev, dtype=torch.long)
             packed_b = build_packed_metadata(lengths, dev)
             schedule_b = build_sweep2_schedule(
                 packed_b, pred_gpu, target_mask_cpu=pred_mask.numpy()
@@ -700,12 +711,15 @@ class SFTv3ReplayStream:
         sft_dir: Path,
         tokenizer_dir: Path,
         seed: int = 20261215,
+        *,
+        enable_targeted_mix: bool = True,
     ) -> None:
         from transformers import AutoTokenizer
 
         self.sft_dir = Path(sft_dir)
         self.rng = random.Random(seed + 9001)
         self.seed = int(seed)
+        self.enable_targeted_mix = bool(enable_targeted_mix)
         self.tok = AutoTokenizer.from_pretrained(
             str(tokenizer_dir), trust_remote_code=True, local_files_only=True
         )
@@ -720,6 +734,12 @@ class SFTv3ReplayStream:
                 )
         if not self._handles:
             raise FileNotFoundError(f"No SFT v3 bucket files found in {self.sft_dir}")
+        self._aux_rng = random.Random(self.seed + 7919)
+        self._control_cursor = 0
+        self._control_order = list(range(1024))
+        self._aux_rng.shuffle(self._control_order)
+        self._short_dialogues: Any = None
+        self._short_dialogues_loaded = False
 
     def state_dict(self) -> dict[str, Any]:
         inventory = {
@@ -746,6 +766,111 @@ class SFTv3ReplayStream:
         if "rng_state" not in state:
             raise ValueError("SFT v3 replay checkpoint is missing its RNG state")
         self.rng.setstate(state["rng_state"])
+        derived_seed = int(self.rng.getstate()[1][0]) ^ (self.seed + 7919)
+        self._aux_rng = random.Random(derived_seed)
+        self._control_cursor = 0
+        self._control_order = list(range(1024))
+        self._aux_rng.shuffle(self._control_order)
+
+    def _get_short_dialogues(self) -> Any:
+        if not self._short_dialogues_loaded:
+            self._short_dialogues_loaded = True
+            try:
+                from src.rl_v3.short_dialogues import ShortDialogues
+
+                self._short_dialogues = ShortDialogues(self.sft_dir, self.tok)
+            except Exception:
+                self._short_dialogues = None
+        return self._short_dialogues
+
+    def _sample_control_episode(self, max_len: int) -> tuple[list[int], list[bool]] | None:
+        from src.rl_v3.control_examples import control_messages
+
+        for _ in range(4):
+            if self._control_cursor >= len(self._control_order):
+                base = self._control_order[0] + len(self._control_order)
+                self._control_order = list(range(base, base + 1024))
+                self._aux_rng.shuffle(self._control_order)
+                self._control_cursor = 0
+            seed_val = self._control_order[self._control_cursor]
+            self._control_cursor += 1
+            try:
+                msgs = control_messages(seed_val)
+                ep = encode_assistant_only_episode(self.tok, msgs, forbid_explicit_cot=True)
+            except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError):
+                continue
+            if 2 <= len(ep.input_ids) <= max_len and any(ep.target_mask):
+                return list(ep.input_ids), list(ep.target_mask)
+        return None
+
+    def _sample_short_dialogue_episode(self, max_len: int) -> tuple[list[int], list[bool]] | None:
+        sd = self._get_short_dialogues()
+        if sd is None:
+            return None
+        for _ in range(4):
+            msgs = sd.messages(self._aux_rng.randrange(1, 10_000_000))
+            if not msgs:
+                return None
+            try:
+                ep = encode_assistant_only_episode(self.tok, msgs, forbid_explicit_cot=True)
+            except ValueError:
+                continue
+            if 2 <= len(ep.input_ids) <= max_len and any(ep.target_mask):
+                return list(ep.input_ids), list(ep.target_mask)
+        return None
+
+    def _sample_ood_warmup_episode(self, max_len: int) -> tuple[list[int], list[bool]] | None:
+        from src.agentic_rl import (
+            generate_protocol_warmup_episode,
+            render_harness_system_prompt,
+            sample_harness_spec,
+        )
+
+        for _ in range(4):
+            spec = sample_harness_spec(self._aux_rng, curriculum="uniform")
+            ep_seed = self._aux_rng.randrange(1, 10_000_000)
+            raw = generate_protocol_warmup_episode(ep_seed, spec, kb=None)
+            msgs: list[dict[str, Any]] = [
+                {"role": "system", "content": render_harness_system_prompt(spec)},
+                {"role": "user", "content": str(raw["prompt"])},
+            ]
+            turns = list(raw["turns"])
+            has_retry = bool(raw.get("has_error_recovery"))
+            retry_idx = next(
+                (
+                    idx
+                    for idx, (_act, kind, _obs) in enumerate(turns[:-1])
+                    if has_retry and kind == "Sandbox Output"
+                ),
+                -1,
+            )
+            for idx, (act_txt, kind, obs_txt) in enumerate(turns):
+                msgs.append(
+                    {
+                        "role": "assistant",
+                        "content": str(act_txt),
+                        "loss": idx != retry_idx,
+                    }
+                )
+                if kind is not None and obs_txt is not None:
+                    msgs.append({"role": "tool", "content": f"[{kind}]\n{obs_txt}"})
+            try:
+                ep = encode_assistant_only_episode(self.tok, msgs, forbid_explicit_cot=True)
+            except ValueError:
+                continue
+            if 2 <= len(ep.input_ids) <= max_len and any(ep.target_mask):
+                return list(ep.input_ids), list(ep.target_mask)
+        return None
+
+    def _sample_targeted_episode(self, max_len: int) -> tuple[list[int], list[bool]] | None:
+        if not self.enable_targeted_mix or max_len < 256:
+            return None
+        draw = self._aux_rng.random()
+        if draw < 0.45:
+            return self._sample_control_episode(max_len)
+        if draw < 0.75:
+            return self._sample_ood_warmup_episode(max_len)
+        return self._sample_short_dialogue_episode(max_len)
 
     def _sample_from_candidates(
         self, bucket_names: tuple[str, ...], max_len: int, max_tries: int = 40
@@ -807,8 +932,12 @@ class SFTv3ReplayStream:
 
             while target_len - total >= 384 and total < int(target_len * 0.90):
                 rem = target_len - total
-                tier = primary_tier if rem > 8192 else short_tier
-                nxt = self._sample_from_candidates(tier, rem, max_tries=16)
+                nxt = None
+                if self.enable_targeted_mix and self._aux_rng.random() < 0.50:
+                    nxt = self._sample_targeted_episode(rem)
+                if nxt is None:
+                    tier = primary_tier if rem > 8192 else short_tier
+                    nxt = self._sample_from_candidates(tier, rem, max_tries=16)
                 if nxt is None:
                     break
                 ep_ids.append(torch.tensor(nxt[0], dtype=torch.long))
@@ -824,9 +953,14 @@ class SFTv3ReplayStream:
             pred_mask, targets = _extract_episode_targets(flat_ids, flat_mask, cu)
             if targets.numel() == 0:
                 continue
-            inp_gpu = flat_ids.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
-            pred_gpu = pred_mask.pin_memory().to(dev, dtype=torch.bool, non_blocking=True)
-            tgt_gpu = targets.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+            if dev.type == "cuda":
+                inp_gpu = flat_ids.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+                pred_gpu = pred_mask.pin_memory().to(dev, dtype=torch.bool, non_blocking=True)
+                tgt_gpu = targets.pin_memory().to(dev, dtype=torch.long, non_blocking=True)
+            else:
+                inp_gpu = flat_ids.to(dev, dtype=torch.long)
+                pred_gpu = pred_mask.to(dev, dtype=torch.bool)
+                tgt_gpu = targets.to(dev, dtype=torch.long)
             packed_b = build_packed_metadata(lengths, dev)
             schedule_b = build_sweep2_schedule(
                 packed_b, pred_gpu, target_mask_cpu=pred_mask.numpy()

@@ -38,13 +38,44 @@ from src.cpt_streams import (
 from src import runtime_config as runtime
 from src.omni_checkpoint import CHECKPOINT_SCHEMA
 from src.omni_core import OmniLanguageEngine
-from src.omni_optimizer import bind_adamw8bit
+from src.omni_optimizer import bind_adamw8bit, resume_config_with_rounding
 
 DEFAULT_INIT_CKPT = runtime.PARENTS_ROOT / "stage4b-agentic-v2-cov"
 DEFAULT_SHARDS_DIR = runtime.CPT_DIR
 DEFAULT_REPLAY_DIR = runtime.PREPARED_V3_DIR / "phase-2"
 DEFAULT_OUT_DIR = runtime.DATA_ROOT / "frontier-cpt-var-k"
 DEFAULT_SEQ_SCHEDULE = "8192,8192,8192,16384,8192,32768,8192,16384,8192,65536"
+
+
+def _validate_cpt_mix_ratios(
+    *, replay_ratio: float, sft_v3_ratio: float, old_pt_ratio: float, anchor_ratio: float
+) -> None:
+    """Reject invalid mixture probabilities before any checkpoint or stream is opened."""
+    ratios = {
+        "replay_ratio": float(replay_ratio),
+        "sft_v3_ratio": float(sft_v3_ratio),
+        "old_pt_ratio": float(old_pt_ratio),
+        "anchor_ratio": float(anchor_ratio),
+    }
+    if any(not math.isfinite(value) or value < 0.0 or value > 1.0 for value in ratios.values()):
+        raise ValueError("CPT replay mixture ratios must be finite values in [0, 1]")
+    total = sum(ratios.values())
+    if total > 1.0 + 1e-8:
+        raise ValueError(f"CPT replay mixture ratios sum to {total:.6f}, exceeding 1.0")
+
+
+def _load_cpt_language_state(
+    engine: OmniLanguageEngine, lang_state: dict[str, torch.Tensor], *, exact_resume: bool = False
+) -> tuple[list[str], list[str], int]:
+    """Promote sensitive parameters before loading so checkpoint FP32 values are not BF16-rounded."""
+    promoted_fp32 = engine.promote_precision_gates_fp32()
+    missing, unexpected = engine.load_state_dict(lang_state, strict=False)
+    if unexpected:
+        raise RuntimeError(f"Unexpected tensors in CPT checkpoint: {unexpected[:8]}")
+    # named_parameters saves the tied embedding only once.
+    if exact_resume and (missing_params := set(missing) - {"core.lm_head.weight"}):
+        raise RuntimeError(f"Missing tensors in CPT resume checkpoint: {sorted(missing_params)[:8]}")
+    return list(missing), list(unexpected), int(promoted_fp32)
 
 
 @torch.no_grad()
@@ -93,6 +124,26 @@ def _cpt_resume_config(args: argparse.Namespace) -> dict[str, Any]:
         for key, value in sorted(vars(args).items())
         if key not in excluded
     }
+
+
+def _build_cpt_bucket_stream(
+    shards_dir: Path,
+    *,
+    eos_id: int,
+    seed: int,
+    skip_tokens: int,
+    state: dict[str, Any] | None = None,
+) -> BucketedDocumentStream:
+    if state is not None:
+        inventory = state.get("inventory") if isinstance(state, dict) else None
+        if not isinstance(inventory, dict) or type(inventory.get("skip_tokens")) is not int:
+            raise ValueError("CPT bucket checkpoint is missing its original token offset")
+        # Cursors index the buckets built at this offset, including their shuffled document order.
+        skip_tokens = inventory["skip_tokens"]
+    stream = BucketedDocumentStream(shards_dir, eos_id=eos_id, seed=seed, skip_tokens=skip_tokens)
+    if state is not None:
+        stream.load_state_dict(state)
+    return stream
 
 
 def main() -> None:
@@ -153,6 +204,15 @@ def main() -> None:
     args = parser.parse_args()
     if args.start_step < 0 or args.max_steps < args.start_step:
         parser.error("steps must satisfy 0 <= start-step <= max-steps")
+    try:
+        _validate_cpt_mix_ratios(
+            replay_ratio=args.replay_ratio,
+            sft_v3_ratio=args.sft_v3_ratio,
+            old_pt_ratio=args.old_pt_ratio,
+            anchor_ratio=args.anchor_ratio,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.resume_checkpoint is not None:
         args.out_dir = args.resume_checkpoint.parent
     if args.start_step > 0 and args.resume_checkpoint is None and not args.weights_only_resume:
@@ -190,6 +250,7 @@ def main() -> None:
     engine.sweep2_unckpt_last_substeps = -1
 
     model_ckpt_dir = args.resume_checkpoint if args.resume_checkpoint is not None else args.init_checkpoint
+    args.bf16_stochastic_round = True
     resume_manifest = None
     if args.resume_checkpoint is not None:
         manifest_path = model_ckpt_dir / "manifest.json"
@@ -198,7 +259,9 @@ def main() -> None:
         resume_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if int(resume_manifest.get("step", -1)) != int(args.start_step):
             parser.error("resume manifest step does not match --start-step")
-        if resume_manifest.get("resume_config") != _cpt_resume_config(args):
+        saved_config = resume_config_with_rounding(resume_manifest.get("resume_config"))
+        args.bf16_stochastic_round = saved_config["bf16_stochastic_round"]
+        if saved_config != _cpt_resume_config(args):
             parser.error("CPT resume configuration changed; refuse exact resume")
     if args.start_step > 0 and not args.weights_only_resume and args.resume_checkpoint is None:
         parser.error("exact resume requires --resume-checkpoint")
@@ -224,11 +287,10 @@ def main() -> None:
             lang_state[k[len("engine.") :]] = v
         elif not k.startswith(("vision.", "audio.", "reader_sweep1.", "reader_sweep2.")):
             lang_state[k] = v
-    missing, unexpected = engine.load_state_dict(lang_state, strict=False)
-    if unexpected:
-        raise RuntimeError(f"Unexpected tensors in CPT checkpoint: {unexpected[:8]}")
+    missing, unexpected, promoted_fp32 = _load_cpt_language_state(
+        engine, lang_state, exact_resume=resume_manifest is not None
+    )
     engine.to(device=dev)
-    promoted_fp32 = engine.promote_precision_gates_fp32()
     print(
         f"Warm-started {len(lang_state)} language+MoE tensors from {args.init_checkpoint} "
         f"(missing={len(missing)}, unexpected={len(unexpected)}, promoted_fp32_elems={promoted_fp32:,})",
@@ -263,7 +325,7 @@ def main() -> None:
         {"params": base_wd_params, "lr": args.lr, "base_lr": args.lr, "weight_decay": 0.01},
     ]
     param_groups = [g for g in raw_groups if g["params"]]
-    optimizer = bind_adamw8bit(AdamW8bit(param_groups, bf16_stochastic_round=False))
+    optimizer = bind_adamw8bit(AdamW8bit(param_groups, bf16_stochastic_round=args.bf16_stochastic_round))
 
     loaded_opt_state = False
     resume_blob: dict[str, Any] | None = None
@@ -286,6 +348,8 @@ def main() -> None:
         missing = sorted(required.difference(opt_blob))
         if missing or int(opt_blob.get("version", 0)) < 2:
             raise ValueError(f"CPT exact-resume checkpoint is incomplete: missing={missing}")
+        if resume_manifest is None or opt_blob.get("config") != resume_manifest["resume_config"]:
+            raise ValueError("CPT optimizer and manifest configurations differ")
         optimizer.load_state_dict(opt_blob["optimizer"])
         resume_blob = opt_blob
         loaded_opt_state = True
@@ -336,33 +400,38 @@ def main() -> None:
     skip_chunks = int(offset_steps * args.grad_accum * p_main) if offset_steps > 0 else 0
     skip_tokens = skip_chunks * (args.seq_len + 1)
 
+    stream_states: dict[str, Any] | None = None
+    if resume_blob is not None:
+        stream_states = resume_blob["streams"]
+        expected_names = {"bucket", "legacy", "replay", "anchor", "old_pt", "sft_v3"}
+        if not isinstance(stream_states, dict) or set(stream_states) != expected_names:
+            raise ValueError("CPT exact-resume stream set is incomplete")
+        if (stream_states["bucket"] is None) != args.disable_length_bucketing:
+            raise ValueError("CPT bucket stream configuration changed across resume")
+
     if args.disable_length_bucketing:
         bucket_stream = None
         legacy_stream = ShardTokenStream(args.shards_dir, split="train", seq_len=args.seq_len)
-        if resume_blob is not None:
-            offset_steps = 0
-        elif skip_chunks > 0:
+        if skip_chunks > 0:
             legacy_stream.fast_forward(skip_chunks)
         seq_cycle = (args.seq_len,)
     else:
         legacy_stream = None
-        bucket_stream = BucketedDocumentStream(
+        bucket_stream = _build_cpt_bucket_stream(
             args.shards_dir,
             eos_id=args.eos_id,
-            skip_tokens=0 if resume_blob is not None else skip_tokens,
+            skip_tokens=skip_tokens,
             seed=args.seed,
+            state=stream_states["bucket"] if stream_states is not None else None,
         )
         seq_cycle = tuple(int(x.strip()) for x in args.seq_schedule.split(",") if x.strip())
         if not seq_cycle:
             seq_cycle = (args.seq_len,)
 
     if resume_blob is not None:
-        stream_states = resume_blob["streams"]
-        expected_names = {"bucket", "legacy", "replay", "anchor", "old_pt", "sft_v3"}
-        if not isinstance(stream_states, dict) or set(stream_states) != expected_names:
-            raise ValueError("CPT exact-resume stream set is incomplete")
+        assert stream_states is not None
         for name, stream in (
-            ("bucket", bucket_stream), ("legacy", legacy_stream),
+            ("legacy", legacy_stream),
             ("replay", replay_stream), ("anchor", anchor_stream),
             ("old_pt", old_pt_stream), ("sft_v3", sft_v3_stream),
         ):
@@ -371,8 +440,6 @@ def main() -> None:
                 raise ValueError(f"CPT {name} stream configuration changed across resume")
             if stream is not None:
                 stream.load_state_dict(state)
-        if resume_blob.get("config") != _cpt_resume_config(args):
-            raise ValueError("CPT resume configuration changed across resume")
         rng.setstate(resume_blob["python_rng_state"])
         torch.set_rng_state(resume_blob["torch_rng_state"])
         torch.cuda.set_rng_state_all(resume_blob["cuda_rng_states"])
@@ -390,7 +457,7 @@ def main() -> None:
     step_token_budget = int(args.seq_len * args.grad_accum)
     if bucket_stream is not None:
         print(
-            f"Resuming at step={args.start_step} (offset_steps={offset_steps}, resume_shard={bucket_stream.resume_shard}, "
+            f"Resuming at step={args.start_step} (skip_tokens={bucket_stream.skip_tokens:,}, resume_shard={bucket_stream.resume_shard}, "
             f"resume_off={bucket_stream.resume_offset:,}) | Zero-truncation buckets: {bucket_stream.summary_str()}",
             flush=True,
         )

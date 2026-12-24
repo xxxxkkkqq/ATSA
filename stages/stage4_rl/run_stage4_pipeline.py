@@ -55,7 +55,14 @@ def _latest_step_checkpoint(ckpt_root: Path) -> Path | None:
         key=parse_checkpoint_sort_key,
     )
     for ckpt in reversed(candidates):
-        if _is_valid_ckpt(ckpt):
+        step, scored, _ = parse_checkpoint_sort_key(ckpt)
+        if step < 0 or not _is_valid_ckpt(ckpt):
+            continue
+        if (
+            (ckpt / "training_state.safetensors").is_file()
+            and (ckpt / "warp_state.safetensors").is_file()
+            and ((ckpt / "coverage_state.json").is_file() or scored < 0)
+        ):
             return ckpt
     return None
 

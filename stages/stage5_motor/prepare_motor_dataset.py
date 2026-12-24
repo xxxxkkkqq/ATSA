@@ -1,6 +1,6 @@
 """Build, pack, and self-check the Phase 5 `ActionMotorHead` visuomotor dataset.
 
-Combines 4 complementary real & closed-loop desktop/web/game sources into packed
+Combines real and closed-loop desktop, mobile, web and game sources into packed
 `safetensors` + SQLite + deduplicated image pack shards under
 `/data/turing-language-lab/omni-modal/prepared-v3/phase-5-motor/`:
 
@@ -12,7 +12,9 @@ Combines 4 complementary real & closed-loop desktop/web/game sources into packed
      `linux_desktop`, `linux_files`, `calculator`, etc.) with exact `[x1, y1, x2, y2]` boxes.
   3. `phase5-aguvis-miniwob` (`xlangai/aguvis-stage2`): Multi-step interactive GUI widgets
      with `click`, `write` (`TextBurst`), and `hotkey` (`ctrl+a`, `ctrl+c`, `ctrl+v`) traces.
-  4. `phase5-screenspot` (`rootsautomation/ScreenSpot`, Apache-2.0) -> **strictly routed to
+  4. `phase5-rico-widget-captioning` (`bevaya/RICO-WidgetCaptioning`): Android UI
+     widget captions with tap targets at the center of each normalized widget box.
+  5. `phase5-screenspot` (`bevaya/ScreenSpot`) -> **strictly routed to
      `test` split** for zero-contamination out-of-distribution desktop/web grounding evaluation,
      plus `procedural_arpg_gui` (`ClosedLoopMotorEnv`) episodes covering isometric dodge/skill
      chords and atomic `TextBurst` form entry.
@@ -25,6 +27,7 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import Counter
+from collections.abc import Iterator
 from datetime import datetime
 import hashlib
 import io
@@ -214,6 +217,8 @@ class Phase5MotorShardPacker:
         self.pack_path = self.output_dir / "images.pack"
         self._pack_fh = self.pack_path.open("wb")
         self._img_dedup: dict[str, tuple[int, int, int]] = {}  # sha256 -> (image_id, offset, length)
+        self._image_split: dict[int, str] = {}
+        self.excluded_cross_split_samples = 0
 
         self.db_path = self.output_dir / "index.sqlite"
         if self.db_path.exists():
@@ -283,7 +288,10 @@ class Phase5MotorShardPacker:
         image_id: int,
         prompt_ids: list[int],
         chunk: MotorChunkSample,
-    ) -> None:
+    ) -> bool:
+        if self._image_split.setdefault(image_id, split) != split:
+            self.excluded_cross_split_samples += 1
+            return False
         self._buffers[split].append(
             {
                 "source_id": source_id,
@@ -295,6 +303,7 @@ class Phase5MotorShardPacker:
         )
         if len(self._buffers[split]) >= self.shard_size:
             self._flush_split(split)
+        return True
 
     def _flush_split(self, split: str) -> None:
         buf = self._buffers[split]
@@ -376,6 +385,7 @@ class Phase5MotorShardPacker:
         return {
             "unique_images": len(self._img_dedup),
             "images_pack_bytes": self.pack_path.stat().st_size,
+            "excluded_cross_split_samples": self.excluded_cross_split_samples,
             "splits": dict(self.split_counts),
             "sources_by_split": {k: dict(v) for k, v in self.source_counts.items()},
             "actions_distribution": dict(self.action_counts),
@@ -388,71 +398,70 @@ def ingest_showui_desktop(
     sources_dir: Path,
     rng: random.Random,
 ) -> int:
-    show_dir = sources_dir / "phase5-showui-desktop"
-    if not show_dir.is_dir():
-        return 0
+    return _ingest_grounding(packer, tokenizer, sources_dir, rng, source_id="showui-desktop")
+
+
+def _grounding_rows(directory: Path, pattern: str) -> Iterator[dict[str, Any]]:
+    for path in sorted(directory.glob(pattern)):
+        with pq.ParquetFile(path) as shard:
+            for batch in shard.iter_batches(batch_size=32):
+                yield from batch.to_pylist()
+
+
+def _ingest_grounding(
+    packer: Phase5MotorShardPacker,
+    tokenizer: Any,
+    sources_dir: Path,
+    rng: random.Random,
+    *,
+    source_id: str,
+) -> int:
+    """Read normalized xyxy boxes and click points from GUI training shards."""
+    source_dir = sources_dir / f"phase5-{source_id}"
     added = 0
-    for pf_path in sorted(show_dir.glob("train-*.parquet")):
-        pf = pq.ParquetFile(pf_path)
-        for b in pf.iter_batches(batch_size=128):
-            for r in b.to_pylist():
-                img_obj = r.get("image") or {}
-                raw_bytes = img_obj.get("bytes")
-                if not raw_bytes:
-                    continue
-                inst = str(r.get("instruction") or "").strip()
-                bbox = r.get("bbox")
-                pt = r.get("point")
-                if not inst or not bbox or len(bbox) != 4 or not pt or len(pt) != 2:
-                    continue
-                img_id, _, _ = packer.register_image(raw_bytes)
-                img_url = str(r.get("image_url") or "")
-                # Split deterministically by screen URL so no screenshot leaks across train/dev
-                split = "dev" if (int(hashlib.md5(img_url.encode()).hexdigest()[:8], 16) % 20 == 0) else "train"
-                tx, ty = float(pt[0]), float(pt[1])
-                sx, sy = rng.uniform(0.05, 0.95), rng.uniform(0.05, 0.95)
+    for row in _grounding_rows(source_dir, "train-*.parquet"):
+        raw_bytes = (row.get("image") or {}).get("bytes")
+        inst = str(row.get("instruction") or "").strip()
+        bbox = row.get("bbox")
+        pt = row.get("point")
+        if not raw_bytes or not inst or not bbox or len(bbox) != 4 or not pt or len(pt) != 2:
+            continue
+        img_id, _, _ = packer.register_image(raw_bytes)
+        img_url = str(row.get("image_url") or "")
+        split = "dev" if int(hashlib.md5(img_url.encode()).hexdigest()[:8], 16) % 20 == 0 else "train"
+        start_xy = rng.uniform(0.05, 0.95), rng.uniform(0.05, 0.95)
 
-                low_inst = inst.lower()
-                if any(k in low_inst for k in ("type ", "search", "input", "message", "enter text")):
-                    sample_text = rng.choice(("hello world", "report_2026.pdf", "10042", "python main.py"))
-                    kind = "type_text"
-                    chunks = synthesize_motor_chunks(
-                        start_xy=(sx, sy),
-                        target_xy=(tx, ty),
-                        action_kind="type_text",
-                        target_box=bbox,
-                        burst_text=sample_text,
-                    )
-                    pids = build_motor_prompt_ids(tokenizer, inst, burst_text=sample_text)
-                else:
-                    r_draw = rng.random()
-                    if r_draw < 0.08:
-                        kind = "double_click"
-                        prompt_inst = f"Double-click: {inst}"
-                    elif r_draw < 0.14:
-                        kind = "right_click"
-                        prompt_inst = f"Right-click: {inst}"
-                    else:
-                        kind = "click"
-                        prompt_inst = inst
-                    chunks = synthesize_motor_chunks(
-                        start_xy=(sx, sy),
-                        target_xy=(tx, ty),
-                        action_kind=kind,
-                        target_box=bbox,
-                    )
-                    pids = build_motor_prompt_ids(tokenizer, prompt_inst)
+        # RICO captions identify tap targets, even for controls named "search".
+        kind, burst = "click", ""
+        if source_id == "showui-desktop":
+            low_inst = inst.lower()
+            if any(k in low_inst for k in ("type ", "search", "input", "message", "enter text")):
+                kind = "type_text"
+                burst = rng.choice(("hello world", "report_2026.pdf", "10042", "python main.py"))
+            else:
+                draw = rng.random()
+                if draw < 0.08:
+                    kind, inst = "double_click", f"Double-click: {inst}"
+                elif draw < 0.14:
+                    kind, inst = "right_click", f"Right-click: {inst}"
 
-                for ch in chunks:
-                    packer.add_sample(
-                        split=split,
-                        source_id="showui-desktop",
-                        action_kind=kind,
-                        image_id=img_id,
-                        prompt_ids=pids,
-                        chunk=ch,
-                    )
-                    added += 1
+        chunks = synthesize_motor_chunks(
+            start_xy=start_xy,
+            target_xy=(float(pt[0]), float(pt[1])),
+            action_kind=kind,
+            target_box=bbox,
+            burst_text=burst,
+        )
+        pids = build_motor_prompt_ids(tokenizer, inst, burst_text=burst)
+        for ch in chunks:
+            added += packer.add_sample(
+                split=split,
+                source_id=source_id,
+                action_kind=kind,
+                image_id=img_id,
+                prompt_ids=pids,
+                chunk=ch,
+            )
     return added
 
 
@@ -549,7 +558,7 @@ def ingest_omniact(
                         continue
 
                     for ch in chunks:
-                        packer.add_sample(
+                        added += packer.add_sample(
                             split=split_name,
                             source_id="omniact-desktop-web",
                             action_kind=pkind,
@@ -557,7 +566,6 @@ def ingest_omniact(
                             prompt_ids=pids,
                             chunk=ch,
                         )
-                        added += 1
     return added
 
 
@@ -629,7 +637,7 @@ def ingest_aguvis_miniwob(
                 continue
 
             for ch in chunks:
-                packer.add_sample(
+                added += packer.add_sample(
                     split=split,
                     source_id="aguvis-miniwob",
                     action_kind=pkind,
@@ -637,7 +645,6 @@ def ingest_aguvis_miniwob(
                     prompt_ids=pids,
                     chunk=ch,
                 )
-                added += 1
     return added
 
 
@@ -647,41 +654,36 @@ def ingest_screenspot_eval(
     sources_dir: Path,
     rng: random.Random,
 ) -> int:
-    ss_path = sources_dir / "phase5-screenspot/test-00000-of-00003.parquet"
-    if not ss_path.is_file():
-        return 0
-    pf = pq.ParquetFile(ss_path)
     added = 0
-    for b in pf.iter_batches(batch_size=128):
-        for r in b.to_pylist():
-            raw_bytes = (r.get("image") or {}).get("bytes")
-            bbox = r.get("bbox")
-            inst = str(r.get("instruction") or "").strip()
-            if not raw_bytes or not bbox or len(bbox) != 4 or not inst:
-                continue
-            img_id, orig_w, orig_h = packer.register_image(raw_bytes)
-            bx = [float(v) for v in bbox]
-            if max(bx) > 1.5:
-                bx = [bx[0] / orig_w, bx[1] / orig_h, bx[2] / orig_w, bx[3] / orig_h]
-            tx, ty = 0.5 * (bx[0] + bx[2]), 0.5 * (bx[1] + bx[3])
-            sx, sy = 0.5, 0.5
-            chunks = synthesize_motor_chunks(
-                start_xy=(sx, sy),
-                target_xy=(tx, ty),
+    for row in _grounding_rows(sources_dir / "phase5-screenspot", "test-*.parquet"):
+        raw_bytes = (row.get("image") or {}).get("bytes")
+        bbox = row.get("bbox")
+        inst = str(row.get("instruction") or "").strip()
+        if not raw_bytes or not bbox or len(bbox) != 4 or not inst:
+            continue
+        img_id, orig_w, orig_h = packer.register_image(raw_bytes)
+        x1, y1, x2, y2 = map(float, bbox)
+        if max(x1, y1, x2, y2) > 1.5:
+            x1, x2 = x1 / orig_w, x2 / orig_w
+            y1, y2 = y1 / orig_h, y2 / orig_h
+        if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
+            raise ValueError(f"Invalid ScreenSpot xyxy box: {bbox}")
+        chunks = synthesize_motor_chunks(
+            start_xy=(0.5, 0.5),
+            target_xy=((x1 + x2) / 2, (y1 + y2) / 2),
+            action_kind="click",
+            target_box=(x1, y1, x2, y2),
+        )
+        pids = build_motor_prompt_ids(tokenizer, inst)
+        for ch in chunks:
+            added += packer.add_sample(
+                split="test",
+                source_id="screenspot-eval",
                 action_kind="click",
-                target_box=bx,
+                image_id=img_id,
+                prompt_ids=pids,
+                chunk=ch,
             )
-            pids = build_motor_prompt_ids(tokenizer, inst)
-            for ch in chunks:
-                packer.add_sample(
-                    split="test",
-                    source_id="screenspot-eval",
-                    action_kind="click",
-                    image_id=img_id,
-                    prompt_ids=pids,
-                    chunk=ch,
-                )
-                added += 1
     return added
 
 
@@ -733,7 +735,7 @@ def ingest_procedural_closed_loop(
             pids = build_motor_prompt_ids(tokenizer, task.instruction)
 
         for ch in chunks:
-            packer.add_sample(
+            added += packer.add_sample(
                 split=split,
                 source_id="procedural-arpg-gui",
                 action_kind=kind,
@@ -741,7 +743,6 @@ def ingest_procedural_closed_loop(
                 prompt_ids=pids,
                 chunk=ch,
             )
-            added += 1
     return added
 
 
@@ -752,6 +753,10 @@ def verify_prepared_motor_shards(output_dir: Path) -> dict[str, Any]:
     checked_shards = 0
     checked_samples = 0
     try:
+        if con.execute(
+            "SELECT 1 FROM samples GROUP BY image_id HAVING COUNT(DISTINCT split) > 1 LIMIT 1"
+        ).fetchone() is not None:
+            raise ValueError("a motor screenshot occurs in multiple splits")
         shards = con.execute("SELECT shard_id, split, filename, samples FROM shards").fetchall()
         if not shards:
             raise RuntimeError("zero motor shards produced")
@@ -794,14 +799,16 @@ def build_phase5_motor_dataset(
     tokenizer = load_omni_tokenizer()
     packer = Phase5MotorShardPacker(output_dir, shard_size=2048)
 
+    n_ss = ingest_screenspot_eval(packer, tokenizer, sources_dir, rng)
+    print(f"[Phase 5 Prep] screenspot-eval chunks: {n_ss}", flush=True)
     n_showui = ingest_showui_desktop(packer, tokenizer, sources_dir, rng)
     print(f"[Phase 5 Prep] showui-desktop chunks: {n_showui}", flush=True)
     n_omniact = ingest_omniact(packer, tokenizer, sources_dir, rng)
     print(f"[Phase 5 Prep] omniact-desktop-web chunks: {n_omniact}", flush=True)
     n_miniwob = ingest_aguvis_miniwob(packer, tokenizer, sources_dir, rng)
     print(f"[Phase 5 Prep] aguvis-miniwob chunks: {n_miniwob}", flush=True)
-    n_ss = ingest_screenspot_eval(packer, tokenizer, sources_dir, rng)
-    print(f"[Phase 5 Prep] screenspot-eval chunks: {n_ss}", flush=True)
+    n_rico = _ingest_grounding(packer, tokenizer, sources_dir, rng, source_id="rico-widget-captioning")
+    print(f"[Phase 5 Prep] rico-widget-captioning chunks: {n_rico}", flush=True)
     n_proc = ingest_procedural_closed_loop(packer, tokenizer, seed=seed)
     print(f"[Phase 5 Prep] procedural-arpg-gui chunks: {n_proc}", flush=True)
 

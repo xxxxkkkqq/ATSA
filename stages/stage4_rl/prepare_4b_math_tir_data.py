@@ -231,37 +231,13 @@ def _stdout_agrees_with_gold(stdout: str, gold: str) -> bool:
     if not lines:
         return False
     tail = lines[-1]
-
-    # Direct or symbolic match on last line or full stdout
-    for cand in (tail, out):
-        if len(cand) <= 180 and verify_math_answer(f"\\boxed{{{cand}}}", gold, timeout_seconds=1.2) >= 1.0:
-            return True
-
-    # Handle `Answer: 42`, `x = 42`, `(63, 400)`, or float approximation of exact fraction
-    gold_clean = _clean_latex_math(gold)
-    f_gold = _try_float(gold_clean)
-
-    # Extract trailing token after `:` or `=`
-    for sep in ("=", ":"):
-        if sep in tail:
-            rhs = tail.rsplit(sep, 1)[-1].strip()
-            if rhs and len(rhs) <= 120:
-                if verify_math_answer(f"\\boxed{{{rhs}}}", gold, timeout_seconds=1.0) >= 1.0:
-                    return True
-
-    if f_gold is not None:
-        # Check any number or rational printed on the last two lines
-        search_text = " ".join(lines[-2:])
-        for tok in re.findall(r"[-+]?\d+(?:\.\d+)?(?:/\d+)?", search_text):
-            f_tok = _try_float(tok)
-            if f_tok is not None and math.isclose(f_tok, f_gold, rel_tol=1e-3, abs_tol=1e-5):
-                return True
-
-    # Normalized exact string match inside last line for symbolic/integer answers (len >= 2)
-    if len(gold_clean) >= 2 and gold_clean.lower() in tail.replace(" ", "").lower():
-        return True
-
-    return False
+    # Strip an optional label such as "Final answer:" or "x =". Verify the
+    # entire expression so earlier diagnostics cannot supply the answer.
+    labeled = re.fullmatch(r"[\w ]+?\s*(?:[:=]|\s+is\s+)\s*(.+)", tail, re.IGNORECASE)
+    candidate = labeled.group(1) if labeled else tail
+    return len(candidate) <= 180 and verify_math_answer(
+        f"\\boxed{{{candidate}}}", gold, rel_tol=1e-3, timeout_seconds=1.2
+    ) >= 1.0
 
 
 def _verify_tir_candidate(cand: dict[str, Any]) -> dict[str, Any] | None:

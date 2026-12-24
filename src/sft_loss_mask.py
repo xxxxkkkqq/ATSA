@@ -146,14 +146,25 @@ def encode_assistant_only_episode(
         raise ValueError("explicit Qwen3.5 <think>/<thought> control token forbidden in ATSA SFT")
 
     mask = [False] * seq_len
+    supervised_ranges: list[tuple[int, int]] = []
+    # Skip sensory placeholders within assistant turns and keep spans aligned
+    # with the mask for callers that read supervised_ranges.
     for lo, hi in ranges:
+        start = lo
         for p in range(lo, hi):
-            mask[p] = True
+            if ids[p] in MULTIMODAL_PAD_TOKEN_IDS:
+                if start < p:
+                    supervised_ranges.append((start, p))
+                start = p + 1
+            else:
+                mask[p] = True
+        if start < hi:
+            supervised_ranges.append((start, hi))
 
     return MaskedSFTEpisode(
         input_ids=tuple(ids),
         target_mask=tuple(mask),
-        supervised_ranges=tuple(ranges),
+        supervised_ranges=tuple(supervised_ranges),
         num_assistant_turns=n_asst,
         num_tool_turns=n_tool,
     )

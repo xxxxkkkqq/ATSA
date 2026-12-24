@@ -40,6 +40,7 @@ from src.rlvr_verifiers import (
 )
 
 import math
+import re
 from dataclasses import dataclass
 
 DEFAULT_GSPO_EPS_LOW: float = 3e-4
@@ -68,12 +69,38 @@ def resolve_clip_bounds(
     return lo, hi
 
 
+_SHORT_STUCK_RE = re.compile(r"([^\s\-=*#_`~|])\1{23,}|(..)\2{11,}|(...)\3{8,}|(....)\4{6,}")
+_INCREMENTING_ID_RE = re.compile(r"(?:^|[\s\"'`(/])(#[ \t]*|[A-Za-z_][A-Za-z0-9_.-]*?)(\d{1,5})\b", re.M)
+
+
 def has_repetition_collapse(text: str, *, min_block: int = 24, min_repeats: int = 6) -> bool:
     """Detect degenerate repetitive loops (even when followed by a final `\\boxed{...}` tail)."""
     s = (text or "").strip()
-    if len(s) < min_block * min_repeats:
+    if not s:
         return False
     tail = s[-2048:]
+    if _SHORT_STUCK_RE.search(tail):
+        return True
+    # Detect repeated identical CLI flags or arguments within a local window (e.g. `--include=*.mdc`)
+    long_toks = [tok for tok in tail.split() if len(tok) >= 8 and any(c.isalnum() for c in tok)]
+    if len(long_toks) >= 8:
+        for i in range(0, max(1, len(long_toks) - 7), 4):
+            win = long_toks[i : i + 24]
+            for tok in set(win):
+                if win.count(tok) >= 8:
+                    return True
+    # Detect incrementing number hallucinations (`# 114 # 115 ...`, `sweep3.py ... sweep12.py`)
+    inc_runs: dict[str, tuple[int, int]] = {}
+    for match in _INCREMENTING_ID_RE.finditer(tail):
+        prefix, num_s = match.group(1), match.group(2)
+        val = int(num_s)
+        prev = inc_runs.get(prefix)
+        run_len = (prev[1] + 1) if (prev is not None and val == prev[0] + 1) else 1
+        if run_len >= 8:
+            return True
+        inc_runs[prefix] = (val, run_len)
+    if len(s) < min_block * min_repeats:
+        return False
     # Check strided anchor substrings so loops occurring before a short closing answer are caught
     for block_len in (min_block, min_block * 2, min_block * 4):
         if len(tail) < block_len * min_repeats:
@@ -189,7 +216,9 @@ def score_rl_v3_episode(
             "partial_test_scale and loop_efficiency_bonus must be 0.0"
         )
 
-    if session.cot_leaked or session.ended_on_tool_call:
+    if session.cot_leaked or session.ended_on_tool_call or session.truncated:
+        return 0.0
+    if getattr(session, "had_repetition_collapse", False):
         return 0.0
     if has_explicit_cot_leak(session.final_answer_text, session.final_answer_token_ids):
         return 0.0
@@ -362,6 +391,8 @@ def _turn_surrogate_from_logprobs(
     sapo_tau_pos: float = DEFAULT_SAPO_TAU_POS,
     sapo_tau_neg: float = DEFAULT_SAPO_TAU_NEG,
     roll_lp: torch.Tensor | None = None,
+    sampling_lp: torch.Tensor | None = None,
+    policy_scale: float = 1.0,
     tis_cap: float = DEFAULT_TIS_CAP,
     mis_threshold: float = DEFAULT_MIS_THRESHOLD,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -371,35 +402,41 @@ def _turn_surrogate_from_logprobs(
     tok_weights = turn_weights[turn_ids] / turn_counts[turn_ids]
     delta_tok = (lp_var - old_lp).clamp(-20.0, 20.0)
 
-    # Training-Inference Mismatch (TIM) telemetry & Truncated/Masked Importance Sampling (TIS/MIS)
+    # Compare the two raw model distributions for TIM/MIS. The sampling transform
+    # (temperature, top-k, nucleus) is deliberate and belongs only in the IS ratio.
     if roll_lp is not None:
         raw_tim_diff = roll_lp - old_lp
         kl_rollout_train = float((raw_tim_diff * tok_weights).sum().detach().item())
         abs_tim_diff = float((raw_tim_diff.abs() * tok_weights).sum().detach().item())
         max_tim_diff = float(raw_tim_diff.abs().max().detach().item())
-        log_rho_tim = (old_lp - roll_lp).clamp(-10.0, 10.0)
-        turn_tim_sum = torch.zeros((n_turns,), dtype=torch.float32, device=lp_var.device)
-        turn_tim_sum.scatter_add_(0, turn_ids, log_rho_tim)
-        turn_tim_mean = turn_tim_sum / turn_counts
         if mis_threshold > 0.0:
+            turn_tim_sum = torch.zeros_like(turn_counts)
+            turn_tim_sum.scatter_add_(0, turn_ids, raw_tim_diff.clamp(-10.0, 10.0))
+            turn_tim_mean = turn_tim_sum / turn_counts
             mis_turn_keep = (turn_tim_mean.abs() <= float(mis_threshold)).to(dtype=torch.float32)
             mis_drop_frac = float(((1.0 - mis_turn_keep) * turn_weights).sum().detach().item())
         else:
             mis_turn_keep = torch.ones((n_turns,), dtype=torch.float32, device=lp_var.device)
             mis_drop_frac = 0.0
-        if tis_cap > 0.0:
-            tis_turn = torch.exp(turn_tim_mean).clamp(max=float(tis_cap)) * mis_turn_keep
-            tis_tok = torch.exp(log_rho_tim).clamp(max=float(tis_cap)) * mis_turn_keep[turn_ids]
-        else:
-            tis_turn = mis_turn_keep
-            tis_tok = mis_turn_keep[turn_ids]
     else:
         kl_rollout_train = 0.0
         abs_tim_diff = 0.0
         max_tim_diff = 0.0
         mis_drop_frac = 0.0
-        tis_turn = torch.ones((n_turns,), dtype=torch.float32, device=lp_var.device)
-        tis_tok = torch.ones_like(tok_weights)
+        mis_turn_keep = torch.ones_like(turn_counts)
+
+    # Older rollouts only have raw decode log-probabilities. With truncation,
+    # importance weights can correct mass only on the sampled support.
+    behavior_lp = sampling_lp if sampling_lp is not None else roll_lp
+    tis_turn = mis_turn_keep
+    tis_tok = mis_turn_keep[turn_ids]
+    if behavior_lp is not None and tis_cap > 0.0:
+        log_rho = (old_lp - behavior_lp).clamp(-10.0, 10.0)
+        if loss_mode == "turn_gspo":
+            turn_sum = torch.zeros_like(turn_counts).scatter_add_(0, turn_ids, log_rho)
+            tis_turn = (turn_sum / turn_counts).exp().clamp(max=tis_cap) * mis_turn_keep
+        else:
+            tis_tok = log_rho.exp().clamp(max=tis_cap) * tis_tok
 
     if loss_mode == "sapo":
         adv_tok = turn_advs[turn_ids]
@@ -478,11 +515,17 @@ def _turn_surrogate_from_logprobs(
             f"unsupported RL v3 loss_mode {loss_mode!r}; expected one of {SUPPORTED_RL_LOSS_MODES}"
         )
 
-    # Numerically safe Schulman k3 KL (clamp [-10, 10] prevents exp(20)=4.85e8 gradient explosions)
+    # Numerically safe sampled-action Schulman k3 KL. This is a Monte Carlo
+    # regularizer over rollout actions, while the independent full-categorical
+    # probe in the trainer is used to calibrate the adaptive beta controller.
+    # Clamp [-10, 10] to prevent exp(20)=4.85e8 gradient explosions.
     log_ref = (anc_lp - lp_var).clamp(-10.0, 10.0)
-    kl_tok = torch.exp(log_ref) - log_ref - 1.0
+    kl_tok = torch.expm1(log_ref) - log_ref
     kl_loss = (kl_tok * tok_weights).sum()
     mc_entropy = float(((-lp_var) * tok_weights).sum().detach().item())
+    # The policy gradient sums actions per trajectory. Keep the KL penalty and
+    # all diagnostics in per-token units even when the trajectory scale changes.
+    surr_loss = surr_loss * policy_scale
     total_loss = surr_loss + kl_beta * kl_loss
 
     metrics = {
@@ -520,6 +563,8 @@ def sharded_turn_gspo_kl_loss(
     sapo_tau_pos: float = DEFAULT_SAPO_TAU_POS,
     sapo_tau_neg: float = DEFAULT_SAPO_TAU_NEG,
     rollout_logprobs: torch.Tensor | None = None,
+    sampling_logprobs: torch.Tensor | None = None,
+    policy_scale: float = 1.0,
     tis_cap: float = DEFAULT_TIS_CAP,
     mis_threshold: float = DEFAULT_MIS_THRESHOLD,
     shard_rows: int = CE_SHARD_ROWS,
@@ -559,6 +604,10 @@ def sharded_turn_gspo_kl_loss(
         raise ValueError("targets, old_logprobs, anchor_logprobs, and turn_ids must have shape [N]")
     if rollout_logprobs is not None and rollout_logprobs.shape != (n_rows,):
         raise ValueError("rollout_logprobs must have shape [N] matching targets")
+    if sampling_logprobs is not None and sampling_logprobs.shape != (n_rows,):
+        raise ValueError("sampling_logprobs must have shape [N] matching targets")
+    if not math.isfinite(policy_scale) or policy_scale <= 0:
+        raise ValueError("policy_scale must be finite and positive")
     if turn_advantages.ndim != 1 or turn_advantages.numel() == 0:
         raise ValueError("turn_advantages must be a non-empty 1D tensor [U]")
     n_turns = int(turn_advantages.numel())
@@ -577,6 +626,11 @@ def sharded_turn_gspo_kl_loss(
     roll_lp = (
         rollout_logprobs.detach().to(device=dev, dtype=torch.float32)
         if rollout_logprobs is not None
+        else None
+    )
+    sampling_lp = (
+        sampling_logprobs.detach().to(device=dev, dtype=torch.float32)
+        if sampling_logprobs is not None
         else None
     )
     t_ids = turn_ids.detach().to(device=dev, dtype=torch.long)
@@ -613,6 +667,8 @@ def sharded_turn_gspo_kl_loss(
                 sapo_tau_pos=sapo_tau_pos,
                 sapo_tau_neg=sapo_tau_neg,
                 roll_lp=roll_lp,
+                sampling_lp=sampling_lp,
+                policy_scale=policy_scale,
                 tis_cap=tis_cap,
                 mis_threshold=mis_threshold,
             )
@@ -668,6 +724,8 @@ def sharded_turn_gspo_kl_loss(
                         sapo_tau_pos=sapo_tau_pos,
                         sapo_tau_neg=sapo_tau_neg,
                         roll_lp=roll_lp,
+                        sampling_lp=sampling_lp,
+                        policy_scale=policy_scale,
                         tis_cap=tis_cap,
                         mis_threshold=mis_threshold,
                     )
@@ -739,6 +797,8 @@ def sharded_turn_gspo_kl_loss(
                     sapo_tau_pos=sapo_tau_pos,
                     sapo_tau_neg=sapo_tau_neg,
                     roll_lp=roll_lp,
+                    sampling_lp=sampling_lp,
+                    policy_scale=policy_scale,
                     tis_cap=tis_cap,
                     mis_threshold=mis_threshold,
                 )

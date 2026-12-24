@@ -48,6 +48,13 @@ def _resolve_lean_bin() -> Path:
     home = Path.home()
     elan_toolchains = home / ".elan" / "toolchains"
     if elan_toolchains.is_dir():
+        # Compiled Mathlib modules require the exact Lean toolchain used by Lake.
+        toolchain_file = MATHLIB_DIR / "lean-toolchain"
+        if toolchain_file.is_file():
+            toolchain = toolchain_file.read_text(encoding="utf-8").strip()
+            pinned = elan_toolchains / toolchain.replace("/", "--").replace(":", "---") / "bin" / "lean"
+            if pinned.is_file():
+                return pinned
         for tc in sorted(elan_toolchains.iterdir(), reverse=True):
             cand = tc / "bin" / "lean"
             if cand.is_file():
@@ -103,10 +110,10 @@ RL_V3_OUT_DIR = Path(_value("rl_v3_out_dir", "RL_V3_OUT_DIR", DATA_ROOT / "stage
 SFT_V3_RUN_DIR = Path(_value("sft_v3_run_dir", "SFT_V3_RUN_DIR", DATA_ROOT / "sft-v3-joint-curriculum-fusedval"))
 FINEWEB_124M_DIR = Path(_value("fineweb_124m_dir", "FINEWEB_124M_DIR", DATA_ROOT / "pretrain-124m-fineweb"))
 PRETRAIN_124M_RUNS_DIR = Path(_value("pretrain_124m_runs_dir", "PRETRAIN_124M_RUNS_DIR", DATA_ROOT / "pretrain-124m-runs"))
+MATHLIB_DIR = Path(_value("mathlib_dir", "MATHLIB_DIR", Path.home() / "mathlib_src"))
 LEAN_BIN = _resolve_lean_bin()
 FALLBACK_LEAN_BIN = Path(_value("fallback_lean_bin", "FALLBACK_LEAN_BIN", Path.home() / ".elan/bin/lean"))
 LAKE_BIN = _resolve_lake_bin()
-MATHLIB_DIR = Path(_value("mathlib_dir", "MATHLIB_DIR", Path.home() / "mathlib_src"))
 SHM_TMP_ROOT = _resolve_shm_root()
 SANDBOX_BACKEND = str(_value("sandbox_backend", "SANDBOX_BACKEND", "auto")).strip().lower()
 SANDBOX_MEM_MB = int(_value("sandbox_mem_mb", "SANDBOX_MEM_MB", 3072))

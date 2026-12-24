@@ -270,7 +270,10 @@ def split_ultra_long_messages_on_turn_boundaries(
                     ep_w = encode_assistant_only_episode(
                         tokenizer,
                         cand_window,
-                        tools=eff_tools if anchor_prefix else None,
+                        # Tool definitions are part of the non-supervised
+                        # system context and must survive even when the
+                        # prefix budget cannot retain a system/user anchor.
+                        tools=eff_tools,
                         forbid_explicit_cot=True,
                         max_tokens=max_tok,
                     )

@@ -37,7 +37,7 @@ from src.cpt_streams import (
 from src.omni_checkpoint import CHECKPOINT_SCHEMA
 from src.omni_core import DEFAULT_ADAPTIVE_STOP_EPS, OmniLanguageEngine
 from src.omni_data import _extract_episode_targets
-from src.omni_optimizer import bind_adamw8bit
+from src.omni_optimizer import bind_adamw8bit, resume_config_with_rounding
 from src.omni_triton_kernels import triton_ce_logprobs
 from src.sft_curriculum import (
     SFT_STAGE_DIFFICULTY_TIERS,
@@ -118,6 +118,16 @@ def schedule_microbatch_loops(
     return assigned, cursor + count
 
 
+def _record_checkpoint_validation(checkpoint: Path, metrics: dict[str, Any]) -> None:
+    manifest = checkpoint / "manifest.json"
+    if not manifest.is_file() or manifest.resolve().is_relative_to(runtime.PARENTS_ROOT.resolve()):
+        return
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    metadata["validation_pending_step"] = 0
+    metadata["validation_metrics"] = metrics
+    _atomic_write_json(metadata, manifest)
+
+
 def resolve_training_loop_schedule(
     *,
     adaptive_k: bool,
@@ -140,6 +150,25 @@ def resolve_training_loop_schedule(
         cap = max(1, min(4, int(bptt_loops), int(max_loops)))
         return (1, cap, cap, cap), eps
     return (1, 2, 4, 2), eps
+
+
+def resolve_training_loop_schedules(
+    args: argparse.Namespace,
+) -> tuple[tuple[int, ...], tuple[int, ...], float]:
+    """Use the BPTT depth of each context bucket to cap its adaptive cycle."""
+    short_cycle, eps = resolve_training_loop_schedule(
+        adaptive_k=args.adaptive_k,
+        bptt_loops=args.bptt_loops,
+        max_loops=args.max_loops,
+        early_stop_eps=args.early_stop_eps,
+    )
+    long_cycle, _ = resolve_training_loop_schedule(
+        adaptive_k=args.adaptive_k,
+        bptt_loops=args.bptt_loops_64k,
+        max_loops=args.max_loops,
+        early_stop_eps=eps,
+    )
+    return short_cycle, long_cycle, eps
 
 
 def validation_batch_window(
@@ -624,9 +653,9 @@ class BinarySFTBucketReader:
             lengths, ids_np, mask_np, torch.device("cpu")
         )
         mask_np_shifted = pred_mask.numpy()
-        ids = ids.pin_memory().to(dev, non_blocking=True)
-        pred_mask = pred_mask.pin_memory().to(dev, non_blocking=True)
-        targets = targets.pin_memory().to(dev, non_blocking=True)
+        ids = ids.to(dev)
+        pred_mask = pred_mask.to(dev)
+        targets = targets.to(dev)
         packed = build_packed_metadata(out_lengths, dev)
         schedule = build_sweep2_schedule(packed, pred_mask, target_mask_cpu=mask_np_shifted)
         return ids, packed, schedule, targets
@@ -825,7 +854,7 @@ def evaluate_sft_val_multi_k(
             evidence = engine.encode_source(x_emb, packed)
             del x_emb
             shared_kv_box: list | None = None
-            if int(evidence.shape[0]) <= 262144:
+            if int(evidence.shape[0]) <= 131072:
                 shared_kv_box = [engine._project_archive_no_grad(evidence, packed.positions)]
             beta, pay, r1_m, g1_m, c1_m = engine._run_chunked_sweep1(
                 evidence, packed, idx_m, shared_kv_box=shared_kv_box
@@ -899,13 +928,39 @@ def _sft_resume_config(args: argparse.Namespace) -> dict[str, Any]:
     """Return trajectory-defining args for fail-closed exact resume."""
     excluded = {
         "start_step", "resume_checkpoint", "weights_only_resume", "out_dir",
-        "early_stop_eps", "adaptive_k",
     }
     return {
         key: str(value) if isinstance(value, Path) else value
         for key, value in sorted(vars(args).items())
         if key not in excluded
     }
+
+
+def _sft_resume_config_matches(saved: Any, args: argparse.Namespace) -> bool:
+    if not isinstance(saved, dict):
+        return False
+    current = _sft_resume_config(args)
+    if "adaptive_k" not in saved and "early_stop_eps" not in saved:
+        # Older checkpoints omitted both fields. Their original settings
+        # cannot be recovered from the manifest, so use the caller's flags.
+        current.pop("adaptive_k", None)
+        current.pop("early_stop_eps", None)
+    return saved == current
+
+
+def _load_sft_language_state(
+    engine: OmniLanguageEngine, language_state: dict[str, torch.Tensor], *, exact_resume: bool = False
+) -> tuple[int, list[str]]:
+    # load_state_dict copies into the destination dtype. Promote the BF16
+    # gate parameters first to avoid rounding an FP32 checkpoint on load.
+    promoted_fp32 = engine.promote_precision_gates_fp32()
+    missing, unexpected = engine.load_state_dict(language_state, strict=False)
+    if unexpected:
+        raise RuntimeError(f"Unexpected tensors in init_checkpoint: {unexpected[:8]}")
+    # named_parameters saves the tied embedding only once.
+    if exact_resume and (missing_params := set(missing) - {"core.lm_head.weight"}):
+        raise RuntimeError(f"Missing tensors in SFT resume checkpoint: {sorted(missing_params)[:8]}")
+    return promoted_fp32, missing
 
 
 def save_sft_checkpoint(
@@ -1079,13 +1134,16 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=20261216)
     args = parser.parse_args()
 
-    k_cycle, resolved_eps = resolve_training_loop_schedule(
-        adaptive_k=bool(args.adaptive_k),
-        bptt_loops=int(args.bptt_loops),
-        max_loops=int(args.max_loops),
-        early_stop_eps=args.early_stop_eps,
-    )
-    args.early_stop_eps = resolved_eps
+    if min(args.bptt_loops, args.bptt_loops_64k, args.max_loops) < 1:
+        parser.error("BPTT depths and --max-loops must be positive")
+    if not (
+        args.cpt_replay_ratio >= 0.0
+        and args.anchor_ratio >= 0.0
+        and args.cpt_replay_ratio + args.anchor_ratio <= 1.0
+    ):
+        parser.error("CPT and anchor replay probabilities must be non-negative and sum to at most 1")
+
+    short_cycle, long_cycle, args.early_stop_eps = resolve_training_loop_schedules(args)
 
     if args.start_step > 0 and args.resume_checkpoint is None and not args.weights_only_resume:
         parser.error("exact resume requires --resume-checkpoint; use --weights-only-resume only for an intentional stream reset")
@@ -1137,6 +1195,7 @@ def main() -> None:
     manifest_p = model_ckpt_dir / "manifest.json"
     if not model_path.is_file():
         parser.error(f"Model checkpoint file does not exist: {model_path}")
+    args.bf16_stochastic_round = True
     resume_meta: dict[str, Any] | None = None
     if args.resume_checkpoint is not None:
         resume_manifest = model_ckpt_dir / "manifest.json"
@@ -1146,8 +1205,17 @@ def main() -> None:
         manifest_step = int(resume_meta.get("step", -1))
         if manifest_step != args.start_step:
             parser.error(f"--start-step={args.start_step} does not match resume manifest step={manifest_step}")
-        if resume_meta.get("resume_config") != _sft_resume_config(args):
-            parser.error("SFT exact-resume configuration is missing or changed; use --weights-only-resume only for an intentional reset")
+        if not args.weights_only_resume:
+            saved_config = resume_config_with_rounding(resume_meta.get("resume_config"))
+            args.bf16_stochastic_round = saved_config["bf16_stochastic_round"]
+            if not _sft_resume_config_matches(saved_config, args):
+                parser.error("SFT exact-resume configuration is missing or changed; use --weights-only-resume only for an intentional reset")
+            if "adaptive_k" not in saved_config:
+                print(
+                    "Legacy checkpoint did not record recurrence settings. "
+                    f"Resuming with adaptive_k={args.adaptive_k}, early_stop_eps={args.early_stop_eps}.",
+                    flush=True,
+                )
     if manifest_p.exists():
         m_obj = json.loads(manifest_p.read_text(encoding="utf-8"))
         t_keys = m_obj.get("model", {}).get("tensors", {})
@@ -1167,11 +1235,10 @@ def main() -> None:
             lang_state[k[len("engine.") :]] = v
         elif not k.startswith(("vision.", "audio.", "reader_sweep1.", "reader_sweep2.")):
             lang_state[k] = v
-    missing, unexpected = engine.load_state_dict(lang_state, strict=False)
-    if unexpected:
-        raise RuntimeError(f"Unexpected tensors in init_checkpoint: {unexpected[:8]}")
+    promoted_fp32, missing = _load_sft_language_state(
+        engine, lang_state, exact_resume=resume_meta is not None and not args.weights_only_resume
+    )
     engine.to(device=dev)
-    promoted_fp32 = engine.promote_precision_gates_fp32()
     n_engine_tensors = sum(1 for _ in engine.named_parameters())
     print(
         f"Warm-started {len(lang_state)} tensors into {n_engine_tensors}-tensor loop-specialized engine "
@@ -1213,7 +1280,7 @@ def main() -> None:
         {"params": base_wd_params, "lr": args.lr, "base_lr": args.lr, "weight_decay": 0.01},
     ]
     param_groups = [g for g in raw_groups if g["params"]]
-    optimizer = bind_adamw8bit(AdamW8bit(param_groups, bf16_stochastic_round=False))
+    optimizer = bind_adamw8bit(AdamW8bit(param_groups, bf16_stochastic_round=args.bf16_stochastic_round))
 
     loaded_opt_state = False
     resume_blob: dict[str, Any] | None = None
@@ -1246,6 +1313,8 @@ def main() -> None:
                 raise ValueError("optimizer checkpoint has no optimizer state")
             if int(candidate.get("version", 0)) < 3:
                 raise ValueError("optimizer checkpoint predates the joint difficulty curriculum")
+            if resume_meta is None or candidate.get("config") != resume_meta["resume_config"]:
+                raise ValueError("SFT optimizer and manifest configurations differ")
             required = {"streams", "k_cursor", "python_rng_state", "torch_rng_state", "cuda_rng_states"}
             missing = sorted(required.difference(candidate))
             if missing:
@@ -1355,7 +1424,7 @@ def main() -> None:
         raise ValueError("exact resume was requested but optimizer_latest.pt lacks versioned stream state")
     print(
         f"Schedule ready: budget={step_token_budget:,} tok/step, seq_cycle={seq_cycle}, "
-        f"k_cycle={k_cycle}, early_stop_eps={args.early_stop_eps}, "
+        f"k_cycle={short_cycle}(<=32K)/{long_cycle}(>=64K), early_stop_eps={args.early_stop_eps}, "
         f"bptt={args.bptt_loops}(<=32K)/{args.bptt_loops_64k}(>=64K), "
         f"sft_v3={p_sft:.3f}, cpt_replay={p_cpt:.3f}, papers_anchor={p_anchor:.3f}",
         flush=True,
@@ -1397,6 +1466,8 @@ def main() -> None:
             f"[eval recovered step={pending_validation_step}] {json.dumps(val_metrics)}",
             flush=True,
         )
+        if not args.weights_only_resume:
+            _record_checkpoint_validation(model_ckpt_dir, val_metrics)
 
     prev_step_seq_len = args.seq_len
     t0 = time.time()
@@ -1450,10 +1521,12 @@ def main() -> None:
         prev_step_seq_len = step_seq_len
 
         if step_seq_len >= 65536:
+            k_cycle = long_cycle
             engine.configure_long_context_chunking(True, source_checkpoint_group=9)
             engine.sweep2_bptt_loops = int(args.bptt_loops_64k)
             engine.sweep2_unckpt_last_substeps = 0
         else:
+            k_cycle = short_cycle
             engine.configure_long_context_chunking(True, source_checkpoint_group=6)
             engine.sweep2_bptt_loops = int(args.bptt_loops)
             engine.sweep2_unckpt_last_substeps = 0
@@ -1651,12 +1724,7 @@ def main() -> None:
             val_metrics["val_true_context_tokens_seen"] = sum(int(sum(batch[2])) for batch in eval_batches)
             val_metrics["val_packed_tokens_seen"] = sum(int(batch[0].numel()) for batch in eval_batches)
             print(f"[eval step={step}] {json.dumps(val_metrics)}", flush=True)
-            ckpt_manifest_p = args.out_dir / f"step-{step:06d}" / "manifest.json"
-            if ckpt_manifest_p.is_file():
-                done_meta = json.loads(ckpt_manifest_p.read_text(encoding="utf-8"))
-                done_meta["validation_pending_step"] = 0
-                done_meta["validation_metrics"] = val_metrics
-                _atomic_write_json(done_meta, ckpt_manifest_p)
+            _record_checkpoint_validation(args.out_dir / f"step-{step:06d}", val_metrics)
             gc.collect()
             torch.cuda.empty_cache()
 

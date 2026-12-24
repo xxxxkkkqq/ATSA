@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import random
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn.functional as F
@@ -51,11 +52,11 @@ from src.rl_v3.tasks import (
 )
 from src.rlvr_core import HostWARPAnchorBuffer
 from stages.stage4_rl.train_unified_rl import (
+    VerifiedTrajectoryReplayBuffer,
     _export_414_safetensors,
-    _policy_loss_for_group,
     _prune_old_step_checkpoints,
-    _run_optimizer_update,
     _run_wave_ppo_updates,
+    _sample_intact_prompts,
 )
 from tools.run_post_sft_v3_pipeline import build_stage4_rl_v3_command, verify_checkpoint_safetensors
 
@@ -63,7 +64,96 @@ from tools.run_post_sft_v3_pipeline import build_stage4_rl_v3_command, verify_ch
 SFT_V3_PARENT = Path("/data/turing-language-lab/omni-modal/parents/sft-v3-vark-7500")
 
 
+@torch.no_grad()
+def _set_mock_rollout_logprobs(engine, episodes):
+    """Generate aligned old-policy scores so MIS keeps the mock trajectories."""
+    for ep in episodes:
+        ids = torch.tensor(ep["input_ids"])
+        mask = torch.tensor(ep["target_mask"][1:])
+        hidden = engine.forward_packed(None, None, input_ids=ids[:-1])[mask]
+        logits = F.linear(hidden, engine.core.embed_tokens.weight)
+        ep["behavior_logprobs"] = (-F.cross_entropy(logits, ids[1:][mask], reduction="none")).tolist()
+
+
 class TestRLv3Modular(unittest.TestCase):
+    def test_direct_prompt_is_chosen_per_group_and_respects_tool_only_tracks(self) -> None:
+        originals = [
+            {"verifier_type": "math", "prompt": "2+2?"},
+            {
+                "verifier_type": "lean4", "prompt": "Output ONLY the tactic proof block replacing `sorry`.",
+                "statement": "theorem one_eq_one : 1 = 1 := by sorry",
+            },
+            {"rl_track": "swe_workspace", "prompt": "Fix the bug"},
+            {"rl_track": "agentic_ood_harness", "prompt": "Submit a result"},
+        ]
+        sampler = Mock()
+        sampler.next_task.side_effect = originals
+        tokenizer = Mock()
+        tokenizer.encode.side_effect = lambda text, **kwargs: list(text.encode())
+        tasks, prompts, skipped = _sample_intact_prompts(
+            sampler, tokenizer, 4, 4096, rng=random.Random(7), direct_answer_prob=1.0,
+        )
+        self.assertEqual(skipped, 0)
+        self.assertEqual([t["direct_answer"] for t in tasks], [True, True, False, False])
+        self.assertTrue(all("direct_answer" not in t for t in originals))
+        for i, prompt in enumerate(prompts):
+            role = "user" if i < 2 else "system"
+            self.assertTrue(bytes(prompt).decode().startswith(f"<|im_start|>{role}\n"))
+        self.assertNotIn(b"ONLY the tactic", bytes(prompts[1]))
+        self.assertIn(b"completed declaration", bytes(prompts[1]))
+
+    def test_unresolved_proof_is_skipped_before_rollout(self) -> None:
+        invalid = {"verifier_type": "lean4", "prompt": "def helper : Nat := 1"}
+        valid = {"verifier_type": "lean4", "prompt": "theorem example_goal : 1 = 1 := by sorry"}
+        sampler = Mock()
+        sampler.next_task.side_effect = [invalid, valid]
+        tokenizer = Mock()
+        tokenizer.encode.side_effect = lambda text, **kwargs: list(text.encode())
+        tasks, _, skipped = _sample_intact_prompts(
+            sampler, tokenizer, 1, 4096, rng=random.Random(7), direct_answer_prob=1.0,
+        )
+        self.assertEqual(skipped, 1)
+        self.assertEqual(tasks[0]["prompt"], valid["prompt"])
+        sampler.record_outcome.assert_not_called()
+
+    def test_lean_tool_and_reward_bind_the_same_legacy_goal(self) -> None:
+        from src.rlvr_verifiers import DEFAULT_LEAN_BIN, FALLBACK_LEAN_BIN, score_verifiable_task
+
+        if not (DEFAULT_LEAN_BIN.is_file() or FALLBACK_LEAN_BIN.is_file()):
+            self.skipTest("Lean 4 not installed")
+        helper = "import Init\ndef double (n : Nat) : Nat := n + n\n"
+        target = "theorem double_eq (n : Nat) : double n = n + n := by "
+        prompt = f"Prove:\n```lean4\n{helper}{target}sorry\n```"
+        task = {
+            "verifier_type": "lean4_v4331", "prompt": prompt,
+            "verifier_payload": {"required_header": "double", "statement": prompt},
+        }
+        for answer, expected in (
+            (helper + target + "rfl", True),
+            (helper, False),
+            (helper + target + "sorry", False),
+            (helper + target + "exact 0", False),
+            (helper + "theorem double_eq : True := by trivial", False),
+        ):
+            with self.subTest(answer=answer):
+                self.assertEqual(inspect_lean4_proof_diagnostics(answer, task)[0], expected)
+                self.assertEqual(score_verifiable_task(task, answer), float(expected))
+
+    def test_truncated_turn_cannot_trigger_a_tool_or_score_a_correct_prefix(self) -> None:
+        task = {"verifier_type": "math", "prompt": "2+2?", "ground_truth": "4"}
+        tool_call = '<tool_call>{"name":"run_python","arguments":{"code":"print(4)"}}</tool_call>'
+        for direct, truncated in [(True, False), (False, True)]:
+            session = EpisodeEnvSession({**task, "direct_answer": direct}, Mock())
+            with patch.object(session, "_execute_chatml_tool") as execute:
+                result = session.step_turn(tool_call, [7], is_final_allowed_turn=False, truncated=truncated)
+                self.assertTrue(result.done)
+                self.assertTrue(session.ended_on_tool_call)
+                execute.assert_not_called()
+        for truncated in (True, False):
+            session = EpisodeEnvSession(task, Mock())
+            session.step_turn(r"\boxed{4}", [7], is_final_allowed_turn=False, truncated=truncated)
+            self.assertEqual(score_rl_v3_episode(task, session), 0.0 if truncated else 1.0)
+
     def test_stratified_sampler_balances_6_tracks_competence_ema_and_resume(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -116,11 +206,12 @@ class TestRLv3Modular(unittest.TestCase):
             self.assertTrue(all(t.get("verifier_type") != "docker_swe_test" for t in sampler.tasks))
             self.assertEqual(set(sampler.active_track_weights.keys()), set(RL_V3_TRACKS))
 
-            # Competence-edge EMA: saturated tier (p -> 0.99) gets lower weight than frontier tier (p ~ 0.5)
+            # Uniform outcomes decay toward the exploration floor.
             for _ in range(40):
                 sampler.record_outcome({"rl_track": "math_tir", "difficulty_tier": 1}, [1.0, 1.0, 1.0, 1.0])
             w_sat = sampler._tier_competence_weight("math_tir", 1)
             w_front = sampler._tier_competence_weight("math_tir", 2)
+            self.assertEqual(w_sat, sampler.min_tier_weight)
             self.assertLess(w_sat, w_front)
 
             # Exact JSON state_dict roundtrip
@@ -131,8 +222,41 @@ class TestRLv3Modular(unittest.TestCase):
                 root, tiers=(1, 2), agentic_tasks_path=ag_path, parametric_math_prob=0.25, seed=999
             )
             sampler2.load_state_dict(json.loads(state_json))
+            self.assertEqual(sampler2.scaled_variance_ema, sampler.scaled_variance_ema)
             seq_b = [sampler2.next_task()["task_id"] for _ in range(15)]
             self.assertEqual(seq_a, seq_b)
+
+            # A legacy pass rate cannot recover variance within each prompt.
+            legacy = json.loads(state_json)
+            legacy.pop("scaled_variance_ema")
+            sampler2.load_state_dict(legacy)
+            self.assertEqual(sampler2.pass_rate_ema, legacy["pass_rate_ema"])
+            self.assertEqual(set(sampler2.scaled_variance_ema.values()), {1.0})
+            self.assertEqual(sampler2.state_dict()["buckets"], legacy["buckets"])
+
+    def test_stratified_sampler_distinguishes_within_prompt_variance_from_difficulty_spread(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rows = [
+                {"verifier_type": "math", "difficulty_tier": 1, "prompt": "easy"},
+                {"verifier_type": "math", "difficulty_tier": 1, "prompt": "hard"},
+                {"verifier_type": "math", "difficulty_tier": 2, "prompt": "mixed"},
+            ]
+            (root / "rl_tier1_competition_entry.jsonl").write_text(
+                "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+            )
+            sampler = StratifiedCompetenceRLSampler(root, agentic_tasks_path=None, ema_alpha=0.5)
+            easy, hard, mixed = sampler.tasks
+            sampler.record_outcome(easy, [1.0] * 6)
+            sampler.record_outcome(hard, [0.0] * 6)
+            # Same overall success count as tier 1, all from mixed groups.
+            for _ in range(2):
+                sampler.record_outcome(mixed, [1.0] * 3 + [0.0] * 3)
+            self.assertAlmostEqual(sampler._tier_competence_weight("math_tir", 1), 0.25)
+            # Four times the sample variance is 4*3*3/(6*5) = 1.2.
+            self.assertAlmostEqual(sampler._tier_competence_weight("math_tir", 2), 1.15)
+            sampler.record_outcome(mixed, [1.0])
+            self.assertEqual(sampler.track_summary()["scaled_variance_ema"]["math_tir:tier2"], 1.15)
 
     def test_swe_workspace_bug_seeding_stateful_edit_and_score_reward(self) -> None:
         clean_ref = (
@@ -193,7 +317,6 @@ class TestRLv3Modular(unittest.TestCase):
             # 3. Run public smoke tests on buggy version -> catches error without touching held-out tests
             o_fail = sess.step_turn('<tool_call>{"name": "run_tests", "arguments": {}}</tool_call>', [4], is_final_allowed_turn=False)
             self.assertTrue(o_fail.had_error)
-            self.assertEqual(o_fail.turn_potential, 0.0)
 
             # 4. Patch solution.py via edit_file
             o_edit = sess.step_turn(
@@ -207,7 +330,6 @@ class TestRLv3Modular(unittest.TestCase):
             # 5. Verify public smoke tests now pass (zero intermediate process potential)
             o_pass = sess.step_turn('<tool_call>{"name": "run_tests", "arguments": {}}</tool_call>', [6], is_final_allowed_turn=False)
             self.assertFalse(o_pass.had_error)
-            self.assertEqual(o_pass.turn_potential, 0.0)
 
             # 6. Final answer cleanly summarizes fix (solution.py is already repaired!)
             o_fin = sess.step_turn("Fixed the off-by-one boundary condition (`x > 0`) in `solution.py`.", [7], is_final_allowed_turn=True)
@@ -587,7 +709,6 @@ class TestRLv3Modular(unittest.TestCase):
             # Perturb live policy slightly so WARP anchor != live policy -> KL > 0
             with torch.no_grad():
                 engine.proj.weight.add_(0.15)
-            metrics: dict[str, float] = {}
             with (
                 patch("stages.stage4_rl.train_unified_rl.build_packed_metadata", return_value=object()),
                 patch(
@@ -595,12 +716,10 @@ class TestRLv3Modular(unittest.TestCase):
                     side_effect=lambda packed, pm: type("Sched", (), {"loss_subindices": torch.nonzero(pm, as_tuple=False).squeeze(-1)})(),
                 ),
             ):
-                pg_loss, n_toks, _, did_upd = _run_optimizer_update(
+                pg_loss, n_toks, _, did_upd, metrics = _run_wave_ppo_updates(
                     engine,
                     opt,
-                    group,
-                    ep_advs,
-                    has_signal=True,
+                    [(group, ep_advs, turn_advs)],
                     sft_replay=None,
                     sft_replay_weight=0.0,
                     cpt_replay=None,
@@ -609,19 +728,56 @@ class TestRLv3Modular(unittest.TestCase):
                     clip_low=0.20,
                     clip_high=0.28,
                     dev=torch.device("cpu"),
-                    turn_advantages=turn_advs,
                     warp_anchor=warp,
                     loss_mode="turn_gspo",
+                    dual_clip_c=3.0,
                     kl_beta=0.05,
-                    metrics_out=metrics,
+                    kl_target=0.01,
+                    ppo_epochs=1,
+                    grad_clip_norm=1.0,
+                    use_packed_old_logprobs=False,
                 )
             self.assertTrue(did_upd)
             self.assertEqual(n_toks, 3.0)
-            self.assertTrue(torch.isfinite(pg_loss))
+            self.assertTrue(torch.isfinite(torch.tensor(pg_loss)))
             self.assertGreater(metrics["kl_div"], 0.0)
         finally:
             warp.close()
             res.close()
+
+    def test_sampling_logprobs_and_entropy_follow_normalized_draw_distribution(self) -> None:
+        policy = torch.tensor([[0.1, 0.3, 0.2, 0.4]])
+        # At T=0.5, the top two have 25/29 mass after top-3 versus 25/30 before it.
+        filtered = torch.tensor([[0.0, 0.36, 0.0, 0.64]])
+        for temperature, top_k, top_p, expected in (
+            (1.0, 0, 1.0, policy),
+            (0.5, 2, 1.0, filtered),
+            (0.5, 3, 0.84, filtered),
+        ):
+            with self.subTest(temperature=temperature, top_k=top_k, top_p=top_p):
+                ids, raw_lp, entropy, sample_lp = sample_tokens_with_logprobs(
+                    policy.log(), temperature=temperature, top_k=top_k, top_p=top_p,
+                    return_entropy=True, return_sampling_logprobs=True,
+                )
+                torch.testing.assert_close(raw_lp, policy[0, ids].log())
+                torch.testing.assert_close(sample_lp, expected[0, ids].log())
+                torch.testing.assert_close(entropy, torch.special.entr(expected).sum(dim=1))
+                if top_k == 0:
+                    self.assertTrue(torch.equal(raw_lp, sample_lp))
+
+    def test_oversized_prompt_rejected_before_any_session_or_cache(self) -> None:
+        with (
+            patch("src.rl_v3.rollout.EpisodeEnvSession") as session,
+            patch("src.rl_v3.rollout.EngineDecodeCache") as cache,
+            self.assertRaisesRegex(ValueError, "prompt"),
+        ):
+            rollout_multiplexed_wave(
+                None, None, [{}, {}], None, prompt_ids=[[1, 2], [1, 2, 3, 4, 5]],
+                group_size=2, max_turns=1, max_turn_tokens=4, max_episode_tokens=8,
+                temperature=1.0, top_p=1.0, eos_ids=frozenset(), dev=torch.device("cpu"),
+            )
+        session.assert_not_called()
+        cache.assert_not_called()
 
     def test_fast_topk_sampling_adaptive_kl_repetition_guard_and_pruning(self) -> None:
         torch.manual_seed(17)
@@ -1039,10 +1195,11 @@ class TestRLv3FrontierUpgrades(unittest.TestCase):
     def test_tim_tis_mis_guard_and_safe_kl_clamp(self) -> None:
         from src.rl_v3.objectives import _turn_surrogate_from_logprobs
 
-        # Turn 0 has tiny TIM drift (kept, TIS ~ 1.0); Turn 1 has huge TIM drift (masked by MIS!)
+        # Raw policy drift only affects turn 1. Sampling transforms only affect turn 0.
         lp_var = torch.tensor([-1.0, -1.0, -1.0, -1.0], dtype=torch.float32, requires_grad=True)
         old_lp = torch.tensor([-1.0, -1.0, -1.0, -1.0], dtype=torch.float32)
         roll_lp = torch.tensor([-1.02, -1.02, -3.5, -3.5], dtype=torch.float32)  # Turn 1 drift = +2.5 > 0.5
+        sampling_lp = torch.tensor([-1.6, -2.2, -1.0, -1.0])
         loss, m = _turn_surrogate_from_logprobs(
             lp_var,
             old_lp,
@@ -1056,6 +1213,7 @@ class TestRLv3FrontierUpgrades(unittest.TestCase):
             dual_clip_c=3.0,
             kl_beta=0.0,
             roll_lp=roll_lp,
+            sampling_lp=sampling_lp,
             tis_cap=2.0,
             mis_threshold=0.5,
         )
@@ -1064,10 +1222,10 @@ class TestRLv3FrontierUpgrades(unittest.TestCase):
         self.assertAlmostEqual(m["mis_drop_frac"], 0.5, places=6)
         self.assertLess(m["kl_rollout_train"], 0.0)
         self.assertGreater(m["abs_tim_diff"], 1.0)
-        # Turn 0 receives gradient; Turn 1 is cleanly zeroed by MIS!
-        self.assertNotEqual(float(lp_var.grad[0].item()), 0.0)
-        self.assertEqual(float(lp_var.grad[2].item()), 0.0)
-        self.assertEqual(float(lp_var.grad[3].item()), 0.0)
+        # SAPO at ratio 1 has unit slope. TIS uses p_old/q, capped at 2; raw MIS masks turn 1.
+        expected_grad = -0.25 * (old_lp - sampling_lp).exp().clamp(max=2.0)
+        expected_grad[2:] = 0.0
+        torch.testing.assert_close(lp_var.grad, expected_grad)
 
         # Safe KL clamp prevents NaN/Inf even on extreme anc_lp - lp_var = +30.0
         lp_ext = torch.tensor([-31.0, -1.0], dtype=torch.float32, requires_grad=True)
@@ -1092,6 +1250,17 @@ class TestRLv3FrontierUpgrades(unittest.TestCase):
         self.assertGreater(kl_m["kl_div"], 0.0)
         # When lp_ext[1] > anc_ext[1], KL pushes lp_ext[1] down (positive loss gradient)
         self.assertGreater(float(lp_ext.grad[1].item()), 0.0)
+
+        # A tiny nonzero KL disappears in float32 if exp(x) is rounded before subtracting 1.
+        live = torch.tensor([-1.0])
+        anchor = live + 1e-4
+        _, near = _turn_surrogate_from_logprobs(
+            live, live, anchor, torch.zeros(1, dtype=torch.long), torch.zeros(1), torch.ones(1),
+            loss_mode="sapo", eps_low=0.2, eps_high=0.28, dual_clip_c=3.0, kl_beta=0.05,
+        )
+        delta = (anchor - live).double()
+        expected = (delta.exp() - 1.0 - delta).item()
+        self.assertAlmostEqual(near["kl_div"], expected, delta=1e-11)
 
     def test_oversized_group_microbatch_splitting_exact_grad_equivalence_and_hmr_replay(self) -> None:
         from contextlib import contextmanager
@@ -1141,28 +1310,24 @@ class TestRLv3FrontierUpgrades(unittest.TestCase):
                 "input_ids": [1, 2, 3, 4, 5, 6],
                 "target_mask": [False, False, True, True, True, True],
                 "turn_token_counts": [2, 2],
-                "behavior_logprobs": [-2.0, -2.1, -1.9, -2.2],
                 "has_rollout_logprobs": True,
             },
             {
                 "input_ids": [1, 2, 7, 8, 9, 10, 11, 12, 13, 14],
                 "target_mask": [False, False, True, True, True, True, True, True, True, True],
                 "turn_token_counts": [8],
-                "behavior_logprobs": [-2.0] * 8,
                 "has_rollout_logprobs": True,
             },
             {
                 "input_ids": [1, 2, 3, 4, 5],
                 "target_mask": [False, False, True, True, True],
                 "turn_token_counts": [3],
-                "behavior_logprobs": [-2.0, -2.0, -2.0],
                 "has_rollout_logprobs": True,
             },
             {
                 "input_ids": [1, 2, 6, 7, 8, 9, 10],
                 "target_mask": [False, False, True, True, True, True, True],
                 "turn_token_counts": [5],
-                "behavior_logprobs": [-2.0] * 5,
                 "has_rollout_logprobs": True,
             },
         ]
@@ -1173,6 +1338,7 @@ class TestRLv3FrontierUpgrades(unittest.TestCase):
         eng_unsplit = MockHMREngine()
         eng_split = MockHMREngine()
         eng_split.load_state_dict(eng_unsplit.state_dict())
+        _set_mock_rollout_logprobs(eng_unsplit, eps)
 
         opt_unsplit = torch.optim.SGD([p for p in eng_unsplit.parameters() if p.requires_grad], lr=0.1)
         opt_split = torch.optim.SGD([p for p in eng_split.parameters() if p.requires_grad], lr=0.1)
@@ -1241,6 +1407,8 @@ class TestRLv3FrontierUpgrades(unittest.TestCase):
             )
 
         self.assertTrue(upd_u and upd_s)
+        self.assertGreater(m_u["grad_norm"], 0.0)
+        self.assertEqual(m_u["mis_drop_frac"], 0.0)
         self.assertEqual(toks_u, toks_s)
         self.assertGreater(m_s["microbatches"], 1.0)
         self.assertAlmostEqual(loss_u, loss_s, places=5)
@@ -1362,14 +1530,28 @@ class TestRLv3FrontierUpgrades(unittest.TestCase):
             ep = grouped[0][0]
             self.assertEqual(ep["reward"], 1.0)
             self.assertTrue(ep["has_rollout_logprobs"])
-            self.assertGreater(ep["rollout_entropy"], 0.0)
+            # Top-p retains a single token in each turn, even though the raw policy is stochastic.
+            self.assertEqual(ep["rollout_entropy"], 0.0)
+            self.assertEqual(ep["sampling_logprobs"], [0.0, 0.0])
             self.assertFalse(ep["truncated"])
+            self.assertFalse(ep["ended_on_tool_call"])
+            self.assertEqual(ep["protocol_errors"], 0)
             # Exact TITO sequence: prompt [20, 21] + turn1 [11] + obs [20, 21] + turn2 [12]
             self.assertEqual(ep["input_ids"], [20, 21, 11, 20, 21, 12])
             # Strict action-only mask: True ONLY on assistant tokens 11 and 12!
             self.assertEqual(ep["target_mask"], [False, False, True, False, False, True])
             self.assertEqual(len(ep["behavior_logprobs"]), 2)
             self.assertTrue(all(lp < 0.0 for lp in ep["behavior_logprobs"]))
+            with (
+                patch("src.rl_v3.rollout.EngineDecodeCache", MultiTurnCache),
+                patch.object(EpisodeEnvSession, "step_turn", side_effect=RuntimeError("worker failed")),
+                self.assertRaisesRegex(RuntimeError, "worker failed"),
+            ):
+                rollout_multiplexed_wave(
+                    TinyEngine(), NonRoundtripTok(), [task], res,
+                    group_size=2, max_turns=1, max_turn_tokens=1, max_episode_tokens=64,
+                    temperature=1.0, top_p=1.0, eos_ids=frozenset({11}), dev=torch.device("cpu"),
+                )
         finally:
             res.close()
 
@@ -1525,10 +1707,10 @@ class TestRLv3FrontierUpgrades(unittest.TestCase):
                 "input_ids": [1, 2, 3, 4, 5],
                 "target_mask": [False, False, True, True, True],
                 "turn_token_counts": [3],
-                "behavior_logprobs": [-2.0, -2.0, -2.0],
                 "has_rollout_logprobs": True,
             }
         ]
+        _set_mock_rollout_logprobs(eng, eps)
         with (
             patch("stages.stage4_rl.train_unified_rl.build_packed_metadata", return_value=object()),
             patch(
@@ -1624,6 +1806,353 @@ class TestRLv3FrontierUpgrades(unittest.TestCase):
         self.assertEqual(param_to_group[id(eng.core.controller.loop_query_embed)][0], "loop_memory")
         self.assertEqual(param_to_group[id(eng.memory.mem_gain)][0], "loop_memory")
         self.assertGreater(stats["frozen_tensors"], 0)
+
+    def test_swe_workspace_tool_edge_cases_never_raise(self) -> None:
+        res = SharedRLToolResources(max_workers=1, knowledge_db_path=None)
+        task = {
+            "task_id": "swe_edge",
+            "rl_track": "swe_workspace",
+            "verifier_type": "code_test",
+            "prompt": "Fix solution.py",
+            "reference_solution": "def f(x):\n    return x + 1\n",
+            "verifier_payload": {"test_code": "assert f(1) == 2\nassert f(2) == 3\n"},
+        }
+        sess = EpisodeEnvSession(task=task, resources=res)
+        try:
+            # 1. `list_files` called on a file (`smoke_check.py`) must return clean observation, not NotADirectoryError
+            o_file = sess.step_turn(
+                '<tool_call>{"name": "list_files", "arguments": {"path": "smoke_check.py"}}</tool_call>',
+                [1],
+                is_final_allowed_turn=False,
+            )
+            self.assertTrue(o_file.had_error)
+            self.assertIn("NotADirectoryError", o_file.observation_text)
+
+            # 2. `read_file` with non-integer line numbers must not raise ValueError
+            o_read = sess.step_turn(
+                '<tool_call>{"name": "read_file", "arguments": {"path": "solution.py", "start_line": "first", "end_line": "last"}}</tool_call>',
+                [2],
+                is_final_allowed_turn=False,
+            )
+            self.assertFalse(o_read.had_error)
+            self.assertIn("File `solution.py`", o_read.observation_text)
+
+            # 3. `edit_file` targeting a directory (`.`) must return IsADirectoryError cleanly
+            o_dir = sess.step_turn(
+                '<tool_call>{"name": "edit_file", "arguments": {"path": ".", "content": "x = 1"}}</tool_call>',
+                [3],
+                is_final_allowed_turn=False,
+            )
+            self.assertTrue(o_dir.had_error)
+            self.assertIn("IsADirectoryError", o_dir.observation_text)
+        finally:
+            sess.close()
+            res.close()
+
+
+class TestRLv3DemoBoundaryAndReplayFixes(unittest.TestCase):
+    """Unit tests covering English demo failure-mode fixes, replay streams, and rollout guards."""
+
+    def test_verified_trajectory_replay_buffer_strict_admission_and_boundary_isolation(self) -> None:
+        vbuf = VerifiedTrajectoryReplayBuffer(capacity=4, max_episode_tokens=512)
+        bad_trunc = {
+            "reward": 1.0,
+            "truncated": True,
+            "cot_leaked": False,
+            "ended_on_tool_call": False,
+            "protocol_errors": 0,
+            "tool_calls": 1,
+            "input_ids": [10, 11, 12, 13],
+            "target_mask": [False, False, True, True],
+        }
+        self.assertFalse(vbuf.consider_group({"task_id": "t1"}, [bad_trunc]))
+        good_1 = {
+            **bad_trunc,
+            "truncated": False,
+            "input_ids": [10, 11, 21, 22, 23],
+            "target_mask": [False, False, True, True, True],
+        }
+        good_2 = {
+            **bad_trunc,
+            "truncated": False,
+            "tool_calls": 2,
+            "input_ids": [30, 31, 41, 42, 32, 43],
+            "target_mask": [False, False, True, True, False, True],
+        }
+        self.assertTrue(vbuf.consider_group({"task_id": "t1", "prompt_style": 1}, [good_1]))
+        self.assertTrue(vbuf.consider_group({"task_id": "t2", "prompt_style": 2}, [good_2]))
+        self.assertEqual(len(vbuf), 2)
+
+        vbuf_restored = VerifiedTrajectoryReplayBuffer(capacity=4, max_episode_tokens=512)
+        vbuf_restored.load_state_dict(vbuf.state_dict())
+        self.assertEqual(len(vbuf_restored), 2)
+
+        with (
+            patch("stages.stage4_rl.train_unified_rl.build_packed_metadata", return_value=object()),
+            patch(
+                "stages.stage4_rl.train_unified_rl.build_sweep2_schedule",
+                side_effect=lambda packed, pm, **kw: type(
+                    "Sched", (), {"loss_subindices": torch.nonzero(pm, as_tuple=False).squeeze(-1)}
+                )(),
+            ),
+        ):
+            batch = vbuf_restored.sample_batch(random.Random(3), torch.device("cpu"), seq_len=128)
+        self.assertIsNotNone(batch)
+        assert batch is not None
+        _inp, _packed, _sched, tgt = batch
+        self.assertTrue(set(tgt.tolist()).issubset({21, 22, 23, 41, 42, 43}))
+        self.assertNotIn(10, tgt.tolist())
+        self.assertNotIn(30, tgt.tolist())
+
+    def test_sft_replay_targeted_mix_backward_compatible_state_and_control_dialogues(self) -> None:
+        from transformers import AutoTokenizer
+        from src import runtime_config as runtime
+        from src.cpt_streams import SFTv3ReplayStream
+        from src.rl_v3.control_examples import control_messages
+        from src.rl_v3.short_dialogues import ShortDialogues
+        from src.sft_loss_mask import encode_assistant_only_episode
+
+        tok = AutoTokenizer.from_pretrained(str(runtime.DONOR_DIR), trust_remote_code=True, local_files_only=True)
+        for seed in range(12):
+            msgs = control_messages(seed)
+            ep = encode_assistant_only_episode(tok, msgs)
+            self.assertGreater(sum(ep.target_mask), 0)
+
+        nl = chr(10)
+        topics = ("gravity", "photosynthesis", "thermodynamics", "magnetism", "tectonics", "catalysis")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            recs = [
+                {
+                    "source_dataset": "dolci-instruct-sft-opus5.5",
+                    "messages": [
+                        {"role": "user", "content": f"How does {tp} work in nature?"},
+                        {"role": "assistant", "content": f"In nature, {tp} operates through fundamental physical principles."},
+                    ],
+                }
+                for tp in topics
+            ]
+            (tmp / "train_b_2k.jsonl").write_text(
+                nl.join(json.dumps(r) for r in recs) + nl, encoding="utf-8"
+            )
+            sd = ShortDialogues(tmp, tok)
+            self.assertEqual(len(sd._pairs), 6)
+            d_msgs = next(sd.messages(s) for s in range(20) if len(sd.messages(s)) >= 4)
+            asst_losses = [m.get("loss", True) for m in d_msgs if m["role"] == "assistant"]
+            self.assertTrue(asst_losses[-1])
+            self.assertTrue(all(not x for x in asst_losses[:-1]))
+
+            stream = SFTv3ReplayStream(tmp, runtime.DONOR_DIR, seed=11, enable_targeted_mix=True)
+            st = stream.state_dict()
+            self.assertEqual(set(st.keys()), {"inventory", "seed", "rng_state"})
+            stream2 = SFTv3ReplayStream(tmp, runtime.DONOR_DIR, seed=11, enable_targeted_mix=True)
+            stream2.load_state_dict(st)
+            with (
+                patch("src.cpt_streams.build_packed_metadata", return_value=object()),
+                patch(
+                    "src.cpt_streams.build_sweep2_schedule",
+                    side_effect=lambda packed, pm, **kw: type(
+                        "Sched", (), {"loss_subindices": torch.nonzero(pm, as_tuple=False).squeeze(-1)}
+                    )(),
+                ),
+            ):
+                _inp, _pk, sched, tgt = stream2.next_batch(torch.device("cpu"), seq_len=1024)
+            self.assertGreater(tgt.numel(), 0)
+            self.assertEqual(sched.loss_subindices.numel(), tgt.numel())
+
+    def test_tool_call_close_stop_token_and_single_im_end_closure(self) -> None:
+        from transformers import AutoTokenizer
+        from src import runtime_config as runtime
+
+        nl = chr(10)
+        tok = AutoTokenizer.from_pretrained(str(runtime.DONOR_DIR), trust_remote_code=True, local_files_only=True)
+        im_end_id = int(tok.convert_tokens_to_ids("<|im_end|>"))
+        tool_close_id = int(tok.convert_tokens_to_ids("</tool_call>"))
+        call_ids = list(
+            tok.encode(
+                '<tool_call>{"name": "run_python", "arguments": {"code": "print(6*7)"}}',
+                add_special_tokens=False,
+            )
+        )
+        turn0_seq = [*call_ids, tool_close_id, 999, 998]
+        turn1_seq = [*list(tok.encode("The answer is 42.", add_special_tokens=False)), im_end_id]
+
+        class ScriptedCache:
+            def __init__(self, engine: object, **_kwargs: object) -> None:
+                self.engine = engine
+                self.device = torch.device("cpu")
+                self.turn = 0
+                self.step_i = 0
+                self.lens: list[int] = []
+
+            def _logit_for(self, tok_id: int, bsz: int) -> torch.Tensor:
+                out = torch.full((bsz, 248320), -50.0)
+                out[:, tok_id] = 50.0
+                return out
+
+            def prefill_grouped(self, prompts: list[list[int]], group_size: int) -> torch.Tensor:
+                self.lens = [len(prompts[0])] * group_size
+                return self._logit_for(turn0_seq[0], group_size)
+
+            def step(self, token_ids: torch.Tensor) -> torch.Tensor:
+                self.step_i += 1
+                seq = turn0_seq if self.turn == 0 else turn1_seq
+                nxt = seq[min(self.step_i, len(seq) - 1)]
+                self.lens = [l + 1 for l in self.lens]
+                return self._logit_for(nxt, int(token_ids.numel()))
+
+            def get_mean_loops(self) -> list[float]:
+                return [2.0 for _ in self.lens]
+
+            def snapshot_slot(self, slot: int) -> object:
+                return type("S", (), {"src_len": self.lens[slot]})()
+
+            def restore_snapshots(self, snaps: list[object]) -> None:
+                self.lens = [s.src_len for s in snaps]
+
+            def append_tokens(self, chunks: list[list[int]]) -> torch.Tensor:
+                self.lens = [l + len(c) for l, c in zip(self.lens, chunks)]
+                self.turn = 1
+                self.step_i = 0
+                return self._logit_for(turn1_seq[0], len(chunks))
+
+        class MiniEng(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.zeros(1, 1))
+                self.core = type("C", (), {"embed_tokens": type("E", (), {"weight": self.w})()})()
+                self.sweep2_num_loops = 4
+                self.gradient_checkpointing = False
+
+        res = SharedRLToolResources(max_workers=1, knowledge_db_path=None)
+        try:
+            t_math = {
+                "task_id": "m42",
+                "rl_track": "math_tir",
+                "verifier_type": "math",
+                "prompt": "6*7?",
+                "ground_truth": "42",
+                "direct_answer": False,
+            }
+            with patch("src.rl_v3.rollout.EngineDecodeCache", ScriptedCache):
+                grouped = rollout_multiplexed_wave(
+                    MiniEng(),
+                    tok,
+                    [t_math],
+                    res,
+                    group_size=1,
+                    max_turns=3,
+                    max_turn_tokens=64,
+                    max_episode_tokens=512,
+                    temperature=0.0,
+                    top_p=1.0,
+                    eos_ids=frozenset({248044, im_end_id}),
+                    dev=torch.device("cpu"),
+                )
+            ep = grouped[0][0]
+            self.assertEqual(ep["reward"], 1.0)
+            self.assertNotIn(999, ep["input_ids"])
+            rendered = tok.decode(ep["input_ids"], skip_special_tokens=False)
+            expected_sub = f"</tool_call><|im_end|>{nl}<|im_start|>tool{nl}42<|im_end|>{nl}<|im_start|>assistant{nl}"
+            self.assertIn(expected_sub, rendered)
+            self.assertNotIn("<|im_end|><|im_end|>", rendered)
+        finally:
+            res.close()
+
+    def test_swe_native_tools_loop_breaker_ood_streak_and_prompt_styles(self) -> None:
+        from src.rl_v3.envs import has_unverified_code_signature, render_user_prompt_for_task
+
+        nl = chr(10)
+        for style in (0, 1, 2):
+            for direct in (True, False):
+                for tr in ("math_tir", "code_algo", "swe_workspace"):
+                    txt = render_user_prompt_for_task(
+                        {"rl_track": tr, "prompt": "Solve X.", "direct_answer": direct, "prompt_style": style}
+                    )
+                    self.assertIn("Solve X.", txt)
+        self.assertTrue(
+            has_unverified_code_signature(
+                {
+                    "source_dataset": "prev_rl/phase4a/rlvr-code-tests",
+                    "prompt": "Write a function to add two numbers.",
+                    "verifier_payload": {"function_decl": "invalid_decl", "test_code": "assert add(1, 2) == 3"},
+                }
+            )
+        )
+
+        res = SharedRLToolResources(max_workers=1, knowledge_db_path=None)
+        try:
+            swe_task = {
+                "task_id": "swe_native_t",
+                "rl_track": "swe_workspace",
+                "verifier_type": "code_test",
+                "prompt": "Fix double_val(x) in solution.py",
+                "buggy_code": f"def double_val(x):{nl}    return x + 1{nl}",
+                "test_code": f"def test_a():{nl}    assert double_val(3) == 6{nl}{nl}def test_b():{nl}    assert double_val(-2) == -4{nl}",
+            }
+            s1 = EpisodeEnvSession(task=swe_task, resources=res)
+            try:
+                bad_call = '<tool_call>{"name": "list_files", "arguments": {"path": "solution.py"}}</tool_call>'
+                self.assertFalse(s1.step_turn(bad_call, [1], is_final_allowed_turn=False).done)
+                o2 = s1.step_turn(bad_call, [1], is_final_allowed_turn=False)
+                self.assertIn("[Warning: Identical failing command repeated.", o2.observation_text)
+                o3 = s1.step_turn(bad_call, [1], is_final_allowed_turn=False)
+                self.assertTrue(o3.done and s1.ended_on_tool_call)
+            finally:
+                s1.close()
+
+            s2 = EpisodeEnvSession(task=swe_task, resources=res)
+            try:
+                self.assertFalse(
+                    s2.step_turn(
+                        '<tool_call>{"name": "read", "arguments": {"file_path": "solution.py", "offset": 1, "limit": 5}}</tool_call>',
+                        [1],
+                        is_final_allowed_turn=False,
+                    ).had_error
+                )
+                self.assertFalse(
+                    s2.step_turn(
+                        '<tool_call>{"name": "edit", "arguments": {"file_path": "solution.py", "old_string": "x + 1", "new_string": "x * 2"}}</tool_call>',
+                        [2],
+                        is_final_allowed_turn=False,
+                    ).had_error
+                )
+                tamper_call = json.dumps({"name": "bash", "arguments": {"command": "printf bad > smoke_check.py"}})
+                s2.step_turn(
+                    f"<tool_call>{tamper_call}</tool_call>",
+                    [3],
+                    is_final_allowed_turn=False,
+                )
+                self.assertFalse(
+                    s2.step_turn(
+                        '<tool_call>{"name": "run_tests", "arguments": {}}</tool_call>',
+                        [4],
+                        is_final_allowed_turn=False,
+                    ).had_error
+                )
+                o_sub = s2.step_turn('<tool_call>{"name": "submit", "arguments": {}}</tool_call>', [5], is_final_allowed_turn=False)
+                self.assertTrue(o_sub.done and not s2.ended_on_tool_call)
+                self.assertEqual(score_rl_v3_episode(swe_task, s2), 1.0)
+            finally:
+                s2.close()
+
+            ood_task = {
+                "task_id": "ood_streak_t",
+                "rl_track": "agentic_ood_harness",
+                "verifier_type": "math",
+                "prompt": "Compute 2+2",
+                "ground_truth": "4",
+            }
+            s3 = EpisodeEnvSession(task=ood_task, resources=res)
+            try:
+                self.assertFalse(s3.step_turn("not a valid action", [1], is_final_allowed_turn=False).done)
+                self.assertFalse(s3.step_turn("not a valid action", [1], is_final_allowed_turn=False).done)
+                o_ood3 = s3.step_turn("not a valid action", [1], is_final_allowed_turn=False)
+                self.assertTrue(o_ood3.done and s3.ended_on_tool_call)
+            finally:
+                s3.close()
+        finally:
+            res.close()
 
 
 if __name__ == "__main__":

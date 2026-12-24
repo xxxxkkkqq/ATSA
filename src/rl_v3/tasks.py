@@ -12,9 +12,8 @@ of raw rows) by partitioning verifiable tasks into 6 specialized tracks:
   5. ``agentic_ood_harness``: Multi-protocol (JSON/XML/Fenced) & dual-OS (Linux/Windows) tool-use episodes.
   6. ``stem_logic_long``: TPTP first-order logic, ``graphwalks_set`` long-context graphs, & frontier STEM QA.
 
-Within each track, difficulty tiers ``1..4`` are dynamically weighted by an online
-Google DeepMind ``e3``-inspired competence-edge learning potential ``4 * p * (1 - p)``
-so training automatically concentrates on solvable-but-challenging frontier tiers.
+Within each track, tier priorities follow an EMA of within-prompt reward variance.
+Differences in success rate between prompts contribute no group-relative signal.
 """
 
 from __future__ import annotations
@@ -225,8 +224,8 @@ class StratifiedCompetenceRLSampler:
         when available, and converts multi-test ``code_test`` problems into SWE workspace repairs
         even when ``phase-4b-agentic`` is omitted.
       - Injects anti-memorization ``ParametricVariantGenerator`` symbolic variants into ``math_tir``.
-      - Tracks online pass-rate EMA ``p_hat`` per ``(track, tier)`` and prioritizes frontier
-        competence-edge buckets via ``weight = max(min_tier_weight, 4 * p_hat * (1 - p_hat))``.
+      - Prioritizes tiers by four times the sample variance within each prompt group,
+        with a minimum exploration weight and a separate pass-rate EMA for reporting.
     """
 
     def __init__(
@@ -343,6 +342,7 @@ class StratifiedCompetenceRLSampler:
 
         self._buckets: dict[str, dict[int, _ShuffleBucket]] = {}
         self.pass_rate_ema: dict[str, float] = {}
+        self.scaled_variance_ema: dict[str, float] = {}
         self.bucket_counts: dict[str, int] = {}
         for t_idx, track in enumerate(RL_V3_TRACKS):
             t_map: dict[int, _ShuffleBucket] = {}
@@ -352,9 +352,9 @@ class StratifiedCompetenceRLSampler:
                     b_seed = self.seed + (t_idx + 1) * 1009 + tier * 9173
                     t_map[tier] = _ShuffleBucket(b_indices, b_seed)
                     key = f"{track}:tier{tier}"
-                    # Initialize tiers near the competence peak, slightly lower on higher tiers
                     init_p = {1: 0.55, 2: 0.48, 3: 0.38, 4: 0.30}.get(tier, 0.45)
                     self.pass_rate_ema[key] = init_p
+                    self.scaled_variance_ema[key] = 1.0
                     self.bucket_counts[key] = len(b_indices)
             if t_map:
                 self._buckets[track] = t_map
@@ -372,10 +372,7 @@ class StratifiedCompetenceRLSampler:
             }
 
     def _tier_competence_weight(self, track: str, tier: int) -> float:
-        p = float(self.pass_rate_ema.get(f"{track}:tier{tier}", 0.45))
-        # e3 / Vygotsky zone of proximal development: 4*p*(1-p) in [0, 1], peaking at p=0.50
-        zpd = 4.0 * p * (1.0 - p)
-        return max(self.min_tier_weight, zpd)
+        return max(self.min_tier_weight, self.scaled_variance_ema[f"{track}:tier{tier}"])
 
     def _sample_parametric_math_task(self, tier: int) -> dict[str, Any]:
         diff = 1 if tier <= 1 else (2 if tier == 2 else 3)
@@ -427,7 +424,7 @@ class StratifiedCompetenceRLSampler:
         return task
 
     def record_outcome(self, task: dict[str, Any], rewards: list[float]) -> None:
-        """Update online competence EMA for ``(track, tier)`` from observed group rewards."""
+        """Record one prompt group, including unanimous groups with zero variance."""
         if not rewards:
             return
         track = str(task.get("rl_track") or classify_rl_task_track(task))
@@ -435,16 +432,23 @@ class StratifiedCompetenceRLSampler:
         key = f"{track}:tier{tier}"
         if key not in self.pass_rate_ema:
             return
-        # Count fraction of rollouts achieving verified pass (reward >= 0.95)
-        pass_frac = sum(1.0 for r in rewards if float(r) >= 0.95) / float(len(rewards))
+        group_size = len(rewards)
+        successes = sum(float(r) >= 0.95 for r in rewards)
+        pass_frac = successes / group_size
         prev = self.pass_rate_ema[key]
         self.pass_rate_ema[key] = (1.0 - self.ema_alpha) * prev + self.ema_alpha * pass_frac
+        if group_size >= 2:
+            # Unbiased for 4*p_x*(1-p_x) under independent draws. A finite sample can exceed 1.
+            scaled_variance = 4 * successes * (group_size - successes) / (group_size * (group_size - 1))
+            prev = self.scaled_variance_ema[key]
+            self.scaled_variance_ema[key] = (1.0 - self.ema_alpha) * prev + self.ema_alpha * scaled_variance
 
     def track_summary(self) -> dict[str, Any]:
         return {
             "active_track_weights": dict(self.active_track_weights),
             "bucket_counts": dict(self.bucket_counts),
             "pass_rate_ema": {k: round(v, 4) for k, v in sorted(self.pass_rate_ema.items())},
+            "scaled_variance_ema": {k: round(v, 4) for k, v in sorted(self.scaled_variance_ema.items())},
         }
 
     def state_dict(self) -> dict[str, Any]:
@@ -455,6 +459,7 @@ class StratifiedCompetenceRLSampler:
             "step_counter": self._step_counter,
             "rng_state": self._rng.getstate(),
             "pass_rate_ema": dict(self.pass_rate_ema),
+            "scaled_variance_ema": dict(self.scaled_variance_ema),
             "buckets": {
                 track: {str(tier): b.state_dict() for tier, b in t_map.items()}
                 for track, t_map in self._buckets.items()
@@ -475,6 +480,10 @@ class StratifiedCompetenceRLSampler:
         for k, v in saved_ema.items():
             if k in self.pass_rate_ema:
                 self.pass_rate_ema[k] = float(v)
+        # Older checkpoints contain only tier means. Start those tiers with equal priority.
+        saved_variance = state.get("scaled_variance_ema") or {}
+        for key in self.scaled_variance_ema:
+            self.scaled_variance_ema[key] = float(saved_variance.get(key, 1.0))
         saved_buckets = state.get("buckets") or {}
         for track, t_map in self._buckets.items():
             sb_track = saved_buckets.get(track)

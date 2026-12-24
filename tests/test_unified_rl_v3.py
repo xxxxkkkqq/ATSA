@@ -12,15 +12,120 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from src.rl_v3.envs import parse_python_tool_call
+from src.rl_v3.rollout import sample_tokens_with_logprobs
 from src.rlvr_verifiers import score_verifiable_task, verify_tptp_sufficiency
-from stages.stage4_rl.train_unified_rl import TieredRLTaskSampler, parse_python_tool_call, rollout_unified_episode
+from stages.stage4_rl.train_unified_rl import TieredRLTaskSampler
 
 
 class TestUnifiedRLv3(unittest.TestCase):
+    def test_pareto_export_failure_leaves_destination_retryable(self) -> None:
+        from stages.stage4_rl.train_unified_rl import _export_pareto_atomically
+
+        class WarpAnchor:
+            def __init__(self) -> None:
+                self.alphas: list[float] = []
+
+            def apply_final_pareto_slerp(self, engine: object, *, alpha: float) -> None:
+                del engine
+                self.alphas.append(alpha)
+
+        engine = object()
+        anchor = WarpAnchor()
+        with tempfile.TemporaryDirectory() as tmp:
+            export_dir = Path(tmp) / "parents" / "pareto"
+
+            def fail_after_partial_write(
+                _engine: object, target_dir: Path, **_kwargs: object
+            ) -> int:
+                (target_dir / "model.safetensors.tmp").write_text("partial", encoding="utf-8")
+                raise OSError("injected export failure")
+
+            with patch(
+                "stages.stage4_rl.train_unified_rl._export_414_safetensors",
+                side_effect=fail_after_partial_write,
+            ):
+                with self.assertRaisesRegex(OSError, "injected export failure"):
+                    _export_pareto_atomically(
+                        engine, anchor, export_dir, step=10, bridge_parent=None,
+                        alpha=0.75, source_run=Path(tmp) / "rl-run",
+                    )
+
+            self.assertFalse(export_dir.exists())
+            self.assertEqual(list(export_dir.parent.iterdir()), [])
+
+            def complete_export(
+                _engine: object, target_dir: Path, **_kwargs: object
+            ) -> int:
+                (target_dir / "model.safetensors").write_text("complete", encoding="utf-8")
+                (target_dir / "manifest.json").write_text("{}", encoding="utf-8")
+                return 414
+
+            with patch(
+                "stages.stage4_rl.train_unified_rl._export_414_safetensors",
+                side_effect=complete_export,
+            ):
+                n_tensors = _export_pareto_atomically(
+                    engine, anchor, export_dir, step=10, bridge_parent=None,
+                    alpha=0.75, source_run=Path(tmp) / "rl-run",
+                )
+
+            self.assertEqual(n_tensors, 414)
+            self.assertEqual((export_dir / "model.safetensors").read_text(encoding="utf-8"), "complete")
+            self.assertTrue((export_dir / "manifest.json").is_file())
+            self.assertEqual(anchor.alphas, [0.75, 0.75])
+
+    def test_pareto_export_refuses_to_replace_an_existing_destination(self) -> None:
+        from stages.stage4_rl.train_unified_rl import _export_pareto_atomically
+
+        class WarpAnchor:
+            def apply_final_pareto_slerp(self, engine: object, *, alpha: float) -> None:
+                del engine, alpha
+
+        with tempfile.TemporaryDirectory() as tmp:
+            export_dir = Path(tmp) / "pareto"
+            export_dir.mkdir()
+            marker = export_dir / "existing"
+            marker.write_text("keep", encoding="utf-8")
+            with patch("stages.stage4_rl.train_unified_rl._export_414_safetensors") as exporter:
+                with self.assertRaisesRegex(FileExistsError, "already exists"):
+                    _export_pareto_atomically(
+                        object(), WarpAnchor(), export_dir, step=10, bridge_parent=None,
+                        alpha=0.75, source_run=Path(tmp) / "rl-run",
+                    )
+                exporter.assert_not_called()
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+    def test_checkpoint_is_atomic_and_can_save_a_later_round_at_the_same_policy_step(self) -> None:
+        import torch
+        from stages.stage4_rl.train_unified_rl import _save_rl_checkpoint
+
+        engine = torch.nn.Linear(2, 2)
+        optimizer = torch.optim.SGD(engine.parameters(), lr=0.1)
+        sampler = SimpleNamespace(tiers=(1,), tasks=[{}], seed=1, state_dict=lambda: {})
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            first = _save_rl_checkpoint(engine, optimizer, sampler, out_dir, 1, rollout_round=4)
+            with patch("stages.stage4_rl.train_unified_rl.torch.save", side_effect=OSError("write failed")):
+                with self.assertRaisesRegex(OSError, "write failed"):
+                    _save_rl_checkpoint(engine, optimizer, sampler, out_dir, 1, rollout_round=5)
+            self.assertEqual(list(out_dir.iterdir()), [first])
+
+            round_state = {"empty_rounds": 1, "k_schedule_index": 0, "kl_probe_episodes": []}
+            latest = _save_rl_checkpoint(
+                engine, optimizer, sampler, out_dir, 1, rollout_round=5, round_state=round_state,
+            )
+            self.assertNotEqual(first, latest)
+            self.assertTrue((first / "train_state.pt").is_file())
+            state = torch.load(latest / "train_state.pt", weights_only=True)
+            self.assertEqual(state["step"], 1)
+            self.assertEqual(state["rollout_round"], 5)
+            self.assertEqual(state["round_state"], round_state)
+
     def test_replay_updates_without_reward_variance(self) -> None:
         import numpy as np
         import torch
-        from stages.stage4_rl.train_unified_rl import _run_optimizer_update
+        from stages.stage4_rl.train_unified_rl import _run_wave_ppo_updates
 
         class Engine(torch.nn.Module):
             def __init__(self) -> None:
@@ -63,7 +168,6 @@ class TestUnifiedRLv3(unittest.TestCase):
         schedule = SimpleNamespace(loss_subindices=torch.tensor([0]))
 
         with (
-            patch("stages.stage4_rl.train_unified_rl._policy_loss_for_group") as policy_loss,
             patch(
                 "stages.stage4_rl.train_unified_rl.sharded_tied_ce_loss",
                 side_effect=lambda hidden, targets, weight: (hidden.square().mean(), 0.0),
@@ -74,12 +178,10 @@ class TestUnifiedRLv3(unittest.TestCase):
             ),
             patch("stages.stage4_rl.train_unified_rl.build_sweep2_schedule", return_value=schedule),
         ):
-            pg_loss, policy_tokens, replay_loss, did_update = _run_optimizer_update(
+            pg_loss, policy_tokens, replay_loss, did_update, _ = _run_wave_ppo_updates(
                 engine,
                 optimizer,
-                episodes=[],
-                advantages=[],
-                has_signal=False,
+                [],
                 sft_replay=sft_replay,
                 sft_replay_weight=0.1,
                 cpt_replay=cpt_replay,
@@ -88,13 +190,19 @@ class TestUnifiedRLv3(unittest.TestCase):
                 clip_low=0.2,
                 clip_high=0.28,
                 dev=torch.device("cpu"),
+                warp_anchor=None,
+                loss_mode="sapo",
+                dual_clip_c=3.0,
+                kl_beta=0.0,
+                kl_target=0.01,
+                ppo_epochs=1,
+                grad_clip_norm=1.0,
             )
 
-        policy_loss.assert_not_called()
         self.assertEqual(sft_replay.calls, 1)
         self.assertEqual(cpt_replay.calls, 1)
         self.assertEqual(policy_tokens, 0.0)
-        self.assertEqual(float(pg_loss.item()), 0.0)
+        self.assertEqual(float(pg_loss), 0.0)
         self.assertEqual(replay_loss, 2.0)
         self.assertTrue(did_update)
         torch.testing.assert_close(engine.weight, torch.tensor([0.94]))
@@ -157,46 +265,11 @@ class TestUnifiedRLv3(unittest.TestCase):
 
     def test_sampled_logprob_gathers_token_axis(self) -> None:
         import torch
-        from stages.stage4_rl.train_unified_rl import _sampled_token_logprob
 
         probs = torch.tensor([[0.1, 0.2, 0.3, 0.4]], dtype=torch.float32)
-        for token_id, expected in ((0, 0.1), (3, 0.4)):
-            selected = torch.tensor([[token_id]], dtype=torch.long)
-            actual = _sampled_token_logprob(probs, selected)
-            torch.testing.assert_close(actual, torch.tensor([expected]).log())
-        with self.assertRaisesRegex(ValueError, "probabilities and sampled token IDs"):
-            _sampled_token_logprob(probs.squeeze(0), torch.tensor([[3]], dtype=torch.long))
-        class Tokenizer:
-            def __init__(self) -> None:
-                self.responses = iter([
-                    '<tool_call>\n{"name":"run_python","arguments":{"code":"print(2+2)"}}\n</tool_call>',
-                    "Final Answer: 4",
-                ])
-
-            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
-                return [10, 11]
-
-            def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
-                return next(self.responses)
-
-        class Sandbox:
-            def execute_batch(self, codes: list[str]) -> list[str]:
-                return ["4"]
-
-        task = {"verifier_type": "math", "ground_truth": "4", "prompt": "Compute 2+2"}
-        with patch("stages.stage4_rl.train_unified_rl._generate_turn_tokens", side_effect=[([1], [-0.2]), ([2], [-0.1])]):
-            episode = rollout_unified_episode(
-                object(), Tokenizer(), task, Sandbox(), max_turns=3, max_turn_tokens=8,
-                temperature=1.0, top_p=1.0, eos_ids=frozenset(), dev=None,
-            )
-        self.assertEqual(episode["reward"], 1.0)
-        self.assertEqual(episode["behavior_logprobs"], [-0.2, -0.1])
-        with patch("stages.stage4_rl.train_unified_rl._generate_turn_tokens", return_value=([1], [-0.2])):
-            incomplete = rollout_unified_episode(
-                object(), Tokenizer(), task, Sandbox(), max_turns=1, max_turn_tokens=8,
-                temperature=1.0, top_p=1.0, eos_ids=frozenset(), dev=None,
-            )
-        self.assertEqual(incomplete["reward"], 0.0)
+        ids, logp = sample_tokens_with_logprobs(probs.log(), temperature=0.0, top_p=1.0)
+        self.assertEqual(int(ids.item()), 3)
+        torch.testing.assert_close(logp, torch.tensor([0.4], dtype=torch.float32).log())
 
     def test_parse_python_tool_call(self) -> None:
         code = parse_python_tool_call(

@@ -9,7 +9,7 @@ Fixes four major bottlenecks and silent bugs in the legacy RL trainer:
      ``loop_refinement``, and ``loop_specialization``, tying ``lm_head``, validating zero
      unexpected/dropped tensors, and calling ``promote_precision_gates_fp32()``.
   2. ``configure_rl_v3_optimizer`` excludes ``.expert_bias`` from AdamW, enforces Pillar-4
-     parameter isolation (freezing ``embed_tokens`` by default), disables ``bf16_stochastic_round``,
+     parameter isolation (freezing ``embed_tokens`` by default), uses stochastic BF16 rounding,
      and zeroes weight decay on 1D / FP32 / loop / memory parameters.
   3. ``EngineDecodeCache`` + ``rollout_group_batched`` prefill each task prompt ONCE and
      ``repeat_interleave(group_size)``, decode all ``G`` rollouts in parallel, execute tools
@@ -189,6 +189,10 @@ def load_and_configure_rl_v3_engine(
         engine.enable_loop_specialization(max_loops=max_loop_slots)
 
     engine.to(device=device)
+    # Promote the sensitive gates before restoring checkpoint values.  Loading a
+    # FP32 checkpoint into a BF16 parameter silently rounds it during
+    # ``load_state_dict`` and a later promotion cannot recover the lost bits.
+    promoted_elems = engine.promote_precision_gates_fp32()
     engine.core.lm_head.weight = engine.core.embed_tokens.weight
 
     missing, unexpected = engine.load_state_dict(lang_state, strict=False)
@@ -200,7 +204,6 @@ def load_and_configure_rl_v3_engine(
         )
     engine.core.lm_head.weight = engine.core.embed_tokens.weight
 
-    promoted_elems = engine.promote_precision_gates_fp32()
     engine.sweep2_bptt_loops = max(1, int(bptt_loops))
     engine.sweep2_num_loops = max(1, int(default_num_loops))
     engine.sweep2_early_stop_eps = max(0.0, float(early_stop_eps))
@@ -358,7 +361,7 @@ def configure_rl_v3_optimizer(
         from torchao.optim import AdamW8bit
 
         optimizer: torch.optim.Optimizer = bind_adamw8bit(
-            AdamW8bit(param_groups, bf16_stochastic_round=False)
+            AdamW8bit(param_groups, bf16_stochastic_round=True)
         )
     else:
         optimizer = torch.optim.AdamW(param_groups)
@@ -379,84 +382,76 @@ def sample_tokens_with_logprobs(
     top_k: int | None = 128,
     compute_logprobs: bool = True,
     return_entropy: bool = False,
+    return_sampling_logprobs: bool = False,
 ) -> tuple[torch.Tensor, ...]:
-    """Fast top-k/nucleus sampling returning `[B]` token IDs, exact policy log-probs `[B]`, and optional entropy `[B]`.
+    """Return token IDs and untempered full-policy log-probabilities (zeros if disabled).
 
-    Uses ``torch.topk(logits, k=top_k)`` instead of sorting the full 248,320 vocabulary on
-    every decode step, and computes exact untempered ``log pi(a | s) = logit[a] - logsumexp(logits)``
-    via fused ``triton_ce_logprobs`` on CUDA BF16 without materializing a ``[B, V]`` FP32 buffer.
+    Optional outputs are the sampling entropy followed by the selected token's log q.
+    Both use the normalized distribution after temperature, top-k and nucleus filtering.
     """
     if logits.ndim != 2:
         raise ValueError(f"logits must have shape [B, V], got {tuple(logits.shape)}")
     bsz, vocab = int(logits.shape[0]), int(logits.shape[1])
+    sampling_lp: torch.Tensor | None = None
     entropy: torch.Tensor | None = None
+    k = int(top_k or 0)
+    use_topk = 0 < k < vocab
+    use_nucleus = 0.0 < top_p < 1.0
+    on_policy = temperature == 1.0 and not use_topk and not use_nucleus
 
     if temperature <= 1e-6:
         selected = logits.argmax(dim=-1, keepdim=True)
-        if return_entropy:
-            entropy = torch.zeros((bsz,), dtype=torch.float32, device=logits.device)
+        entropy = sampling_lp = torch.zeros((bsz,), dtype=torch.float32, device=logits.device)
     else:
-        use_topk = top_k is not None and 0 < int(top_k) < vocab and (top_p < 1.0 - 1e-6 or vocab > 1024)
+        indices = None
         if use_topk:
-            k_eff = min(int(top_k), vocab)
-            top_vals, top_idx = torch.topk(logits, k=k_eff, dim=-1, sorted=True)
-            scaled = top_vals.float() / float(temperature)
-            scaled = scaled - scaled.max(dim=-1, keepdim=True).values
-            probs = torch.softmax(scaled, dim=-1)
-            if return_entropy:
-                entropy = -(probs * probs.clamp_min(1e-12).log()).sum(dim=-1)
-            if 0.0 < top_p < 1.0 - 1e-6:
-                cum_probs = torch.cumsum(probs, dim=-1)
-                remove = (cum_probs - probs) > float(top_p)
-                remove[..., 0] = False
-                probs = probs.masked_fill(remove, 0.0)
-                probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-            sampled_pos = torch.multinomial(probs, 1)
-            selected = top_idx.gather(dim=-1, index=sampled_pos)
+            values, indices = torch.topk(logits, k=k, dim=-1, sorted=True)
+        elif use_nucleus:
+            values, indices = torch.sort(logits, dim=-1, descending=True)
         else:
-            scaled = logits.float() / float(temperature)
-            scaled = scaled - scaled.max(dim=-1, keepdim=True).values
-            probs = torch.softmax(scaled, dim=-1)
-            if return_entropy:
-                entropy = -(probs * probs.clamp_min(1e-12).log()).sum(dim=-1)
-            if 0.0 < top_p < 1.0 - 1e-6:
-                sorted_probs, sorted_idx = torch.sort(probs, dim=-1, descending=True)
-                cum_probs = torch.cumsum(sorted_probs, dim=-1)
-                remove = (cum_probs - sorted_probs) > float(top_p)
-                remove[..., 0] = False
-                sorted_probs = sorted_probs.masked_fill(remove, 0.0)
-                sorted_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-                sampled_pos = torch.multinomial(sorted_probs, 1)
-                selected = sorted_idx.gather(dim=-1, index=sampled_pos)
-            else:
-                selected = torch.multinomial(probs, 1)
+            values = logits
+        if temperature != 1.0:
+            values = values.float() / float(temperature)
+        probs = torch.softmax(values, dim=-1, dtype=torch.float32)
+        if use_nucleus:
+            remove = (torch.cumsum(probs, dim=-1) - probs) > float(top_p)
+            probs = probs.masked_fill(remove, 0.0)
+            probs = probs / probs.sum(dim=-1, keepdim=True)
+        sampled_pos = torch.multinomial(probs, 1)
+        selected = sampled_pos if indices is None else indices.gather(dim=-1, index=sampled_pos)
+        if return_entropy:
+            entropy = torch.special.entr(probs).sum(dim=-1)
+        if return_sampling_logprobs or (compute_logprobs and on_policy):
+            sampling_lp = probs.gather(dim=-1, index=sampled_pos).squeeze(-1).log()
 
     sel_flat = selected.squeeze(-1)
     if not compute_logprobs:
-        zero_lp = torch.zeros((bsz,), dtype=torch.float32, device=logits.device)
-        if return_entropy:
-            assert entropy is not None
-            return sel_flat, zero_lp, entropy
-        return sel_flat, zero_lp
-
-    use_triton_lp = (
+        policy_lp = torch.zeros((bsz,), dtype=torch.float32, device=logits.device)
+    elif on_policy:
+        # The sampler already normalized all logits. Reuse that gather for both log p and log q.
+        assert sampling_lp is not None
+        policy_lp = sampling_lp
+    elif (
         logits.is_cuda
         and logits.dtype == torch.bfloat16
         and vocab == VOCAB
         and _use_extended_triton(logits)
         and not torch.cuda.is_current_stream_capturing()
-    )
-    if use_triton_lp:
+    ):
         policy_lp, _ = triton_ce_logprobs(logits, sel_flat)
     else:
         logits_f = logits.float()
         sel_logit = logits_f.gather(dim=-1, index=selected).squeeze(-1)
         lse = torch.logsumexp(logits_f, dim=-1)
         policy_lp = sel_logit - lse
+    outputs: tuple[torch.Tensor, ...] = (sel_flat, policy_lp)
     if return_entropy:
         assert entropy is not None
-        return sel_flat, policy_lp, entropy
-    return sel_flat, policy_lp
+        outputs += (entropy,)
+    if return_sampling_logprobs:
+        assert sampling_lp is not None
+        outputs += (sampling_lp,)
+    return outputs
 
 
 @dataclass
@@ -503,6 +498,9 @@ class EngineDecodeCache:
     def prefill_grouped(self, prompts: list[list[int]], group_size: int) -> torch.Tensor:
         ev = self.source.prefill(prompts)
         hidden = self.sweeps.prefill(ev, [len(p) for p in prompts])
+        # The entire episode fits in the initial capacity. On tool returns, reserve
+        # only the next token beyond the observation, not a fresh episode's budget.
+        self.sweeps.max_new_tokens = 1
         logits = self._head(hidden)
         if group_size > 1:
             self.source.repeat_interleave(group_size)
@@ -578,6 +576,7 @@ def _decode_batched_turn(
     *,
     ep_budgets: list[int],
     stop_ids: frozenset[int],
+    per_slot_stop_ids: list[frozenset[int]] | None = None,
     temperature: float,
     top_p: float,
     capture_snapshots: bool,
@@ -585,27 +584,49 @@ def _decode_batched_turn(
     compute_logprobs: bool = True,
     compact_interval: int = 16,
     telemetry_out: dict[str, Any] | None = None,
-) -> tuple[list[list[int]], list[list[float]], list[_EpisodeCacheSnapshot | None], float]:
-    """Decode one assistant turn across active rollouts with fast top-k sampling, entropy & Adaptive-K tracking."""
+) -> tuple[list[list[int]], list[list[float]], list[list[float]], list[_EpisodeCacheSnapshot | None], float]:
+    """Decode a turn into token IDs, log p, log q, continuation snapshots and mean loop count."""
     bsz = int(init_logits.shape[0])
     if bsz == 0 or not ep_budgets:
         if telemetry_out is not None:
             telemetry_out["entropies"] = []
             telemetry_out["truncated"] = []
-        return [], [], [], float(getattr(cache.engine, "sweep2_num_loops", 1))
+        return [], [], [], [], float(getattr(cache.engine, "sweep2_num_loops", 1))
     wave_budget = max(ep_budgets)
     if wave_budget < 1:
         if telemetry_out is not None:
             telemetry_out["entropies"] = [0.0] * bsz
             telemetry_out["truncated"] = [False] * bsz
-        return [[] for _ in range(bsz)], [[] for _ in range(bsz)], [None] * bsz, 1.0
+        return [[] for _ in range(bsz)], [[] for _ in range(bsz)], [[] for _ in range(bsz)], [None] * bsz, 1.0
 
     dev = cache.device
+    slot_stop_mask: torch.Tensor | None = None
+    all_stops = set(stop_ids)
+    if per_slot_stop_ids is not None:
+        if len(per_slot_stop_ids) != bsz:
+            raise ValueError("per_slot_stop_ids must have length equal to batch size")
+        for s_set in per_slot_stop_ids:
+            all_stops.update(s_set)
     stop_t = (
-        torch.tensor(sorted(stop_ids), dtype=torch.long, device=dev)
-        if stop_ids
+        torch.tensor(sorted(all_stops), dtype=torch.long, device=dev)
+        if all_stops
         else torch.empty((0,), dtype=torch.long, device=dev)
     )
+    if per_slot_stop_ids is not None and stop_t.numel() > 0:
+        stop_list = sorted(all_stops)
+        slot_stop_mask = torch.tensor(
+            [[tok_id in s_set for tok_id in stop_list] for s_set in per_slot_stop_ids],
+            dtype=torch.bool,
+            device=dev,
+        )
+
+    def _is_stop_token(toks: torch.Tensor, slot_mask: torch.Tensor | None) -> torch.Tensor:
+        if stop_t.numel() == 0:
+            return torch.zeros_like(toks, dtype=torch.bool)
+        if slot_mask is None:
+            return torch.isin(toks, stop_t)
+        return ((toks.unsqueeze(-1) == stop_t.unsqueeze(0)) & slot_mask).any(dim=-1)
+
     budgets_t = torch.tensor(ep_budgets, dtype=torch.long, device=dev)
     tok_buf = torch.zeros((bsz, wave_budget), dtype=torch.long, device=dev)
     lp_buf = torch.zeros((bsz, wave_budget), dtype=torch.float32, device=dev)
@@ -617,18 +638,24 @@ def _decode_batched_turn(
     loop_sum = float(getattr(cache.engine, "last_sweep2_mean_token_loops", 0.0) or getattr(cache.engine, "sweep2_num_loops", 1))
     loop_steps = 1
 
-    nxt_tok, nxt_lp, nxt_ent = sample_tokens_with_logprobs(
+    nxt_tok, nxt_lp, nxt_ent, nxt_sampling_lp = sample_tokens_with_logprobs(
         init_logits,
         temperature=temperature,
         top_p=top_p,
         top_k=top_k,
         compute_logprobs=compute_logprobs,
         return_entropy=True,
+        return_sampling_logprobs=True,
     )
     tok_buf[:, 0] = nxt_tok
     lp_buf[:, 0] = nxt_lp
+    # Sampling settings stay fixed within a turn. On-policy draws share the log p buffer.
+    sampling_buf = None
+    if nxt_sampling_lp is not nxt_lp:
+        sampling_buf = torch.zeros_like(lp_buf)
+        sampling_buf[:, 0] = nxt_sampling_lp
     ent_sum.add_(nxt_ent)
-    step0_stop = torch.isin(nxt_tok, stop_t) if stop_t.numel() > 0 else torch.zeros_like(nxt_tok, dtype=torch.bool)
+    step0_stop = _is_stop_token(nxt_tok, slot_stop_mask)
     hit_eos_any |= step0_stop
     done_active = step0_stop | (budgets_t <= 1)
 
@@ -638,23 +665,11 @@ def _decode_batched_turn(
                 s_i = int(slot)
                 snapshots[s_i] = cache.snapshot_slot(s_i)
         if wave_budget == 1 or bool(done_active.all().item()):
-            t_list = tok_buf[:, :1].tolist()
-            l_list = lp_buf[:, :1].tolist()
-            if telemetry_out is not None:
-                telemetry_out["entropies"] = [float(x) for x in ent_sum.tolist()]
-                telemetry_out["truncated"] = [
-                    (not bool(e)) and (int(b) <= 1)
-                    for e, b in zip(hit_eos_any.tolist(), ep_budgets)
-                ]
-            return (
-                [[row[0]] for row in t_list],
-                [[float(row[0])] for row in l_list],
-                snapshots,
-                loop_sum / float(loop_steps),
-            )
+            wave_budget = 1
 
     active_orig = torch.arange(bsz, dtype=torch.long, device=dev)
     budgets_active = budgets_t.clone()
+    active_stop_mask = slot_stop_mask
     cur_tok = nxt_tok
 
     for step_idx in range(1, wave_budget):
@@ -668,6 +683,8 @@ def _decode_batched_turn(
                 cache.select(keep_local)
                 active_orig = active_orig.index_select(0, keep_local)
                 budgets_active = budgets_active.index_select(0, keep_local)
+                if active_stop_mask is not None:
+                    active_stop_mask = active_stop_mask.index_select(0, keep_local)
                 cur_tok = cur_tok.index_select(0, keep_local)
                 done_active = torch.zeros((n_alive,), dtype=torch.bool, device=dev)
 
@@ -679,22 +696,25 @@ def _decode_batched_turn(
         loop_sum += step_loops
         loop_steps += 1
 
-        sampled, sampled_lp, sampled_ent = sample_tokens_with_logprobs(
+        sampled, sampled_lp, sampled_ent, sampling_lp = sample_tokens_with_logprobs(
             logits,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
             compute_logprobs=compute_logprobs,
             return_entropy=True,
+            return_sampling_logprobs=True,
         )
         still_alive = ~done_active
         cur_tok = torch.where(still_alive, sampled, cur_tok)
         tok_buf[active_orig, step_idx] = torch.where(still_alive, sampled, 0)
         lp_buf[active_orig, step_idx] = torch.where(still_alive, sampled_lp, 0.0)
+        if sampling_buf is not None:
+            sampling_buf[active_orig, step_idx] = sampling_lp
         ent_sum[active_orig] += torch.where(still_alive, sampled_ent, 0.0)
         gen_lens[active_orig] += still_alive.to(torch.long)
 
-        hit_stop = torch.isin(sampled, stop_t) if stop_t.numel() > 0 else torch.zeros_like(sampled, dtype=torch.bool)
+        hit_stop = _is_stop_token(sampled, active_stop_mask)
         hit_eos_any[active_orig] |= still_alive & hit_stop
         step_stop = hit_stop | ((step_idx + 1) >= budgets_active)
         if capture_snapshots:
@@ -717,6 +737,11 @@ def _decode_batched_turn(
     tok_cpu = tok_buf[:, :max_taken].tolist()
     lp_cpu = lp_buf[:, :max_taken].tolist()
     lens_cpu = gen_lens.tolist()
+    policy_lps = [row[:length] for row, length in zip(lp_cpu, lens_cpu)]
+    sampling_lps = policy_lps
+    if sampling_buf is not None:
+        sampling_cpu = sampling_buf[:, :max_taken].tolist()
+        sampling_lps = [row[:length] for row, length in zip(sampling_cpu, lens_cpu)]
     if telemetry_out is not None:
         mean_ents = (ent_sum / gen_lens.float().clamp_min(1.0)).tolist()
         eos_cpu = hit_eos_any.tolist()
@@ -727,10 +752,18 @@ def _decode_batched_turn(
         ]
     return (
         [tok_cpu[i][: lens_cpu[i]] for i in range(bsz)],
-        [[float(x) for x in lp_cpu[i][: lens_cpu[i]]] for i in range(bsz)],
+        policy_lps,
+        sampling_lps,
         snapshots,
         loop_sum / float(max(1, loop_steps)),
     )
+
+
+def max_prompt_tokens(max_episode_tokens: int, max_turn_tokens: int) -> int:
+    """Budget for an intact prompt with room for a full first assistant turn."""
+    if max_turn_tokens < 1 or max_episode_tokens <= max_turn_tokens:
+        raise ValueError("require max_episode_tokens > max_turn_tokens >= 1")
+    return max_episode_tokens - max_turn_tokens
 
 
 def rollout_multiplexed_wave(
@@ -753,6 +786,7 @@ def rollout_multiplexed_wave(
     partial_test_scale: float = 0.0,
     loop_efficiency_bonus: float = 0.0,
     seed: int = 0,
+    prompt_ids: list[list[int]] | None = None,
 ) -> list[list[dict[str, Any]]]:
     """Run ``len(tasks) * group_size`` multi-turn rollouts concurrently in ONE GPU wave."""
     if float(partial_test_scale) != 0.0 or float(loop_efficiency_bonus) != 0.0:
@@ -760,23 +794,22 @@ def rollout_multiplexed_wave(
             "RL v3 enforces strictly binary {0.0, 1.0} outcome-only rewards: "
             "partial_test_scale and loop_efficiency_bonus must be 0.0"
         )
+    if prompt_ids is not None and len(prompt_ids) != len(tasks):
+        raise ValueError("prompt_ids must contain one token sequence per task")
     if not tasks:
         return []
     n_tasks = len(tasks)
     total_eps = n_tasks * int(group_size)
-    max_init_prompt = max(128, int(max_episode_tokens) - int(max_turn_tokens) - 64)
+    limit = max_prompt_tokens(max_episode_tokens, max_turn_tokens)
+    prompts = prompt_ids if prompt_ids is not None else [build_track_prompt_ids(tok, task) for task in tasks]
+    for i, ids in enumerate(prompts):
+        if not ids or len(ids) > limit:
+            raise ValueError(f"prompt {i} has {len(ids)} tokens, expected 1..{limit} for an intact rollout")
 
-    prompts: list[list[int]] = []
     sessions: list[EpisodeEnvSession] = []
     seqs: list[list[int]] = []
     masks: list[list[bool]] = []
-    for t_idx, task in enumerate(tasks):
-        p_ids = build_track_prompt_ids(tok, task)
-        if len(p_ids) > max_init_prompt:
-            head_keep = min(256, max_init_prompt // 3)
-            tail_keep = max_init_prompt - head_keep
-            p_ids = p_ids[:head_keep] + p_ids[-tail_keep:]
-        prompts.append(p_ids)
+    for t_idx, (task, p_ids) in enumerate(zip(tasks, prompts)):
         for g_i in range(group_size):
             sessions.append(
                 EpisodeEnvSession(
@@ -790,18 +823,33 @@ def rollout_multiplexed_wave(
             masks.append([False] * len(p_ids))
 
     behavior_lps: list[list[float]] = [[] for _ in range(total_eps)]
+    sampling_lps: list[list[float]] = [[] for _ in range(total_eps)]
     turn_tok_counts: list[list[int]] = [[] for _ in range(total_eps)]
     ep_loop_sums: list[float] = [0.0 for _ in range(total_eps)]
     ep_loop_turns: list[int] = [0 for _ in range(total_eps)]
     ep_ent_sums: list[float] = [0.0 for _ in range(total_eps)]
     ep_ent_toks: list[int] = [0 for _ in range(total_eps)]
-    ep_truncated: list[bool] = [False for _ in range(total_eps)]
 
     prev_ckpt = bool(getattr(engine, "gradient_checkpointing", True))
     engine.gradient_checkpointing = False
     engine.eval()
     try:
-        cache_extra = max(int(max_episode_tokens), int(max_turn_tokens) * int(max_turns) + 512)
+        tool_end_id: int | None = None
+        im_end_tok_id: int | None = None
+        if hasattr(tok, "convert_tokens_to_ids"):
+            try:
+                raw_te = tok.convert_tokens_to_ids("</tool_call>")
+                if isinstance(raw_te, int) and raw_te >= 0:
+                    tool_end_id = raw_te
+                raw_ie = tok.convert_tokens_to_ids("<|im_end|>")
+                if isinstance(raw_ie, int) and raw_ie >= 0:
+                    im_end_tok_id = raw_ie
+            except Exception:
+                tool_end_id = None
+                im_end_tok_id = None
+        tool_stop_ids = eos_ids | ({tool_end_id} if tool_end_id is not None else set())
+
+        cache_extra = max_episode_tokens - min(len(prompt) for prompt in prompts)
         cache = EngineDecodeCache(
             engine,
             max_new_tokens=cache_extra,
@@ -814,17 +862,26 @@ def rollout_multiplexed_wave(
         for turn_idx in range(max(1, int(max_turns))):
             if not live_indices:
                 break
-            is_final_turn = turn_idx >= (max_turns - 1)
+            is_final_turn = turn_idx >= (max_turns - 1) or all(
+                sessions[i].task.get("direct_answer") for i in live_indices
+            )
             ep_budgets = [
                 min(int(max_turn_tokens), max(1, int(max_episode_tokens) - len(seqs[i])))
                 for i in live_indices
             ]
+            slot_stops = None
+            if tool_end_id is not None and not is_final_turn:
+                slot_stops = [
+                    eos_ids if bool(sessions[i].task.get("direct_answer")) else tool_stop_ids
+                    for i in live_indices
+                ]
             turn_tel: dict[str, Any] = {}
-            gen_ids_list, gen_lps_list, snaps, turn_mean_loops = _decode_batched_turn(
+            gen_ids_list, gen_lps_list, gen_sampling_lps, snaps, turn_mean_loops = _decode_batched_turn(
                 cache,
                 turn_init_logits,
                 ep_budgets=ep_budgets,
                 stop_ids=eos_ids,
+                per_slot_stop_ids=slot_stops,
                 temperature=temperature,
                 top_p=top_p,
                 capture_snapshots=not is_final_turn,
@@ -842,26 +899,29 @@ def rollout_multiplexed_wave(
                 seqs[ep_i].extend(g_ids)
                 masks[ep_i].extend([True] * len(g_ids))
                 behavior_lps[ep_i].extend(g_lps)
+                sampling_lps[ep_i].extend(gen_sampling_lps[local_i])
                 turn_tok_counts[ep_i].append(len(g_ids))
                 ep_loop_sums[ep_i] += turn_mean_loops
                 ep_loop_turns[ep_i] += 1
                 if local_i < len(turn_ents):
                     ep_ent_sums[ep_i] += float(turn_ents[local_i]) * float(len(g_ids))
                     ep_ent_toks[ep_i] += len(g_ids)
-                if local_i < len(turn_truncs) and bool(turn_truncs[local_i]):
-                    ep_truncated[ep_i] = True
                 turn_txt = tok.decode(g_ids, skip_special_tokens=True).strip()
                 fut = resources.executor.submit(
                     sessions[ep_i].step_turn,
                     turn_txt,
                     g_ids,
                     is_final_allowed_turn=is_final_turn,
+                    truncated=turn_truncs[local_i],
                 )
                 futures.append((local_i, ep_i, fut))
 
             wait([f for _, _, f in futures])
 
             if is_final_turn:
+                # Surface worker failures before an incomplete session is scored as a wrong answer.
+                for _, _, fut in futures:
+                    fut.result()
                 break
 
             cont_snaps: list[_EpisodeCacheSnapshot] = []
@@ -875,9 +935,9 @@ def rollout_multiplexed_wave(
                 if snap is None:
                     continue
                 obs_text = (outcome.observation_text or "").strip()[:3600]
-                ended_with_eos = bool(seqs[ep_i] and seqs[ep_i][-1] in eos_ids)
-                prefix_close = "" if ended_with_eos else "<|im_end|>"
-                obs_block = f"{prefix_close}\n<|im_start|>tool\n{obs_text}<|im_end|>\n<|im_start|>assistant\n"
+                last_gen_id = seqs[ep_i][-1] if seqs[ep_i] else -1
+                close_asst = "" if (im_end_tok_id is not None and last_gen_id == im_end_tok_id) else "<|im_end|>"
+                obs_block = f"{close_asst}\n<|im_start|>tool\n{obs_text}<|im_end|>\n<|im_start|>assistant\n"
                 obs_ids = list(tok.encode(obs_block, add_special_tokens=False))
                 if not obs_ids or len(seqs[ep_i]) + len(obs_ids) + 16 >= max_episode_tokens:
                     sessions[ep_i].ended_on_tool_call = True
@@ -914,6 +974,7 @@ def rollout_multiplexed_wave(
                     tuple(sess.final_answer_token_ids),
                     bool(sess.cot_leaked),
                     bool(sess.ended_on_tool_call),
+                    bool(sess.truncated),
                 )
             if dedup_key is not None and dedup_key in dedup_key_to_fut:
                 score_futs.append(dedup_key_to_fut[dedup_key])
@@ -946,19 +1007,20 @@ def rollout_multiplexed_wave(
                     "input_ids": seqs[i],
                     "target_mask": masks[i],
                     "behavior_logprobs": behavior_lps[i],
+                    "sampling_logprobs": sampling_lps[i],
                     "has_rollout_logprobs": bool(compute_decode_logprobs),
                     "turn_token_counts": turn_tok_counts[i],
-                    "turn_potentials": list(sess.turn_potentials),
                     "turn_had_error": list(sess.turn_had_error),
                     "reward": rew_val,
                     "turns": int(sess.turns_used),
                     "tool_calls": int(sess.tool_calls_count),
                     "had_error": bool(sess.had_execution_error),
                     "protocol_errors": int(sess.protocol_errors),
+                    "ended_on_tool_call": bool(sess.ended_on_tool_call),
                     "cot_leaked": bool(sess.cot_leaked),
                     "mean_loops": float(mean_k),
                     "rollout_entropy": float(mean_ent),
-                    "truncated": bool(ep_truncated[i]),
+                    "truncated": bool(sess.truncated),
                     "final_answer_text": sess.final_answer_text[:512],
                     "track": sess.track,
                 }

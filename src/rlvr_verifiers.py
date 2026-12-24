@@ -29,6 +29,10 @@ from src.rlvr_python_grader import grade_python_solution
 
 THINK_START_TOKEN_ID = 248068
 THINK_END_TOKEN_ID = 248069
+_LEAN_RAW_START = re.compile(r'r(#*)"')
+_LEAN_CHAR = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^\\'\n])'")
+
+
 def _lean_tokens(code: str) -> list[tuple[str, int, int]]:
     """Lex significant tokens without modifying Lean symbols or literal contents.
 
@@ -59,10 +63,10 @@ def _lean_tokens(code: str) -> list[tuple[str, int, int]]:
             if depth:
                 raise ValueError("unterminated Lean comment")
             continue
-        raw = re.match(r'r(\#*)"', code[i:])
+        raw = _LEAN_RAW_START.match(code, i)
         if raw:
             terminator = '"' + raw.group(1)
-            end = code.find(terminator, i + raw.end())
+            end = code.find(terminator, raw.end())
             if end < 0:
                 raise ValueError("unterminated raw Lean string")
             i = end + len(terminator)
@@ -84,9 +88,9 @@ def _lean_tokens(code: str) -> list[tuple[str, int, int]]:
                 raise ValueError("unterminated quoted Lean identifier")
             i = end + 1
         else:
-            char = re.match(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^\\'\n])'", code[i:])
+            char = _LEAN_CHAR.match(code, i)
             if char:
-                i += char.end()
+                i = char.end()
             elif code[i].isalnum() or code[i] == "_":
                 i += 1
                 while i < size and (code[i].isalnum() or code[i] in "_'"):
@@ -107,10 +111,10 @@ def has_lean_sorry_or_admit(code_or_text: str) -> bool:
         return True
 
 
-def _lean_declaration(
+def _lean_declarations(
     tokens: list[tuple[str, int, int]], required_name: str | None = None,
-) -> tuple[str, int, int] | None:
-    """Find a complete declaration header, respecting multiline/default binders."""
+) -> list[tuple[str, int, int]]:
+    """Collect declaration headers, respecting multiline/default binders."""
     depth = 0
     declarations: list[tuple[str, int, int]] = []
     for pos, (word, _, _) in enumerate(tokens):
@@ -140,18 +144,25 @@ def _lean_declaration(
             elif nesting == 0:
                 if val == ":":
                     has_type = True
-                elif has_type and val in {"let", "have"}:
+                elif has_type and val in {"let", "have", "letI", "haveI"}:
                     let_pending += 1
                 elif val == ":=":
                     if let_pending > 0:
                         let_pending -= 1
                     else:
                         break
-                elif val in {"theorem", "lemma", "example", "def"}:
+                elif val in {"theorem", "lemma", "example", "def", "where"}:
                     break
             idx += 1
         if has_type and (idx == len(tokens) or tokens[idx][0] == ":="):
             declarations.append((name, pos, idx))
+    return declarations
+
+
+def _lean_declaration(
+    tokens: list[tuple[str, int, int]], required_name: str | None = None,
+) -> tuple[str, int, int] | None:
+    declarations = _lean_declarations(tokens, required_name)
     if not declarations:
         return None
     # A Verina prefix contains definitions followed by its specification theorem.
@@ -230,10 +241,10 @@ def _lean_axioms_clean(output_text: str, *, require_axiom_report: bool = False) 
     return True
 
 
-def _lean_namespace_closers(prefix: str) -> str:
-    """Close trusted namespace/section commands after the transplanted term."""
+def _lean_scopes(prefix: str) -> list[tuple[str, str]]:
+    """Track the open namespaces and sections surrounding a proof."""
     tokens = _lean_tokens(prefix)
-    stack: list[str] = []
+    stack: list[tuple[str, str]] = []
     depth = 0
     for idx, (word, _, end) in enumerate(tokens):
         if word in ("(", "[", "{"):
@@ -248,17 +259,112 @@ def _lean_namespace_closers(prefix: str) -> str:
             continue
         line_end = prefix.find("\n", end)
         line_end = len(prefix) if line_end < 0 else line_end
-        name = "".join(t[0] for t in tokens[idx + 1:] if t[1] < line_end)
-        stack.append(name)
-    return "\n".join("end" + (" " + name if name else "") for name in reversed(stack))
+        stop = idx + 1
+        while stop < len(tokens) and tokens[stop][1] < line_end:
+            stop += 1
+        stack.append((word, "".join(t[0] for t in tokens[idx + 1:stop])))
+    return stack
 
 
-def _bind_lean_proof(code: str, statement: str, required_name: str | None) -> str | None:
-    """Keep the trusted context/type and embed ONLY the candidate's proof term."""
-    parsed = extract_lean4_statement(statement, required_name=required_name)
-    if parsed is None:
+def _lean_namespace_closers(prefix: str) -> str:
+    """Close trusted namespace/section commands after the transplanted term."""
+    return "\n".join(f"end {name}".rstrip() for _, name in reversed(_lean_scopes(prefix)))
+
+
+def resolve_lean4_target(task: dict[str, Any]) -> tuple[str, str] | None:
+    """Resolve a single provable target using only the trusted task fields."""
+    vp = task.get("verifier_payload") or {}
+    prompt = task.get("prompt")
+    statement = task.get("statement") or task.get("lean_statement") or vp.get("formal_statement") or vp.get("statement")
+    required = task.get("required_header") or vp.get("required_header")
+    full_header = extract_lean4_statement(required) if required else None
+    source = statement or (required if full_header else prompt)
+    expected = full_header[0] if full_header else (required or "").strip()
+    legacy = not full_header and (not statement or statement == prompt)
+    names = vp.get("theorem_names")
+    if vp.get("definition_names") or (names is not None and (not isinstance(names, list) or len(names) != 1)):
         return None
-    name, header = parsed
+    if "signature_with_by" in vp:
+        # The title can point at an earlier declaration in the same file.
+        signature = vp["signature_with_by"]
+        if not signature or not vp.get("declaration"):
+            return None
+        prefix = vp.get("context_prefix") or ""
+        if "-- [Preceding local context]" in prefix:
+            # This export splices an arbitrary file tail into the prefix.
+            return None
+        source = f"{prefix.rstrip()}\n\n{signature.strip()}\n  sorry".strip()
+        if prompt and not prompt.strip().endswith(f"```lean4\n{source}\n```"):
+            return None
+        if statement and statement != source:
+            return None
+        legacy = False
+    elif source:
+        blocks = _LEAN_BLOCK_RE.findall(source)
+        if len(blocks) > 1:
+            return None
+        source = (blocks[0] if blocks else source).strip()
+    if not source:
+        return None
+    try:
+        tokens = _lean_tokens(source)
+        declarations = _lean_declarations(tokens)
+        if not declarations:
+            return None
+        name, start, assign = declarations[-1]
+        if tokens[start][0] == "def" or (vp.get("declaration") and vp["declaration"] != name):
+            return None
+        if any(t.strip("«»") in _LEAN_UNTRUSTED_COMMANDS for t, _, _ in tokens[:assign]):
+            return None
+        tail = [t for t, _, _ in tokens[assign + 1:]]
+        if tail and tail[0] == "by":
+            tail = tail[1:]
+        hole = bool(tail and tail[0] == "sorry")
+        if hole:
+            tail = tail[1:]
+        if tail:
+            closers = _lean_namespace_closers(source[:tokens[start][1]])
+            if tail != [t for t, _, _ in _lean_tokens(closers)]:
+                return None
+        if expected and name != expected:
+            # Old prompts duplicated in statement may label a helper def or
+            # include a binder in the name. Only one theorem with one hole
+            # unambiguously identifies the goal in such data.
+            goals = [pos for _, pos, _ in declarations if tokens[pos][0] != "def"]
+            if not (legacy and hole and len(goals) == 1 and tokens[start][0] in {"theorem", "lemma"}):
+                return None
+        if names:
+            scopes = _lean_scopes(source[:tokens[start][1]])
+            path = [scope for kind, scope in scopes if kind == "namespace"]
+            if names[0] != ".".join([*path, name]):
+                return None
+        header = source[:tokens[assign][2]] if assign < len(tokens) else source + " :="
+        if full_header and header != full_header[1]:
+            return None
+        return name, header
+    except ValueError:
+        return None
+
+
+def bind_lean4_response(response: str, task: dict[str, Any]) -> str | None:
+    """Use the same trusted target for tool diagnostics and the final reward."""
+    target = resolve_lean4_target(task)
+    if target is None or has_explicit_cot_leak(response):
+        return None
+    name, header = target
+    # Source files may contain fenced examples inside Lean doc comments.
+    # A response that starts with the trusted source is already raw Lean.
+    candidate = response.strip()
+    if candidate.startswith(("```lean4\n" + header, "```lean\n" + header)) and candidate.endswith("\n```"):
+        candidate = candidate.split("\n", 1)[1][:-4].strip()
+    elif not candidate.startswith(header):
+        blocks = _LEAN_BLOCK_RE.findall(candidate)
+        candidate = (blocks[-1] if blocks else extract_code_block(candidate)).strip()
+    return _bind_lean_proof(candidate, header, name)
+
+
+def _bind_lean_proof(code: str, header: str, name: str) -> str | None:
+    """Keep the trusted context/type and embed ONLY the candidate's proof term."""
     try:
         trusted, candidate = _lean_tokens(header), _lean_tokens(code)
         if any(t.strip("«»") in _LEAN_UNTRUSTED_COMMANDS for t, _, _ in trusted + candidate):
@@ -269,7 +375,7 @@ def _bind_lean_proof(code: str, statement: str, required_name: str | None) -> st
             return None
         _, t_start, t_assign = target
         _, c_start, c_assign = submitted
-        if c_assign == len(candidate):
+        if t_assign != len(trusted) - 1 or c_assign == len(candidate):
             return None
         if [t[0] for t in trusted[t_start:t_assign]] != [t[0] for t in candidate[c_start:c_assign]]:
             return None
@@ -1399,45 +1505,14 @@ def verify_lean4_proof(
     their original prompt (or an explicit statement); otherwise fail closed.
     This guards proof integrity, not execution of arbitrary hostile Lean plugins.
     """
-    if has_explicit_cot_leak(response):
-        return 0.0
+    task = {"required_header": required_header, "statement": statement, "prompt": prompt}
+    return _verify_lean4_task(response, task, timeout_seconds=timeout_seconds)
+
+
+def _verify_lean4_task(response: str, task: dict[str, Any], *, timeout_seconds: float) -> float:
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         return 0.0
-    blocks = _LEAN_BLOCK_RE.findall(response)
-    candidate = (blocks[-1] if blocks else extract_code_block(response)).strip()
-    if not candidate:
-        return 0.0
-    # Only trusted task fields supply the goal. Never infer it from the answer.
-    header_is_full = bool(required_header and extract_lean4_statement(required_header))
-    required_name = required_header.strip() if required_header and not header_is_full else None
-    trusted_source = statement or (required_header if header_is_full else prompt)
-    if not trusted_source:
-        return 0.0
-    if required_name and statement is None and not header_is_full:
-        # Legacy prompt-only tasks sometimes recorded a preceding helper `def` name or
-        # a token glued to `(` (e.g. `foo(f`) in `required_header`. Still bind strictly
-        # to the trusted prompt's target theorem/lemma rather than failing on the label.
-        named = extract_lean4_statement(trusted_source, required_name=required_name)
-        inferred = extract_lean4_statement(trusted_source, required_name=None)
-        if inferred is not None:
-            if named is None:
-                required_name = None
-            elif named[0] != inferred[0]:
-                try:
-                    n_toks = _lean_tokens(named[1])
-                    n_decl = _lean_declaration(n_toks, named[0])
-                    i_toks = _lean_tokens(inferred[1])
-                    i_decl = _lean_declaration(i_toks, inferred[0])
-                    if (
-                        n_decl is not None
-                        and i_decl is not None
-                        and n_toks[n_decl[1]][0] == "def"
-                        and i_toks[i_decl[1]][0] != "def"
-                    ):
-                        required_name = None
-                except ValueError:
-                    pass
-    code = _bind_lean_proof(candidate, trusted_source, required_name)
+    code = bind_lean4_response(response, task)
     if code is None:
         return 0.0
 
@@ -1658,20 +1733,7 @@ def score_verifiable_task(
             timeout_seconds=float(task.get("timeout_seconds", 1.5)),
         )
     if kind in ("lean4", "lean4_v4331", "lean4_v4341"):
-        req_header = task.get("required_header") or vp.get("required_header")
-        stmt = (
-            task.get("statement")
-            or task.get("lean_statement")
-            or vp.get("formal_statement")
-            or vp.get("statement")
-        )
-        return verify_lean4_proof(
-            response_text,
-            required_header=req_header,
-            statement=stmt,
-            prompt=task.get("prompt"),
-            timeout_seconds=float(task.get("timeout_seconds", 4.0)),
-        )
+        return _verify_lean4_task(response_text, task, timeout_seconds=float(task.get("timeout_seconds", 4.0)))
     if kind == "livebench":
         return verify_livebench_task(
             response_text,
@@ -1683,11 +1745,20 @@ def score_verifiable_task(
         return verify_graphwalks_set(response_text, gw_gold)
     if kind in ("livecodebench", "code_lcb"):
         cases, func_name = _normalize_lcb_test_cases(task)
+        timeout_seconds = float(task.get("timeout_seconds", 3.0))
+        if kind == "code_lcb" and "timeout_seconds" not in task and cases and not func_name:
+            from src.rl_v3.sandbox import is_bwrap_available
+
+            # Each stdin case starts a fresh sandbox and interpreter. Allow 80 ms
+            # per case for large suites, bounded by a 15 s total wall-clock budget.
+            first_type = str(cases[0].get("testtype") or "stdin").strip().lower()
+            if first_type == "stdin" and is_bwrap_available():
+                timeout_seconds = max(timeout_seconds, min(15.0, 0.08 * len(cases)))
         return verify_livecodebench_task(
             response_text,
             cases,
             func_name=func_name,
-            timeout_seconds=float(task.get("timeout_seconds", 3.0)),
+            timeout_seconds=timeout_seconds,
         )
     if kind == "docker_swe_test":
         raise NotImplementedError("docker_swe_test requires an isolated Docker SWE container runner")

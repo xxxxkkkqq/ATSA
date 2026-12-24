@@ -139,6 +139,8 @@ def build_bwrap_command(
     for py_root in _discover_python_ro_roots(exe):
         cmd.extend(["--ro-bind", py_root, py_root])
 
+    # Set up the private /tmp before binding trusted files from a checkout there.
+    cmd.extend(["--tmpfs", "/tmp"])
     for extra in ro_extra_paths:
         p_str = str(Path(extra).resolve())
         if os.path.exists(p_str):
@@ -153,8 +155,6 @@ def build_bwrap_command(
             "/dev",
             "--proc",
             "/proc",
-            "--tmpfs",
-            "/tmp",
             "--chdir",
             workspace_mount,
             "--unshare-net",
@@ -313,3 +313,51 @@ def run_sandboxed_python(
         kwargs["pass_fds"] = pass_fds
 
     return subprocess.run(cmd, **kwargs)
+
+
+def run_sandboxed_shell(
+    command: str,
+    *,
+    workspace_dir: Path,
+    python_bin: str | None = None,
+    timeout_seconds: float = 3.5,
+    mem_mb: int | None = None,
+    fsize_mb: int | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a shell command strictly inside an isolated `bwrap` `/workspace` namespace.
+
+    Fails closed when `bwrap` kernel isolation is unavailable so arbitrary shell commands
+    never execute directly on the host filesystem.
+    """
+    exe = python_bin or sys.executable
+    if not is_bwrap_available(exe):
+        return subprocess.CompletedProcess(
+            args=["bash", "-c", command],
+            returncode=126,
+            stdout="",
+            stderr=(
+                "SandboxError: shell execution requires bwrap kernel namespace isolation; "
+                "use structured workspace tools (`read_file`, `edit_file`, `run_tests`, `run_python`)."
+            ),
+        )
+    eff_mem = runtime.SANDBOX_MEM_MB if mem_mb is None else int(mem_mb)
+    eff_fsize = runtime.SANDBOX_FSIZE_MB if fsize_mb is None else int(fsize_mb)
+    py_dir = str(Path(exe).resolve().parent)
+    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+    env = sandboxed_env({"PATH": f"{py_dir}:{base_path}", "LC_ALL": "C"})
+    cmd = build_bwrap_command(
+        ["/bin/bash", "-c", command],
+        workspace_dir=workspace_dir,
+        python_bin=exe,
+    )
+    return subprocess.run(
+        cmd,
+        env=env,
+        preexec_fn=_make_rlimit_preexec(
+            cpu_seconds=timeout_seconds, mem_mb=eff_mem, fsize_mb=eff_fsize
+        ),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=float(timeout_seconds),
+    )

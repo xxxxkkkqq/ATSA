@@ -15,6 +15,7 @@ Supports 6 domain tracks with persistent per-episode workspaces:
 from __future__ import annotations
 
 import ast
+import builtins
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
@@ -40,24 +41,19 @@ from src.agentic_rl import (
     render_harness_system_prompt,
     virtualize_code_for_os,
 )
-from src.rl_v3.sandbox import is_bwrap_available, run_sandboxed_python
+from src.rl_v3.sandbox import is_bwrap_available, run_sandboxed_python, run_sandboxed_shell
 from src.rl_v3.tasks import classify_rl_task_track
-from src.rlvr_python_grader import grade_python_solution
 from src.rlvr_verifiers import (
     DEFAULT_LEAN_BIN,
     FALLBACK_LEAN_BIN,
-    _LEAN_BLOCK_RE,
     _STD_LEAN_PRELUDE,
-    _bind_lean_proof,
     _get_lean_lsp_worker,
     _lean_axioms_clean,
-    _lean_declaration,
     _lean_tokens,
-    _normalize_lcb_test_cases,
     _resolve_mathlib_lean_path,
     _strip_standard_lean_prelude,
     extract_code_block,
-    extract_lean4_statement,
+    bind_lean4_response,
     has_explicit_cot_leak,
 )
 
@@ -68,7 +64,7 @@ MATH_STEM_SYSTEM_PROMPT = (
     "You are an autonomous mathematical, scientific, and logical reasoning engine.\n"
     "You may answer directly when confident, OR invoke tools in standard ChatML `<tool_call>` blocks:\n"
     '- `<tool_call>{"name": "run_python", "arguments": {"code": "<python code>"}}</tool_call>` '
-    "(stateful `/workspace` Python interpreter; variables/files saved in `/workspace` persist across turns)\n"
+    "(each call starts a fresh Python process. Files in `/workspace` persist across turns.)\n"
     '- `<tool_call>{"name": "search_knowledge", "arguments": {"query": "<theorem or API query>"}}</tool_call>`\n'
     "When finished, present your clear final answer (`\\boxed{...}` or `Final Answer: ...`) with no `<tool_call>`."
 )
@@ -91,6 +87,7 @@ SWE_WORKSPACE_SYSTEM_PROMPT = (
     '(or `{"path": "solution.py", "content": "<full file>"}`)\n'
     '- `<tool_call>{"name": "run_tests", "arguments": {}}</tool_call>`\n'
     '- `<tool_call>{"name": "run_python", "arguments": {"code": "<python snippet>"}}</tool_call>`\n'
+    '- `<tool_call>{"name": "bash", "arguments": {"command": "<shell command in /workspace>"}}</tool_call>`\n'
     "Once `solution.py` passes your checks and handles edge cases, output your final ```python ... ``` solution (or final summary after updating `solution.py`) without any `<tool_call>`."
 )
 
@@ -166,6 +163,15 @@ def parse_chatml_tool_call(text: str) -> ParsedToolCall | None:
         "execute_python": "run_python",
         "bash_python": "run_python",
         "code_interpreter": "run_python",
+        "bash": "run_shell",
+        "bash_terminal": "run_shell",
+        "shell": "run_shell",
+        "terminal": "run_shell",
+        "run_command": "run_shell",
+        "exec_command": "run_shell",
+        "shell_command": "run_shell",
+        "command_execution": "run_shell",
+        "run_terminal_cmd": "run_shell",
         "search_knowledge": "search_knowledge",
         "search_docs": "search_knowledge",
         "web_search": "search_knowledge",
@@ -176,17 +182,32 @@ def parse_chatml_tool_call(text: str) -> ParsedToolCall | None:
         "lean_check": "check_lean4",
         "list_files": "list_files",
         "ls": "list_files",
+        "glob": "list_files",
         "read_file": "read_file",
+        "read": "read_file",
+        "cat": "read_file",
         "view_file": "read_file",
         "open_file": "read_file",
         "edit_file": "edit_file",
+        "edit": "edit_file",
+        "write": "edit_file",
         "write_file": "edit_file",
         "patch_file": "edit_file",
+        "str_replace_editor": "edit_file",
+        "str_replace": "edit_file",
         "run_tests": "run_tests",
         "pytest": "run_tests",
         "test": "run_tests",
+        "submit": "submit",
+        "submit_answer": "submit",
+        "finish": "submit",
+        "taskstop": "submit",
     }
     canonical = alias_map.get(norm)
+    if canonical == "run_shell":
+        cmd_val = str(args.get("command") or args.get("cmd") or args.get("value") or "").strip()
+        if cmd_val.lower() == "submit":
+            canonical = "submit"
     if canonical is None:
         return ParsedToolCall(
             name="invalid",
@@ -415,71 +436,6 @@ def split_public_and_heldout_tests(test_code: str) -> tuple[str, list[str]]:
     return smoke, full_units
 
 
-def evaluate_python_test_units(
-    candidate_code: str,
-    test_code: str,
-    *,
-    max_units: int | None = None,
-    timeout_seconds: float = 2.5,
-    python_bin: str | None = None,
-) -> tuple[bool, float, str]:
-    """Run Python unit tests via the unforgeable two-phase grader (strict binary `{0.0, 1.0}`).
-
-    NEVER writes held-out tests to `/workspace` and NEVER parses stdout JSON from untrusted code.
-    """
-    sol = extract_code_block(candidate_code) or candidate_code.strip()
-    if not sol or not (test_code or "").strip():
-        return False, 0.0, "Empty solution or missing test suite."
-
-    _, units = split_public_and_heldout_tests(test_code)
-    if max_units is not None and max_units > 0 and units:
-        selected_code = "\n\n".join(units[:max_units])
-        total_label = min(len(units), max_units)
-    else:
-        selected_code = test_code
-        total_label = max(1, len(units))
-
-    exe = python_bin or sys.executable
-    all_ok = grade_python_solution(
-        sol,
-        selected_code,
-        python_bin=exe,
-        timeout_seconds=timeout_seconds,
-    )
-    if all_ok:
-        return True, 1.0, f"PASS ({total_label}/{total_label} checks passed)."
-    return False, 0.0, f"FAIL (0/{total_label} binary verification failed)."
-
-
-def evaluate_lcb_case_fraction(
-    candidate_code: str,
-    task: dict[str, Any],
-    *,
-    timeout_seconds: float = 3.0,
-    python_bin: str | None = None,
-) -> tuple[bool, float, str]:
-    """Strictly binary LiveCodeBench verifier wrapper (`{0.0, 1.0}`, zero partial credit)."""
-    from src.rlvr_verifiers import verify_livecodebench_task
-
-    sol = extract_code_block(candidate_code) or candidate_code.strip()
-    cases, func_name = _normalize_lcb_test_cases(task)
-    if not sol or not cases:
-        return False, 0.0, "Missing candidate code or LCB cases."
-    wrapped = f"```python\n{sol}\n```"
-    if (
-        verify_livecodebench_task(
-            wrapped,
-            cases,
-            func_name=func_name,
-            timeout_seconds=timeout_seconds,
-            python_bin=python_bin,
-        )
-        >= 1.0
-    ):
-        return True, 1.0, f"PASS ({len(cases)}/{len(cases)} I/O cases)."
-    return False, 0.0, f"FAIL (failed strict all-cases I/O verification over {len(cases)} cases)."
-
-
 def inspect_lean4_proof_diagnostics(
     candidate_text: str,
     task: dict[str, Any],
@@ -490,50 +446,7 @@ def inspect_lean4_proof_diagnostics(
 
     Returns ``(passed, error_count, feedback_message)``.
     """
-    blocks = _LEAN_BLOCK_RE.findall(candidate_text)
-    cand = (blocks[-1] if blocks else (extract_code_block(candidate_text) or candidate_text)).strip()
-    if not cand:
-        return False, 4, "Lean 4 Error: empty proof candidate."
-
-    vp = task.get("verifier_payload") or {}
-    required_header = task.get("required_header") or vp.get("required_header")
-    statement = (
-        task.get("statement")
-        or task.get("lean_statement")
-        or vp.get("formal_statement")
-        or vp.get("statement")
-    )
-    prompt = task.get("prompt")
-
-    header_is_full = bool(required_header and extract_lean4_statement(required_header))
-    required_name = required_header.strip() if required_header and not header_is_full else None
-    trusted_source = statement or (required_header if header_is_full else prompt)
-    if not trusted_source:
-        return False, 4, "Lean 4 Error: task has no trusted formal statement."
-
-    if required_name and statement is None and not header_is_full:
-        named = extract_lean4_statement(trusted_source, required_name=required_name)
-        inferred = extract_lean4_statement(trusted_source, required_name=None)
-        if inferred is not None:
-            if named is None:
-                required_name = None
-            elif named[0] != inferred[0]:
-                try:
-                    n_toks = _lean_tokens(named[1])
-                    n_decl = _lean_declaration(n_toks, named[0])
-                    i_toks = _lean_tokens(inferred[1])
-                    i_decl = _lean_declaration(i_toks, inferred[0])
-                    if (
-                        n_decl is not None
-                        and i_decl is not None
-                        and n_toks[n_decl[1]][0] == "def"
-                        and i_toks[i_decl[1]][0] != "def"
-                    ):
-                        required_name = None
-                except ValueError:
-                    pass
-
-    bound_code = _bind_lean_proof(cand, trusted_source, required_name)
+    bound_code = bind_lean4_response(candidate_text, task)
     if bound_code is None:
         return (
             False,
@@ -682,26 +595,177 @@ def system_prompt_for_task(task: dict[str, Any]) -> str:
     return MATH_STEM_SYSTEM_PROMPT
 
 
+def _code_signature(task: dict[str, Any]) -> str | None:
+    """Return a missing public declaration, '' for intact tasks, or None for ambiguous ones."""
+    source = task.get("source_dataset")
+    prompt = str(task.get("prompt") or "")
+    payload = task.get("verifier_payload") or {}
+    if source == "prev_rl/phase4a/rlvr-code-tests":
+        declaration = str(payload.get("function_decl") or "").strip()
+    elif source == "prev_rl/phase4b/rlvr-code-tests":
+        match = re.search(r"Required function signature:\n```python\n([^\n]+)\n```", prompt)
+        if not match:  # Repair prompts already provide the implementation.
+            return ""
+        declaration = match[1]
+    else:
+        return ""
+
+    # Tests can veto a public signature, but never provide text for a prompt.
+    if not re.fullmatch(r"def \w+\(.*\)(?: -> .+)?:", declaration):
+        return None
+    try:
+        function = ast.parse(declaration + " pass").body[0]
+        tests = ast.parse(str(payload.get("test_code") or ""))
+    except (SyntaxError, ValueError):
+        return None
+    helpers = {node.name for node in ast.walk(tests) if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+    calls = [
+        node for node in ast.walk(tests)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id not in helpers
+    ]
+    matches = [call for call in calls if call.func.id == function.name]
+    if not matches:
+        # Some older metadata contains a placeholder even for explicit public class APIs.
+        if source == "prev_rl/phase4a/rlvr-code-tests":
+            public_names = {call.func.id for call in calls} - set(vars(builtins))
+            if any(re.search(rf"\b{name}\s*\(|`{name}` class\b", prompt) for name in public_names):
+                return ""
+        return None
+
+    args = function.args
+    if args.vararg or args.kwarg or args.posonlyargs or args.kwonlyargs:
+        return None
+    names = [arg.arg for arg in args.args]
+    required = set(names[:len(names) - len(args.defaults)])
+    for call in matches:
+        positional = len(call.args)
+        if positional > len(names) or any(isinstance(arg, ast.Starred) for arg in call.args):
+            return None
+        keywords = {kw.arg for kw in call.keywords}
+        if not keywords.issubset(names[positional:]) or not required.issubset(keywords.union(names[:positional])):
+            return None
+    if source == "prev_rl/phase4b/rlvr-code-tests" or declaration[4:-1] in prompt:
+        return ""
+    return declaration
+
+
+def has_unverified_code_signature(task: dict[str, Any]) -> bool:
+    return _code_signature(task) is None
+
+
+# Only strip known dataset instructions on their own final line. Preserve all
+# task-specific requirements, examples, signatures and input/output conventions.
+_DIRECT_CODE_FOOTERS = {
+    "Write a complete, self-contained Python function satisfying the specification. "
+    "Output the implementation enclosed in a single ```python ``` code block.": "",
+    "Implement `task_func` in Python. Output the implementation enclosed in a single ```python ``` code block.":
+        "Implement `task_func` in Python.",
+    "Verify your solution on sample and boundary inputs using Python execution, "
+    "then submit the complete self-contained Python implementation.": "",
+    "Run and debug the code in the Python sandbox, identify the root cause, "
+    "and submit the complete fixed Python implementation.": "Find and fix the bug.",
+    "Use the Python sandbox to test edge cases, then submit your complete implementation defining `solve_io`.":
+        "Implement `solve_io`.",
+    "You may test edge cases in Python or search library documentation before finishing. When ready, "
+    "submit the complete self-contained Python implementation (including required imports and `task_func`).":
+        "Include the required imports and `task_func`.",
+    "Write a clean Python 3 solution inside a ```python``` code block.": "",
+}
+_MATH_TOOL_FOOTER = (
+    "\nYou may write Python/SymPy scripts or search mathematical theorems to verify your calculation, "
+    "then submit the exact final value."
+)
+
+
 def render_user_prompt_for_task(task: dict[str, Any]) -> str:
     base_prompt = str(task.get("prompt") or "").strip()
     track = classify_rl_task_track(task)
+    direct = task.get("direct_answer")
+    if track == "code_algo":
+        if direct:
+            body, newline, footer = base_prompt.rpartition("\n")
+            if newline and footer in _DIRECT_CODE_FOOTERS:
+                base_prompt = (body + "\n" + _DIRECT_CODE_FOOTERS[footer]).rstrip()
+        declaration = _code_signature(task)
+        if declaration:
+            base_prompt += f"\n\nRequired function signature:\n```python\n{declaration}\n```"
+    if track == "lean4_formal":
+        # The verifier binds a complete declaration to the trusted, unmodified task.
+        preamble, fence, code = base_prompt.partition("```")
+        base_prompt = re.sub(
+            r"Output ONLY the tactic proof block replacing `sorry`(?: \(or the completed declaration\(s\)\))?\.",
+            "Output the completed declaration with its original signature.",
+            preamble,
+        ) + fence + code
+        if "Output the complete verified `lean4` code block" in preamble:
+            return base_prompt
+    if direct:
+        style = task.get("prompt_style", 0)
+        if not isinstance(style, int) or style not in (1, 2):
+            style = 0
+        if track == "math_tir":
+            base_prompt = base_prompt.removesuffix("\nPut your final answer in \\boxed{}.").rstrip()
+            if base_prompt.endswith(_MATH_TOOL_FOOTER):
+                base_prompt = base_prompt.removesuffix(_MATH_TOOL_FOOTER).rstrip() + "\nGive the exact final value."
+            suffix = (
+                r"Give a concise solution and put your final answer in \boxed{...}.",
+                r"Solve briefly. Final answer in \boxed{...}.",
+                r"Can you work this out briefly and put the answer in \boxed{...}?",
+            )[style]
+        elif track == "lean4_formal":
+            suffix = (
+                "Return the complete Lean 4 proof in a single ```lean4 code block. "
+                "Preserve the theorem signature and do not use sorry or admit."
+            )
+        elif track == "code_algo":
+            suffix = (
+                "Return only the complete, self-contained Python 3 solution in a single ```python code block.",
+                "Python 3, please. Just one ```python block with the full solution.",
+                "Can you write this in Python 3? Just send the whole solution in one ```python block.",
+            )[style]
+        elif task.get("verifier_type") == "mcq":
+            suffix = r"Give a concise solution and put the single correct option letter in \boxed{...}."
+        else:
+            suffix = "Return only the final answer in the requested format."
+        return f"{base_prompt}\n\n{suffix}"
+    style = task.get("prompt_style", 0)
+    if not isinstance(style, int) or style not in (1, 2):
+        style = 0
     if track == "swe_workspace":
-        return (
-            f"{base_prompt}\n\n"
+        notice = (
             "[Workspace Notice: `/workspace/solution.py` contains the current starter/buggy implementation "
             "and `/workspace/smoke_check.py` provides basic smoke checks. Inspect, repair `solution.py`, "
-            "verify with `run_tests`, and then provide the final clean implementation.]"
+            "verify with `run_tests`, and then provide the final clean implementation.]",
+            "[Workspace: inspect and fix `/workspace/solution.py`, run `run_tests` (`smoke_check.py`), "
+            "and finish once verified.]",
+            "[Check `/workspace/solution.py` and `/workspace/smoke_check.py` — can you patch the bug, "
+            "run the tests, and wrap up cleanly?]",
+        )[style]
+        return (
+            f"{base_prompt}\n\n"
+            f"{notice}"
         )
+    if track == "code_algo" and style in (1, 2):
+        hint = (
+            "Test edge cases if needed, then output one self-contained ```python block.",
+            "Feel free to test in `/workspace` first, then send the full solution in one ```python block.",
+        )[style - 1]
+        return f"{base_prompt}\n\n{hint}"
+    if track == "math_tir" and style in (1, 2):
+        hint = (
+            r"Use tools only if needed; put the exact final answer in \boxed{...}.",
+            r"Can you verify and put the final value in \boxed{...}?",
+        )[style - 1]
+        return f"{base_prompt}\n\n{hint}"
     return base_prompt
 
 
 def build_track_prompt_ids(tok: Any, task: dict[str, Any]) -> list[int]:
     """Render ChatML system + user prefix token IDs tailored to `task`'s RL v3 track."""
-    sys_prompt = system_prompt_for_task(task)
+    system = "" if task.get("direct_answer") else f"<|im_start|>system\n{system_prompt_for_task(task)}<|im_end|>\n"
     user_prompt = render_user_prompt_for_task(task)
     rendered = (
-        f"<|im_start|>system\n{sys_prompt}<|im_end|>\n"
-        f"<|im_start|>user\n{user_prompt}<|im_end|>\n"
+        f"{system}<|im_start|>user\n{user_prompt}<|im_end|>\n"
         f"<|im_start|>assistant\n"
     )
     return list(tok.encode(rendered, add_special_tokens=False))
@@ -714,7 +778,6 @@ class TurnStepOutcome:
     done: bool
     is_tool_call: bool
     observation_text: str = ""
-    turn_potential: float = 0.0
     had_error: bool = False
     submitted_answer: str | None = None
 
@@ -738,12 +801,15 @@ class EpisodeEnvSession:
     had_execution_error: bool = field(default=False, init=False)
     protocol_errors: int = field(default=0, init=False)
     cot_leaked: bool = field(default=False, init=False)
-    turn_potentials: list[float] = field(default_factory=list, init=False)
     turn_had_error: list[bool] = field(default_factory=list, init=False)
     submitted_answers: list[str] = field(default_factory=list, init=False)
     final_answer_text: str = field(default="", init=False)
     final_answer_token_ids: list[int] = field(default_factory=list, init=False)
     ended_on_tool_call: bool = field(default=False, init=False)
+    truncated: bool = field(default=False, init=False)
+    had_repetition_collapse: bool = field(default=False, init=False)
+    _last_tool_sig: str = field(default="", init=False, repr=False)
+    _repeat_tool_streak: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.track = classify_rl_task_track(self.task)
@@ -858,19 +924,27 @@ class EpisodeEnvSession:
         turn_token_ids: list[int],
         *,
         is_final_allowed_turn: bool,
+        truncated: bool = False,
     ) -> TurnStepOutcome:
         """Process one assistant turn, executing any requested tool in `/dev/shm`."""
         self.turns_used += 1
-        prev_potential = self.turn_potentials[-1] if self.turn_potentials else 0.0
+        # A cut-off action is terminal. Never execute a partial call or turn
+        # its prefix into a fresh tool observation for the next decode.
+        self.truncated = truncated
+        is_final_allowed_turn = is_final_allowed_turn or truncated or bool(self.task.get("direct_answer"))
         text = (turn_text or "").strip()
 
         if has_explicit_cot_leak(text, turn_token_ids):
             self.cot_leaked = True
             self.final_answer_text = text
             self.final_answer_token_ids = list(turn_token_ids)
-            self.turn_potentials.append(0.0)
             self.turn_had_error.append(True)
-            return TurnStepOutcome(done=True, is_tool_call=False, turn_potential=0.0, had_error=True)
+            return TurnStepOutcome(done=True, is_tool_call=False, had_error=True)
+
+        from src.rl_v3.objectives import has_repetition_collapse
+
+        if has_repetition_collapse(text):
+            self.had_repetition_collapse = True
 
         if self.track == "agentic_ood_harness":
             return self._step_ood_harness_turn(text, turn_token_ids, is_final_allowed_turn=is_final_allowed_turn)
@@ -880,123 +954,231 @@ class EpisodeEnvSession:
             self.final_answer_text = text
             self.final_answer_token_ids = list(turn_token_ids)
             self.ended_on_tool_call = False
-            self.turn_potentials.append(prev_potential)
             self.turn_had_error.append(False)
-            return TurnStepOutcome(done=True, is_tool_call=False, turn_potential=prev_potential)
+            return TurnStepOutcome(done=True, is_tool_call=False)
 
-        if is_final_allowed_turn:
-            self.final_answer_text = text
-            self.final_answer_token_ids = list(turn_token_ids)
-            self.ended_on_tool_call = True
-            self.turn_potentials.append(prev_potential)
-            self.turn_had_error.append(True)
-            return TurnStepOutcome(done=True, is_tool_call=True, turn_potential=prev_potential, had_error=True)
+        if parsed.name == "submit" and not truncated and not self.task.get("direct_answer"):
+            s_args = parsed.arguments if isinstance(parsed.arguments, dict) else {}
+            sub_ans = str(
+                s_args.get("answer")
+                or s_args.get("final_answer")
+                or s_args.get("solution")
+                or s_args.get("code")
+                or s_args.get("value")
+                or ""
+            ).strip()
+            if not sub_ans and self.track == "swe_workspace" and self.workspace_edited:
+                sub_ans = "Submitted updated solution.py."
+            if sub_ans:
+                self.final_answer_text = sub_ans
+                self.final_answer_token_ids = list(turn_token_ids)
+                self.ended_on_tool_call = False
+                self.turn_had_error.append(False)
+                return TurnStepOutcome(
+                    done=True,
+                    is_tool_call=False,
+                    submitted_answer=sub_ans,
+                )
 
         if parsed.name == "invalid":
             self.protocol_errors += 1
             self.had_execution_error = True
-            self.turn_potentials.append(prev_potential)
+        if is_final_allowed_turn:
+            self.final_answer_text = text
+            self.final_answer_token_ids = list(turn_token_ids)
+            self.ended_on_tool_call = True
+            self.turn_had_error.append(True)
+            return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
+
+        if parsed.name == "invalid":
             self.turn_had_error.append(True)
             return TurnStepOutcome(
                 done=False,
                 is_tool_call=True,
                 observation_text=f"ToolCallError: {parsed.parse_error}",
-                turn_potential=prev_potential,
                 had_error=True,
             )
 
+        try:
+            tool_sig = f"{parsed.name}:{json.dumps(parsed.arguments, sort_keys=True, default=str)}"
+        except TypeError:
+            tool_sig = f"{parsed.name}:{parsed.arguments!r}"
+        if tool_sig == self._last_tool_sig:
+            self._repeat_tool_streak += 1
+        else:
+            self._last_tool_sig = tool_sig
+            self._repeat_tool_streak = 1
+        if self._repeat_tool_streak >= 3:
+            self.final_answer_text = text
+            self.final_answer_token_ids = list(turn_token_ids)
+            self.ended_on_tool_call = True
+            self.had_execution_error = True
+            self.turn_had_error.append(True)
+            return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
+
         self.tool_calls_count += 1
-        obs, pot, had_err = self._execute_chatml_tool(parsed, prev_potential)
+        try:
+            obs, had_err = self._execute_chatml_tool(parsed)
+        except (OSError, ValueError, TypeError) as exc:
+            obs, had_err = f"ToolExecutionError: {type(exc).__name__}: {exc}", True
+        if self._repeat_tool_streak == 2 and had_err:
+            obs = (
+                f"{obs}\n[Warning: Identical failing command repeated. "
+                "Inspect the error above and change the command, path, or tool.]"
+            )
         if had_err:
             self.had_execution_error = True
-        self.turn_potentials.append(pot)
         self.turn_had_error.append(had_err)
         return TurnStepOutcome(
             done=False,
             is_tool_call=True,
             observation_text=obs,
-            turn_potential=pot,
             had_error=had_err,
         )
 
-    def _execute_chatml_tool(
-        self, parsed: ParsedToolCall, prev_potential: float
-    ) -> tuple[str, float, bool]:
-        args = parsed.arguments
+    @staticmethod
+    def _safe_int(val: Any, default: int) -> int:
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            return int(val)
+        except (ValueError, TypeError):
+            return default
+
+    def _execute_chatml_tool(self, parsed: ParsedToolCall) -> tuple[str, bool]:
+        args = parsed.arguments if isinstance(parsed.arguments, dict) else {}
         if parsed.name == "run_python":
             code = str(args.get("code") or args.get("script") or args.get("python") or args.get("value") or "").strip()
             if not code:
-                return "ToolCallError: `run_python` requires a non-empty `code` argument.", prev_potential, True
-            out, had_err = self._run_python_in_workspace(code)
-            return out, prev_potential, had_err
+                return "ToolCallError: `run_python` requires a non-empty `code` argument.", True
+            return self._run_python_in_workspace(code)
+
+        if parsed.name == "run_shell":
+            command = str(args.get("command") or args.get("cmd") or args.get("value") or "").strip()
+            if not command:
+                return "ToolCallError: `bash` requires a non-empty `command` argument.", True
+            ws = self._ensure_workspace()
+            try:
+                proc = run_sandboxed_shell(
+                    command,
+                    workspace_dir=ws,
+                    python_bin=self.resources.python_bin,
+                    timeout_seconds=self.sandbox_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                return f"TimeoutExpired: command exceeded {self.sandbox_timeout:.1f}s.", True
+            except OSError as exc:
+                return f"SandboxError: {exc}", True
+            sol_p = ws / "solution.py"
+            if sol_p.is_file() and self.initial_solution_hash:
+                cur_h = hashlib.sha256(sol_p.read_bytes()).hexdigest()
+                if cur_h != self.initial_solution_hash:
+                    self.workspace_edited = True
+            out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+            had_err = proc.returncode != 0
+            if proc.returncode != 0:
+                out = f"[exit code {proc.returncode}]\n{out}".strip()
+            elif not out:
+                out = "(Command exited 0 with 0 stdout bytes.)"
+            return out[:3600], had_err
 
         if parsed.name == "search_knowledge":
             query = str(args.get("query") or args.get("q") or args.get("value") or "").strip()
-            return self.resources.search_knowledge(query, top_k=3), prev_potential, False
+            return self.resources.search_knowledge(query, top_k=3), False
 
         if parsed.name == "check_lean4":
             proof = str(args.get("proof") or args.get("code") or args.get("value") or "").strip()
             if not proof:
-                return "ToolCallError: `check_lean4` requires a `proof` string.", 0.0, True
+                return "ToolCallError: `check_lean4` requires a `proof` string.", True
             ok, _, feedback = inspect_lean4_proof_diagnostics(
                 proof, self.task, timeout_seconds=min(self.sandbox_timeout, 4.0)
             )
-            return feedback, 0.0, not ok
+            return feedback, not ok
 
         if parsed.name == "list_files":
-            target = self._resolve_safe_path(str(args.get("path") or "."))
+            rel_path = str(args.get("path") or ".")
+            target = self._resolve_safe_path(rel_path)
             if target is None or not target.exists():
-                return "PathError: directory outside `/workspace` or does not exist.", prev_potential, True
+                return "PathError: directory outside `/workspace` or does not exist.", True
+            if not target.is_dir():
+                return (
+                    f"NotADirectoryError: `{target.name}` is a file ({target.stat().st_size}B), not a directory. "
+                    "Use `read_file` to inspect it.",
+                    True,
+                )
             entries = sorted(p.name + ("/" if p.is_dir() else f" ({p.stat().st_size}B)") for p in target.iterdir())
-            return "Files in `/workspace`:\n" + "\n".join(entries), prev_potential, False
+            return "Files in `/workspace`:\n" + "\n".join(entries), False
 
         if parsed.name == "read_file":
-            rel = str(args.get("path") or args.get("file") or "solution.py")
+            rel = str(args.get("path") or args.get("file_path") or args.get("filePath") or args.get("file") or "solution.py")
             target = self._resolve_safe_path(rel)
             if target is None or not target.is_file():
-                return f"FileNotFoundError: {rel!r} not found in `/workspace`.", prev_potential, True
+                return f"FileNotFoundError: {rel!r} not found in `/workspace`.", True
             all_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-            s_line = max(1, int(args.get("start_line") or 1))
-            e_line = min(len(all_lines), int(args.get("end_line") or min(len(all_lines), s_line + 199)))
+            if not all_lines:
+                return f"File `{target.name}` is empty (0 lines).", False
+            raw_start = args.get("start_line") if "start_line" in args else args.get("offset")
+            s_line = max(1, min(len(all_lines), self._safe_int(raw_start, 1)))
+            if "end_line" in args:
+                raw_end = self._safe_int(args.get("end_line"), min(len(all_lines), s_line + 199))
+            elif "limit" in args:
+                raw_end = s_line + max(1, self._safe_int(args.get("limit"), 200)) - 1
+            else:
+                raw_end = min(len(all_lines), s_line + 199)
+            e_line = max(s_line, min(len(all_lines), raw_end))
             numbered = [f"{ln_no:4d}: {all_lines[ln_no - 1]}" for ln_no in range(s_line, e_line + 1)]
-            return f"File `{target.name}` (lines {s_line}-{e_line} of {len(all_lines)}):\n" + "\n".join(numbered), prev_potential, False
+            return f"File `{target.name}` (lines {s_line}-{e_line} of {len(all_lines)}):\n" + "\n".join(numbered), False
 
         if parsed.name == "edit_file":
-            rel = str(args.get("path") or args.get("file") or "solution.py")
+            rel = str(args.get("path") or args.get("file_path") or args.get("filePath") or args.get("file") or "solution.py")
             target = self._resolve_safe_path(rel)
             if target is None or target.name == "smoke_check.py":
-                return f"PermissionError: cannot write to {rel!r}.", prev_potential, True
+                return f"PermissionError: cannot write to {rel!r}.", True
+            if target.exists() and target.is_dir():
+                return f"IsADirectoryError: {rel!r} is a directory.", True
+            if parsed.raw_name.lower() in ("write", "write_file") and "content" not in args and "new_string" in args:
+                args = {**args, "content": args["new_string"]}
             if "content" in args and args["content"] is not None:
                 new_src = str(args["content"])
                 if not new_src.endswith("\n"):
                     new_src += "\n"
+                target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(new_src, encoding="utf-8")
                 self.workspace_edited = True
-                return f"Updated `{target.name}` ({len(new_src)} bytes). Run `run_tests` to verify.", prev_potential, False
+                return f"Updated `{target.name}` ({len(new_src)} bytes). Run `run_tests` to verify.", False
 
-            old_text = str(args.get("old_text") if "old_text" in args else (args.get("old_str") or ""))
-            new_text = str(args.get("new_text") if "new_text" in args else (args.get("new_str") or ""))
+            old_text = str(
+                args.get("old_text")
+                if "old_text" in args
+                else (args.get("old_string") if "old_string" in args else (args.get("old_str") or ""))
+            )
+            new_text = str(
+                args.get("new_text")
+                if "new_text" in args
+                else (args.get("new_string") if "new_string" in args else (args.get("new_str") or ""))
+            )
             if not target.is_file():
-                return f"FileNotFoundError: `{rel}` does not exist yet; pass `content` to create it.", prev_potential, True
+                return f"FileNotFoundError: `{rel}` does not exist yet; pass `content` to create it.", True
             cur_src = target.read_text(encoding="utf-8", errors="replace")
             if not old_text or old_text not in cur_src:
-                return f"EditError: `old_text` not found verbatim in `{target.name}`. Call `read_file` first.", prev_potential, True
-            updated = cur_src.replace(old_text, new_text, 1)
+                return f"EditError: `old_text` not found verbatim in `{target.name}`. Call `read_file` first.", True
+            replace_all = bool(args.get("replace_all", False))
+            updated = cur_src.replace(old_text, new_text) if replace_all else cur_src.replace(old_text, new_text, 1)
             target.write_text(updated, encoding="utf-8")
             self.workspace_edited = True
-            return f"Applied patch to `{target.name}`. Run `run_tests` to verify.", prev_potential, False
+            return f"Applied patch to `{target.name}`. Run `run_tests` to verify.", False
 
         if parsed.name == "run_tests":
             sol_src = self.read_workspace_solution()
             if not sol_src.strip():
-                return "TestError: `solution.py` is empty or missing.", 0.0, True
+                return "TestError: `solution.py` is empty or missing.", True
             # Strictly public smoke feedback ONLY: NEVER evaluate or leak held-out tests during rollout!
             ws = self._ensure_workspace()
             if self.initial_smoke_src:
                 (ws / "smoke_check.py").write_text(self.initial_smoke_src, encoding="utf-8")
             smoke_path = ws / "smoke_check.py"
             if not smoke_path.is_file():
-                return "SmokeCheckError: no public smoke checks available.", 0.0, True
+                return "SmokeCheckError: no public smoke checks available.", True
             try:
                 proc = run_sandboxed_python(
                     ["smoke_check.py"],
@@ -1005,16 +1187,16 @@ class EpisodeEnvSession:
                     timeout_seconds=min(self.sandbox_timeout, 2.5),
                 )
             except subprocess.TimeoutExpired:
-                return f"TimeoutExpired: smoke check exceeded {min(self.sandbox_timeout, 2.5):.1f}s.", 0.0, True
+                return f"TimeoutExpired: smoke check exceeded {min(self.sandbox_timeout, 2.5):.1f}s.", True
             except OSError as exc:
-                return f"SandboxError: {exc}", 0.0, True
+                return f"SandboxError: {exc}", True
             out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
             had_err = proc.returncode != 0 or "Traceback (most recent call last):" in out
             if not out:
                 out = "Public smoke test passed." if not had_err else f"Smoke check exited with code {proc.returncode}."
-            return out[:3600], 0.0, had_err
+            return out[:3600], had_err
 
-        return f"ToolCallError: unhandled tool {parsed.name!r}.", prev_potential, True
+        return f"ToolCallError: unhandled tool {parsed.name!r}.", True
 
     def _step_ood_harness_turn(
         self,
@@ -1024,51 +1206,66 @@ class EpisodeEnvSession:
         is_final_allowed_turn: bool,
     ) -> TurnStepOutcome:
         assert self.harness is not None
-        prev_potential = self.turn_potentials[-1] if self.turn_potentials else 0.0
         parsed = parse_harness_action(text, self.harness)
         if parsed.kind == "submit_answer":
             self.submitted_answers.append(parsed.payload)
             self.final_answer_text = parsed.payload
             self.final_answer_token_ids = list(turn_token_ids)
             self.ended_on_tool_call = False
-            self.turn_potentials.append(prev_potential)
             self.turn_had_error.append(False)
             return TurnStepOutcome(
                 done=True,
                 is_tool_call=False,
-                turn_potential=prev_potential,
                 submitted_answer=parsed.payload,
             )
-
-        if is_final_allowed_turn:
-            self.ended_on_tool_call = True
-            self.turn_potentials.append(prev_potential)
-            self.turn_had_error.append(True)
-            return TurnStepOutcome(done=True, is_tool_call=True, turn_potential=prev_potential, had_error=True)
 
         if parsed.kind == "invalid":
             self.protocol_errors += 1
             self.had_execution_error = True
-            self.turn_potentials.append(prev_potential)
+        if is_final_allowed_turn:
+            self.ended_on_tool_call = True
+            self.turn_had_error.append(True)
+            return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
+
+        if parsed.kind == "invalid":
+            err_sig = f"ood_invalid:{text[:160]}"
+            if err_sig == self._last_tool_sig:
+                self._repeat_tool_streak += 1
+            else:
+                self._last_tool_sig = err_sig
+                self._repeat_tool_streak = 1
+            if self._repeat_tool_streak >= 3:
+                self.ended_on_tool_call = True
+                self.turn_had_error.append(True)
+                return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
             self.turn_had_error.append(True)
             return TurnStepOutcome(
                 done=False,
                 is_tool_call=True,
                 observation_text=f"[Protocol Error]\n{parsed.error}",
-                turn_potential=prev_potential,
                 had_error=True,
             )
+
+        ood_sig = f"ood:{parsed.kind}:{parsed.payload[:256]}"
+        if ood_sig == self._last_tool_sig:
+            self._repeat_tool_streak += 1
+        else:
+            self._last_tool_sig = ood_sig
+            self._repeat_tool_streak = 1
+        if self._repeat_tool_streak >= 3:
+            self.ended_on_tool_call = True
+            self.had_execution_error = True
+            self.turn_had_error.append(True)
+            return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
 
         self.tool_calls_count += 1
         if parsed.kind == "search_docs":
             serp = self.resources.search_knowledge(parsed.payload, top_k=3)
-            self.turn_potentials.append(prev_potential)
             self.turn_had_error.append(False)
             return TurnStepOutcome(
                 done=False,
                 is_tool_call=True,
                 observation_text=f"[Search Results]\n{serp}",
-                turn_potential=prev_potential,
             )
 
         # `run_python` with OS path virtualization (`linux_posix` vs `windows_powershell`)
@@ -1077,25 +1274,21 @@ class EpisodeEnvSession:
         mapped_code, os_err = virtualize_code_for_os(parsed.payload, self.harness, target_ws_str)
         if os_err is not None:
             self.had_execution_error = True
-            self.turn_potentials.append(prev_potential)
             self.turn_had_error.append(True)
             return TurnStepOutcome(
                 done=False,
                 is_tool_call=True,
                 observation_text=f"[Sandbox Output]\n{os_err}",
-                turn_potential=prev_potential,
                 had_error=True,
             )
         out, had_err = self._run_python_in_workspace(mapped_code or "")
         if had_err:
             self.had_execution_error = True
-        self.turn_potentials.append(prev_potential)
         self.turn_had_error.append(had_err)
         return TurnStepOutcome(
             done=False,
             is_tool_call=True,
             observation_text=f"[Sandbox Output]\n{out}",
-            turn_potential=prev_potential,
             had_error=had_err,
         )
 

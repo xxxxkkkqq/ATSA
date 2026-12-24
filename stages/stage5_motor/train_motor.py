@@ -130,7 +130,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=0.90)
     parser.add_argument("--kl-beta", type=float, default=0.02)
     parser.add_argument("--val-interval", type=int, default=300)
-    parser.add_argument("--max-val-batches", type=int, default=32)
+    parser.add_argument(
+        "--max-val-batches", type=int, default=32,
+        help="Evenly spaced validation batches per split (0 evaluates the full split).",
+    )
     parser.add_argument("--save-interval", type=int, default=1000)
     parser.add_argument("--log-interval", type=int, default=1)
     parser.add_argument("--seed", type=int, default=20261207)
@@ -160,6 +163,8 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser | No
         fail("invalid ActionMotorHead dimensions")
     if args.batch_size < 1 or args.max_updates < 1:
         fail("--batch-size and --max-updates must be >= 1")
+    if args.max_val_batches < 0:
+        fail("--max-val-batches must be >= 0")
     if args.lr <= 0.0 or args.grad_clip <= 0.0:
         fail("--lr and --grad-clip must be positive")
     if not (0.0 <= args.box_provide_prob <= 1.0):
@@ -168,6 +173,11 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser | No
         fail("--prefetch and --decode-workers must be >= 0")
     if args.group_size < 2 or args.tasks_per_step < 1 or args.chunks_per_episode < 1:
         fail("invalid Stage 5B RLOO rollout counts")
+    if args.stage == "rl":
+        if not math.isfinite(args.temperature) or args.temperature <= 0:
+            fail("--temperature must be finite and positive")
+        if not math.isfinite(args.kl_beta) or args.kl_beta < 0:
+            fail("--kl-beta must be finite and non-negative")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -202,13 +212,36 @@ class Phase5MotorShardLoader:
             for i_id, off, ln in self._con.execute("SELECT image_id, offset, length FROM images")
         }
         self._shards = [
-            str(r[0])
-            for r in self._con.execute(
-                "SELECT filename FROM shards WHERE split = ? ORDER BY shard_id", (split,)
+            (str(filename), int(rows))
+            for filename, rows in self._con.execute(
+                "SELECT filename, samples FROM shards WHERE split = ? ORDER BY shard_id", (split,)
             )
         ]
+        # Older packs can assign the same image to multiple splits. Preserve
+        # their training order and exclude overlaps from held-out evaluation.
+        prior_splits = {"dev": ("train",), "test": ("train", "dev")}.get(split, ())
+        self._excluded_rows: dict[str, set[int]] = {}
+        if prior_splits:
+            placeholders = ", ".join("?" for _ in prior_splits)
+            for filename, row in self._con.execute(
+                "SELECT shards.filename, samples.row_in_shard FROM samples "
+                "JOIN shards USING (shard_id) WHERE samples.split = ? AND samples.image_id IN "
+                f"(SELECT image_id FROM samples WHERE split IN ({placeholders}))",
+                (split, *prior_splits),
+            ):
+                self._excluded_rows.setdefault(str(filename), set()).add(int(row))
+        self.excluded_overlap_samples = sum(map(len, self._excluded_rows.values()))
+        self.batches_per_epoch = sum(
+            (rows - len(self._excluded_rows.get(filename, ())) + self.batch_size - 1)
+            // self.batch_size
+            for filename, rows in self._shards
+        )
         if not self._shards:
-            raise ValueError(f"no Phase 5 motor shards found for split={split!r} in {self.data_dir}")
+            self.close()
+            raise ValueError(f"no Phase 5 motor samples available for split={split!r} in {self.data_dir}")
+        if not self.batches_per_epoch:
+            self.close()
+            raise RuntimeError(f"no non-overlapping Phase 5 motor samples for split={split!r} in {self.data_dir}")
 
     def close(self) -> None:
         os.close(self._pack_fd)
@@ -226,6 +259,8 @@ class Phase5MotorShardLoader:
         infinite: bool = False,
         prefetch: int = 0,
         decode_workers: int = 0,
+        start_batch: int = 0,
+        max_batches: int = 0,
     ) -> Iterator[dict[str, Any]]:
         from safetensors.torch import load_file
         import torch
@@ -234,26 +269,53 @@ class Phase5MotorShardLoader:
         dev = torch.device(device)
         use_async = int(prefetch) > 0 and dev.type == "cuda"
         n_workers = max(1, int(decode_workers)) if use_async else 0
+        if start_batch < 0:
+            raise ValueError("start_batch must be non-negative")
+        if max_batches < 0 or (infinite and max_batches):
+            raise ValueError("max_batches must be non-negative and zero for infinite streams")
+        start_epoch, batch_offset = divmod(start_batch, self.batches_per_epoch)
+        if not infinite and start_epoch:
+            return
+        remaining = self.batches_per_epoch - batch_offset
+        selected_batches = None
+        if 0 < max_batches < remaining:
+            # Sources are packed consecutively. Sample the midpoint of each
+            # equal-size interval across the split before decoding any images.
+            selected_batches = {
+                (2 * i + 1) * remaining // (2 * max_batches) for i in range(max_batches)
+            }
 
         def _decode_one_cpu(image_id: int) -> torch.Tensor:
             raw_jpg = self.read_image_bytes(image_id)
             return decode_image_bytes(raw_jpg, device="cpu", max_dim=self.max_image_dim)
 
         def _iter_cpu_batches(pool: ThreadPoolExecutor | None) -> Iterator[dict[str, Any]]:
-            epoch = 0
+            epoch = start_epoch
+            skip_batches = batch_offset
             while True:
+                batch_index = -1
                 rng = random.Random(self.seed + epoch * 1009)
-                shard_names = list(self._shards)
+                shards = list(self._shards)
                 if shuffle:
-                    rng.shuffle(shard_names)
-                for fname in shard_names:
-                    t = load_file(str(self.data_dir / fname), device="cpu")
-                    cu = t["cu_seqlens"].tolist()
-                    n_rows = len(cu) - 1
-                    order = list(range(n_rows))
+                    rng.shuffle(shards)
+                for fname, n_rows in shards:
+                    excluded = self._excluded_rows.get(fname)
+                    order = (
+                        [row for row in range(n_rows) if row not in excluded]
+                        if excluded else list(range(n_rows))
+                    )
                     if shuffle:
                         rng.shuffle(order)
-                    for start in range(0, n_rows, self.batch_size):
+                    shard_batches = (len(order) + self.batch_size - 1) // self.batch_size
+                    if skip_batches >= shard_batches:
+                        skip_batches -= shard_batches
+                        continue
+                    t = load_file(str(self.data_dir / fname), device="cpu")
+                    cu = t["cu_seqlens"].tolist()
+                    for start in range(skip_batches * self.batch_size, len(order), self.batch_size):
+                        batch_index += 1
+                        if selected_batches is not None and batch_index not in selected_batches:
+                            continue
                         idxs = order[start : start + self.batch_size]
                         seqs: list[list[int]] = []
                         img_ids: list[int] = []
@@ -282,6 +344,7 @@ class Phase5MotorShardLoader:
                             "target_keys": _prep(t["target_keys"]),
                             "target_burst": _prep(t["target_burst"]),
                         }
+                    skip_batches = 0
                 epoch += 1
                 if not infinite:
                     break
@@ -460,6 +523,7 @@ def sample_motor_chunk_with_logprob(
         "keys": keys_sampled,
         "burst": burst_sampled,
         "deltas": deltas,
+        "temperature": temp,
     }
 
 
@@ -468,37 +532,45 @@ def compute_chunk_logprob_and_kl(
     ref_out: dict[str, Any],
     sampled: dict[str, Any],
 ) -> tuple[Any, Any]:
-    """Compute per-rollout summed action log-probability `[G]` and exact discrete KL `[G]` vs reference."""
-    import torch
+    """Compute per-rollout action log-probability and KL at sampling temperature."""
     import torch.nn.functional as F
 
-    dx_lp = F.log_softmax(live_out["dx_logits"].float(), dim=-1)
-    dy_lp = F.log_softmax(live_out["dy_logits"].float(), dim=-1)
+    temp = float(sampled.get("temperature", 1.0))
+    live_dx_logits = live_out["dx_logits"].float() / temp
+    live_dy_logits = live_out["dy_logits"].float() / temp
+    live_key_logits = live_out["key_logits"].float() / temp
+    live_burst_logits = live_out["burst_logits"].float() / temp
+    ref_dx_logits = ref_out["dx_logits"].float() / temp
+    ref_dy_logits = ref_out["dy_logits"].float() / temp
+    ref_key_logits = ref_out["key_logits"].float() / temp
+    ref_burst_logits = ref_out["burst_logits"].float() / temp
+
+    dx_lp = F.log_softmax(live_dx_logits, dim=-1)
+    dy_lp = F.log_softmax(live_dy_logits, dim=-1)
     sel_dx = dx_lp.gather(-1, sampled["dx_bins"].unsqueeze(-1)).squeeze(-1).sum(dim=-1)
     sel_dy = dy_lp.gather(-1, sampled["dy_bins"].unsqueeze(-1)).squeeze(-1).sum(dim=-1)
 
     key_bce = -F.binary_cross_entropy_with_logits(
-        live_out["key_logits"].float(), sampled["keys"].float(), reduction="none"
+        live_key_logits, sampled["keys"].float(), reduction="none"
     ).sum(dim=(-1, -2))
     burst_bce = -F.binary_cross_entropy_with_logits(
-        live_out["burst_logits"].float(), sampled["burst"].float(), reduction="none"
+        live_burst_logits, sampled["burst"].float(), reduction="none"
     )
     total_lp = sel_dx + sel_dy + key_bce + burst_bce
 
-    ref_dx_lp = F.log_softmax(ref_out["dx_logits"].float(), dim=-1)
-    ref_dy_lp = F.log_softmax(ref_out["dy_logits"].float(), dim=-1)
+    ref_dx_lp = F.log_softmax(ref_dx_logits, dim=-1)
+    ref_dy_lp = F.log_softmax(ref_dy_logits, dim=-1)
     kl_dx = (dx_lp.exp() * (dx_lp - ref_dx_lp)).sum(dim=(-1, -2))
     kl_dy = (dy_lp.exp() * (dy_lp - ref_dy_lp)).sum(dim=(-1, -2))
 
-    p_k = torch.sigmoid(live_out["key_logits"].float()).clamp(1e-6, 1.0 - 1e-6)
-    q_k = torch.sigmoid(ref_out["key_logits"].float()).clamp(1e-6, 1.0 - 1e-6)
-    kl_k = (
-        p_k * torch.log(p_k / q_k) + (1.0 - p_k) * torch.log((1.0 - p_k) / (1.0 - q_k))
-    ).sum(dim=(-1, -2))
+    def bernoulli_kl(live: Any, ref: Any) -> Any:
+        return (
+            live.sigmoid() * (F.logsigmoid(live) - F.logsigmoid(ref))
+            + (-live).sigmoid() * (F.logsigmoid(-live) - F.logsigmoid(-ref))
+        )
 
-    p_b = torch.sigmoid(live_out["burst_logits"].float()).clamp(1e-6, 1.0 - 1e-6)
-    q_b = torch.sigmoid(ref_out["burst_logits"].float()).clamp(1e-6, 1.0 - 1e-6)
-    kl_b = p_b * torch.log(p_b / q_b) + (1.0 - p_b) * torch.log((1.0 - p_b) / (1.0 - q_b))
+    kl_k = bernoulli_kl(live_key_logits, ref_key_logits).sum(dim=(-1, -2))
+    kl_b = bernoulli_kl(live_burst_logits, ref_burst_logits)
     return total_lp, (kl_dx + kl_dy + kl_k + kl_b)
 
 
@@ -517,11 +589,9 @@ def evaluate_motor_split(
     within_tol_t = torch.zeros((), dtype=torch.long, device=device)
     guided_tol_t = torch.zeros((), dtype=torch.long, device=device)
     total_rows = 0
-    for b_idx, batch in enumerate(
-        loader.iter_batches(device, shuffle=False, infinite=False, prefetch=1, decode_workers=2)
+    for batch in loader.iter_batches(
+        device, shuffle=False, prefetch=1, decode_workers=2, max_batches=max_batches
     ):
-        if b_idx >= max_batches:
-            break
         with torch.no_grad():
             intent_h, vis_toks, vis_mask = extract_frozen_thinker_and_visual_features(
                 omni, batch["seqs"], batch["images"], device
@@ -576,12 +646,51 @@ def build_phase5_contract(
     thinker_ckpt: Path | None,
     motor_init_ckpt: Path | None = None,
 ) -> dict[str, Any]:
+    from src.omni_core import DEFAULT_ADAPTIVE_STOP_EPS
+
     resolved_motor_init = motor_init_ckpt if motor_init_ckpt is not None else args.motor_init_checkpoint
+    source_motor = args.checkpoint_dir if args.mode == "resume" else resolved_motor_init
+    cursor_config = {"stage": args.stage, "seed": int(args.seed)}
+    if args.stage == "bc":
+        cursor_config["batch_size"] = int(args.batch_size)
+    num_loops, early_stop_eps = 1, 0.0
+    prior_contract = None
+    if source_motor is not None and (source_motor / "manifest.json").is_file():
+        prior = json.loads((source_motor / "manifest.json").read_text(encoding="utf-8"))
+        prior_contract = prior.get("contract") or {}
+        if args.mode == "resume":
+            for key, value in cursor_config.items():
+                if key in prior_contract and prior_contract[key] != value:
+                    raise ValueError(
+                        f"Motor data cursor {key} mismatch "
+                        f"(requested {value!r}, checkpoint {prior_contract[key]!r})"
+                    )
+        # Existing motor heads were fit to the hidden state at K=1.
+        num_loops = int(prior_contract.get("thinker_pass2_loops", 1))
+        early_stop_eps = float(prior_contract.get("thinker_early_stop_eps", 0.0))
+    if thinker_ckpt is not None and (thinker_ckpt / "manifest.json").is_file():
+        parent = json.loads((thinker_ckpt / "manifest.json").read_text(encoding="utf-8"))
+        tensors = parent.get("model", {}).get("tensors", {})
+        loop_meta = tensors.get("engine.core.controller.loop_query_embed") or tensors.get(
+            "core.controller.loop_query_embed", {}
+        )
+        loop_shape = loop_meta.get("shape") if isinstance(loop_meta, dict) else loop_meta
+        available_loops = int(loop_shape[0]) if loop_shape else 1
+        if num_loops > available_loops:
+            raise ValueError(
+                f"Motor checkpoint requires {num_loops} thinker loops, "
+                f"selected thinker supplies {available_loops}"
+            )
+        if prior_contract is None and available_loops > 1:
+            num_loops = min(4, available_loops)
+            early_stop_eps = DEFAULT_ADAPTIVE_STOP_EPS
     return {
         "schema": "omni-phase5-motor-contract-v1",
         "phase": f"5-{args.stage}",
-        "stage": args.stage,
+        **cursor_config,
         "thinker_checkpoint": str(thinker_ckpt) if thinker_ckpt is not None else None,
+        "thinker_pass2_loops": num_loops,
+        "thinker_early_stop_eps": early_stop_eps,
         "motor_init_checkpoint": str(resolved_motor_init) if resolved_motor_init else None,
         "data_dir": str(args.data_dir),
         "motor_width": int(args.motor_width),
@@ -649,6 +758,9 @@ def train_phase5_motor(args: argparse.Namespace) -> int:
     loaded_thinker_tensors = load_warmstart_model_weights(thinker_ckpt, omni)
     omni.requires_grad_(False)
     omni.engine.gradient_checkpointing = False
+    omni.engine.enable_adaptive_k(
+        max_loops=contract["thinker_pass2_loops"], eps=contract["thinker_early_stop_eps"]
+    )
     omni.eval()
 
     motor = ActionMotorHead(
@@ -692,7 +804,7 @@ def train_phase5_motor(args: argparse.Namespace) -> int:
             split="train",
             batch_size=args.batch_size,
             max_image_dim=args.max_image_dim,
-            seed=args.seed + step,
+            seed=args.seed,
         )
         dev_loader = Phase5MotorShardLoader(
             args.data_dir,
@@ -717,11 +829,15 @@ def train_phase5_motor(args: argparse.Namespace) -> int:
             infinite=True,
             prefetch=args.prefetch,
             decode_workers=args.decode_workers,
+            start_batch=step,
         )
 
     tokenizer = load_omni_tokenizer(args.donor_dir) if args.stage == "rl" else None
     env = ClosedLoopMotorEnv(width=384, height=256) if args.stage == "rl" else None
-    rng = random.Random(args.seed + step * 997)
+    # Use the process RNG so ``save_omni_checkpoint`` can restore the exact
+    # box-provision stream on resume.  A fresh step-derived Random instance
+    # would silently change the rollout conditioning after every restart.
+    rng = random
     rl_task_cursor = (
         resumed_rl_cursor if resumed_rl_cursor is not None else step * args.tasks_per_step
     )
@@ -733,6 +849,8 @@ def train_phase5_motor(args: argparse.Namespace) -> int:
         phase=f"5-{args.stage}",
         loaded_thinker_tensors=loaded_thinker_tensors,
         motor_params=sum(p.numel() for p in trainable_params),
+        dev_excluded_overlap=dev_loader.excluded_overlap_samples if dev_loader is not None else 0,
+        test_excluded_overlap=test_loader.excluded_overlap_samples if test_loader is not None else 0,
     )
 
     try:
@@ -977,6 +1095,7 @@ def train_phase5_motor(args: argparse.Namespace) -> int:
                     omni, motor, dev_loader, device, max_batches=args.max_val_batches
                 )
                 val_payload: dict[str, Any] = {
+                    "dev_samples": int(dev_res["samples"]),
                     "dev_loss": dev_res["loss"],
                     "dev_endpoint_acc_8pct": dev_res["endpoint_acc_8pct"],
                     "dev_guided_endpoint_acc_8pct": dev_res["guided_endpoint_acc_8pct"],
@@ -985,6 +1104,7 @@ def train_phase5_motor(args: argparse.Namespace) -> int:
                     ss_res = evaluate_motor_split(
                         omni, motor, test_loader, device, max_batches=args.max_val_batches
                     )
+                    val_payload["test_samples"] = int(ss_res["samples"])
                     val_payload["screenspot_endpoint_acc_8pct"] = ss_res["endpoint_acc_8pct"]
                     val_payload["screenspot_guided_endpoint_acc_8pct"] = ss_res["guided_endpoint_acc_8pct"]
                 append_progress(log_path, event="val", step=step, **val_payload)
@@ -1000,23 +1120,19 @@ def train_phase5_motor(args: argparse.Namespace) -> int:
                     contract=contract,
                 )
                 prune_old_checkpoints(ckpt_root, keep_last=2)
-                if step == args.max_updates:
-                    exported = export_filtered_parent_checkpoint(
-                        args.output_dir / "exported-motor",
-                        motor,
-                        step=step,
-                        phase=f"phase-5-motor-{args.stage}",
-                        contract=contract,
-                        exclude_prefixes=(),
-                    )
-                    append_progress(
-                        log_path,
-                        event="exported_motor",
-                        step=step,
-                        exported_dir=str(exported),
-                    )
+        exported = export_filtered_parent_checkpoint(
+            args.output_dir / "exported-motor",
+            motor,
+            step=step,
+            phase=f"phase-5-motor-{args.stage}",
+            contract=contract,
+            exclude_prefixes=(),
+        )
+        append_progress(log_path, event="exported_motor", step=step, exported_dir=str(exported))
     finally:
         if train_loader is not None:
+            if train_iter is not None:
+                train_iter.close()
             train_loader.close()
         if dev_loader is not None:
             dev_loader.close()

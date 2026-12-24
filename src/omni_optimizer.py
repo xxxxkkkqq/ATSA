@@ -17,6 +17,17 @@ from torchao.optim.adam import single_param_adam
 _CACHE_ATTRIBUTE = "_compiled_single_parameter_update"
 
 
+def resume_config_with_rounding(config: dict) -> dict:
+    """Restore the CPT/SFT rounding mode, which TorchAO omits from state_dict."""
+    if not isinstance(config, dict):
+        raise ValueError("Missing optimizer resume configuration")
+    # Checkpoints predating this field used round-to-nearest.
+    rounding = config.get("bf16_stochastic_round", False)
+    if not isinstance(rounding, bool):
+        raise ValueError("Invalid bf16_stochastic_round in checkpoint")
+    return {**config, "bf16_stochastic_round": rounding}
+
+
 def _cached_update(optimizer):
     compiled = optimizer.__dict__.get(_CACHE_ATTRIBUTE)
     if compiled is None:

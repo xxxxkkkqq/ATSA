@@ -193,9 +193,18 @@ def build_stage4_rl_v3_command(
     loss_mode: str = "sapo",
     max_steps: int = 10000,
     group_size: int = 6,
-    max_turns: int = 6,
-    max_turn_tokens: int = 640,
-    max_episode_tokens: int = 4096,
+    max_turns: int = 8,
+    max_turn_tokens: int = 1536,
+    direct_answer_prob: float = 0.5,
+    time_limit_hours: float | None = None,
+    max_episode_tokens: int = 8192,
+    max_long_episode_tokens: int = 49152,
+    long_turn_tokens: int = 2560,
+    policy_reference_tokens: int = 640,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    ahpo_neg_scale_min: float = 1.0,
     max_pack_tokens: int = runtime.RL_MAX_PACK_TOKENS,
     pass2_loops: str = "adaptive",
     early_stop_eps: float = 0.025,
@@ -227,7 +236,7 @@ def build_stage4_rl_v3_command(
         "--mis-threshold",
         "0.5",
         "--ahpo-neg-scale-min",
-        "0.6",
+        str(ahpo_neg_scale_min),
         "--router-lr-scale",
         "0.25",
         "--max-pack-tokens",
@@ -250,14 +259,22 @@ def build_stage4_rl_v3_command(
         str(max_turns),
         "--max-turn-tokens",
         str(max_turn_tokens),
+        "--direct-answer-prob",
+        str(direct_answer_prob),
         "--max-episode-tokens",
         str(max_episode_tokens),
+        "--max-long-episode-tokens",
+        str(max_long_episode_tokens),
+        "--long-turn-tokens",
+        str(long_turn_tokens),
+        "--policy-reference-tokens",
+        str(policy_reference_tokens),
         "--temperature",
-        "0.95",
+        str(temperature),
         "--top-p",
-        "0.95",
+        str(top_p),
         "--top-k",
-        "128",
+        str(top_k),
         "--turn-credit-beta",
         "0.0",
         "--partial-test-scale",
@@ -282,6 +299,7 @@ def build_stage4_rl_v3_command(
         "4",
         "--max-steps",
         str(max_steps),
+        *(["--time-limit-hours", str(time_limit_hours)] if time_limit_hours is not None else []),
         "--save-every",
         str(save_every),
         "--seed",
@@ -327,6 +345,16 @@ def main() -> None:
     parser.add_argument("--rl-out-dir", type=Path, default=DEFAULT_RL_OUT_DIR)
     parser.add_argument("--pareto-parent-name", type=str, default="stage4-rl-v3-pareto")
     parser.add_argument("--rl-max-steps", type=int, default=10000)
+    parser.add_argument("--rl-time-limit-hours", type=float, default=None)
+    parser.add_argument("--rl-max-turn-tokens", type=int, default=1536)
+    parser.add_argument("--rl-direct-answer-prob", type=float, default=0.5)
+    parser.add_argument("--rl-temperature", type=float, default=1.0)
+    parser.add_argument("--rl-top-p", type=float, default=1.0)
+    parser.add_argument("--rl-top-k", type=int, default=0)
+    parser.add_argument("--rl-ahpo-neg-scale-min", type=float, default=1.0)
+    parser.add_argument("--rl-max-long-episode-tokens", type=int, default=49152)
+    parser.add_argument("--rl-long-turn-tokens", type=int, default=2560)
+    parser.add_argument("--rl-policy-reference-tokens", type=int, default=640)
     parser.add_argument(
         "--skip-124m-vark",
         action="store_true",
@@ -347,6 +375,16 @@ def main() -> None:
         rl_out_dir=args.rl_out_dir,
         pareto_export_dir=pareto_dir,
         max_steps=args.rl_max_steps,
+        time_limit_hours=args.rl_time_limit_hours,
+        max_turn_tokens=args.rl_max_turn_tokens,
+        direct_answer_prob=args.rl_direct_answer_prob,
+        temperature=args.rl_temperature,
+        top_p=args.rl_top_p,
+        top_k=args.rl_top_k,
+        ahpo_neg_scale_min=args.rl_ahpo_neg_scale_min,
+        max_long_episode_tokens=args.rl_max_long_episode_tokens,
+        long_turn_tokens=args.rl_long_turn_tokens,
+        policy_reference_tokens=args.rl_policy_reference_tokens,
     )
 
     if args.dry_run:

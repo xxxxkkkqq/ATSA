@@ -1,26 +1,34 @@
 from __future__ import annotations
 
+import json
 import py_compile
 import tempfile
+from argparse import Namespace
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from stages.stage2_omni_sft.train_sft_v3_var_k import (
     BinarySFTBucketReader,
     DIFFICULTY_TIER_STAGES,
     LENGTH_STAGES,
+    _load_sft_language_state,
+    _record_checkpoint_validation,
     _sft_resume_config,
+    _sft_resume_config_matches,
     curriculum_stage,
     prepare_shifted_sft_tensors,
     resolve_training_loop_schedule,
+    resolve_training_loop_schedules,
     schedule_microbatch_loops,
     select_scheduled_targets,
     token_weighted_micro_scales,
     validation_batch_window,
     validation_chunk_group,
 )
+from src.omni_optimizer import resume_config_with_rounding
 from src.sft_curriculum import assign_sft_splits, sft_stage_cohort
 
 
@@ -310,21 +318,81 @@ def test_reader_does_not_recurse_when_current_tier_has_no_eligible_rows(tmp_path
 
 
 def test_sft_resume_config_captures_training_semantics(tmp_path: Path) -> None:
-    from argparse import Namespace
     original = Namespace(
         start_step=500, resume_checkpoint=None, weights_only_resume=False,
         out_dir=tmp_path / "run", max_steps=9000, stage_steps=1500,
-        lr=1.2e-5, seed=20261216,
+        lr=1.2e-5, seed=20261216, adaptive_k=False, early_stop_eps=0.0, bf16_stochastic_round=True,
     )
     config = _sft_resume_config(original)
     resumed = Namespace(
         start_step=1000, resume_checkpoint=tmp_path / "run" / "step-000500",
         weights_only_resume=False, out_dir=tmp_path / "run", max_steps=9000,
         stage_steps=1500, lr=1.2e-5, seed=20261216,
+        adaptive_k=False, early_stop_eps=0.0, bf16_stochastic_round=True,
     )
     assert config == _sft_resume_config(resumed)
     resumed.max_steps = 10000
-    assert config != _sft_resume_config(resumed)
+    assert not _sft_resume_config_matches(config, resumed)
+    resumed.max_steps = 9000
+    resumed.adaptive_k = True
+    assert not _sft_resume_config_matches(config, resumed)
+    resumed.adaptive_k = False
+    resumed.early_stop_eps = 0.025
+    assert not _sft_resume_config_matches(config, resumed)
+    legacy_fields = {"adaptive_k", "early_stop_eps", "bf16_stochastic_round"}
+    legacy_config = resume_config_with_rounding({k: v for k, v in config.items() if k not in legacy_fields})
+    assert not _sft_resume_config_matches(legacy_config, resumed)
+    resumed.bf16_stochastic_round = False
+    assert _sft_resume_config_matches(legacy_config, resumed)
+    resumed.max_steps = 10000
+    assert not _sft_resume_config_matches(legacy_config, resumed)
+
+
+def test_completed_validation_clears_pending_step_except_for_exported_parents(tmp_path, monkeypatch) -> None:
+    from src import runtime_config
+
+    parents = tmp_path / "parents"
+    monkeypatch.setattr(runtime_config, "PARENTS_ROOT", parents)
+    pending = {"step": 10, "validation_pending_step": 10}
+    for checkpoint in (tmp_path / "run", parents / "export"):
+        checkpoint.mkdir(parents=True)
+        manifest = checkpoint / "manifest.json"
+        manifest.write_text(json.dumps(pending))
+        _record_checkpoint_validation(checkpoint, {"loss": 1.0})
+        result = json.loads(manifest.read_text())
+        if checkpoint.parent == parents:
+            assert result == pending
+        else:
+            assert result == {"step": 10, "validation_pending_step": 0, "validation_metrics": {"loss": 1.0}}
+
+
+def test_sft_load_promotes_fp32_gates_before_checkpoint_copy() -> None:
+    from torch import nn
+
+    class Tiny(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Parameter(torch.zeros(3, dtype=torch.bfloat16))
+            self.body = nn.Parameter(torch.zeros(3, dtype=torch.bfloat16))
+
+        def promote_precision_gates_fp32(self) -> int:
+            self.gate.data = self.gate.data.float()
+            return self.gate.numel()
+
+    model = Tiny()
+    state = {
+        "gate": torch.tensor([1.0 / 3.0, 1.0 / 7.0, 1.0 / 11.0], dtype=torch.float32),
+        "body": torch.ones(3, dtype=torch.bfloat16),
+    }
+    assert not torch.equal(state["gate"], state["gate"].bfloat16().float())
+    assert _load_sft_language_state(model, state) == (3, [])
+    assert model.gate.dtype == torch.float32
+    assert torch.equal(model.gate, state["gate"])
+    assert torch.equal(model.body, state["body"])
+    partial = {"body": state["body"]}
+    assert _load_sft_language_state(Tiny(), partial) == (3, ["gate"])
+    with pytest.raises(RuntimeError, match="gate"):
+        _load_sft_language_state(Tiny(), partial, exact_resume=True)
 
 
 def test_exact_resume_rejects_pre_curriculum_optimizer_checkpoint() -> None:
@@ -348,6 +416,18 @@ def test_curriculum_stages_and_adaptive_k_schedule_stay_within_bptt_depth() -> N
     assert adap_cycle == (1, 4, 4, 4)
     assert max(adap_cycle) <= 4
     assert adap_eps == 0.025
+
+
+def test_sft_adaptive_schedule_changes_depth_at_64k_and_keeps_cycle_cursor() -> None:
+    args = Namespace(
+        adaptive_k=True, bptt_loops=4, bptt_loops_64k=2, max_loops=3, early_stop_eps=0.01,
+    )
+    short, long, eps = resolve_training_loop_schedules(args)
+    assert short == (1, 3, 3, 3)
+    assert long == (1, 2, 2, 2)
+    assert eps == 0.01
+    _, cursor = schedule_microbatch_loops(short, cursor=1, count=2)
+    assert schedule_microbatch_loops(long, cursor, count=4) == ((2, 1, 2, 2), 7)
 
 
 def test_difficulty_reader_merges_length_buckets_without_regressing_order(tmp_path: Path) -> None:
@@ -591,6 +671,24 @@ def test_sft_packer_builds_identity_disjoint_splits_and_window_metadata(tmp_path
     np.testing.assert_array_equal(np.sort(source_windows), np.asarray(sorted(
         sample["row_index"] for sample in source_samples if sample["split"] == "val"
     )))
+
+
+def test_split_sft_windows_keep_tools_without_a_repeated_anchor() -> None:
+    from tools.pack_sft_v3_tokens import split_ultra_long_messages_on_turn_boundaries
+
+    class CharTokenizer:
+        def encode(self, text, *, add_special_tokens=False):
+            return [ord(character) for character in text]
+
+    messages = [{"role": "user", "content": "A long question " + "x" * 180}]
+    messages.extend({"role": "assistant", "content": f"Reply {index}"} for index in range(12))
+    windows = split_ultra_long_messages_on_turn_boundaries(
+        CharTokenizer(), messages, "TOOL_SCHEMA", 256,
+    )
+    assert len(windows) > 1
+    for ids, mask, _n_asst, _n_tool in windows:
+        assert "TOOL_SCHEMA" in "".join(chr(token) for token in ids)
+        assert "TOOL_SCHEMA" not in "".join(chr(token) for token in ids[mask.astype(bool)])
 
 
 def test_sft_v3_scripts_compile_and_no_heldout_in_phase2b() -> None:

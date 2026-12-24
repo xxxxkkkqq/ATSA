@@ -14,6 +14,7 @@ from safetensors.torch import save_file
 from transformers import AutoTokenizer
 
 from src.sft_loss_mask import (
+    MULTIMODAL_PAD_TOKEN_IDS,
     audit_chatml_loss_mask,
     encode_assistant_only_episode,
     verify_packed_causal_shift,
@@ -144,6 +145,22 @@ class TestSFTLossMaskIntegrity(unittest.TestCase):
                 ],
                 forbid_explicit_cot=True,
             )
+
+    def test_assistant_multimodal_pad_tokens_are_zero_loss(self) -> None:
+        image_pad = self.tok.encode("<|image_pad|>", add_special_tokens=False)[0]
+        ep = encode_assistant_only_episode(
+            self.tok,
+            [
+                {"role": "user", "content": "Describe the image."},
+                {"role": "assistant", "content": f"The image has {self.tok.decode([image_pad])}."},
+            ],
+        )
+        self.assertIn(image_pad, MULTIMODAL_PAD_TOKEN_IDS)
+        pad_positions = [i for i, token_id in enumerate(ep.input_ids) if token_id == image_pad]
+        self.assertTrue(pad_positions)
+        self.assertTrue(all(not ep.target_mask[i] for i in pad_positions))
+        report = audit_chatml_loss_mask(self.tok, ep.input_ids, ep.target_mask)
+        self.assertTrue(report["ok"], report["violations"])
 
     def test_prior_replay_stream_skips_multimodal_and_preserves_target_mask(self) -> None:
         import tempfile

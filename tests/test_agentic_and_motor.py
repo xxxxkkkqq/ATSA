@@ -331,6 +331,178 @@ class Phase4BAgenticRLTests(unittest.TestCase):
 
 
 class Phase5ActionMotorHeadTests(unittest.TestCase):
+    def test_screenspot_shards_precede_rico_clicks(self) -> None:
+        import io
+        from unittest.mock import Mock
+
+        from PIL import Image
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        from stages.stage5_motor import prepare_motor_dataset as prep
+        from stages.stage5_motor.train_motor import Phase5MotorShardLoader
+
+        def row(index: int) -> dict:
+            image = io.BytesIO()
+            Image.new("RGB", (32, 32), (index, 0, 0)).save(image, format="PNG")
+            x = 0.4 + 0.1 * index
+            return {
+                "image": {"bytes": image.getvalue()},
+                "image_url": str(index),
+                "instruction": "Search input",
+                "bbox": [x, 0.4, x + 0.2, 0.6],
+                "point": [x + 0.1, 0.5],
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            screenspot = root / "phase5-screenspot"
+            rico = root / "phase5-rico-widget-captioning"
+            screenspot.mkdir()
+            rico.mkdir()
+            for index in (1, 0):
+                pq.write_table(
+                    pa.Table.from_pylist([row(index)]), screenspot / f"test-{index:05d}-of-00002.parquet"
+                )
+            pq.write_table(pa.Table.from_pylist([row(1), row(2)]), rico / "train-00000.parquet")
+            tokenizer = Mock()
+            tokenizer.encode.return_value = [7]
+            packer = prep.Phase5MotorShardPacker(root / "packed")
+            rng = random.Random(5)
+            test_count = prep.ingest_screenspot_eval(packer, tokenizer, root, rng)
+            rico_count = prep._ingest_grounding(
+                packer, tokenizer, root, rng, source_id="rico-widget-captioning"
+            )
+            stats = packer.finalize()
+            self.assertEqual(test_count, 2)
+            self.assertGreater(rico_count, 0)
+            self.assertGreater(stats["excluded_cross_split_samples"], 0)
+            self.assertEqual(stats["sources_by_split"]["test"], {"screenspot-eval": 2})
+            self.assertEqual(stats["actions_distribution"], {"click": 2 + rico_count})
+            loader = Phase5MotorShardLoader(root / "packed", split="test", batch_size=2)
+            try:
+                batch = next(loader.iter_batches("cpu", shuffle=False))
+                endpoints = batch["prev_state"][:, :2] + batch["target_dx_dy"].sum(dim=1)
+                torch.testing.assert_close(endpoints, torch.tensor([[0.5, 0.5], [0.6, 0.5]]))
+            finally:
+                loader.close()
+
+    def test_motor_resume_checks_recorded_cursor_configuration(self) -> None:
+        import json
+        from stages.stage5_motor import train_motor as p5
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            for stage in ("bc", "rl"):
+                base = ["--stage", stage, "--output-dir", tmp, "--dry-run"]
+                start = p5.parse_args(base + ["--mode", "start", "--seed", "7", "--batch-size", "2"])
+                saved = p5.build_phase5_contract(start, None)
+                self.assertEqual(saved["seed"], 7)
+                if stage == "bc":
+                    self.assertEqual(saved["batch_size"], 2)
+                manifest.write_text(json.dumps({"contract": saved}), encoding="utf-8")
+                resume = base + ["--mode", "resume", "--checkpoint-dir", tmp]
+                with self.assertRaisesRegex(ValueError, "seed"):
+                    p5.main(resume + ["--seed", "8", "--batch-size", "2"])
+                if stage == "bc":
+                    with self.assertRaisesRegex(ValueError, "batch_size"):
+                        p5.main(resume + ["--seed", "7", "--batch-size", "3"])
+                self.assertEqual(p5.main(resume + ["--seed", "7", "--batch-size", "2"]), 0)
+                manifest.write_text(json.dumps({"contract": {"stage": stage}}), encoding="utf-8")
+                self.assertEqual(p5.main(resume), 0)
+
+            thinker = Path(tmp) / "thinker"
+            thinker.mkdir()
+            (thinker / "manifest.json").write_text(json.dumps({"model": {"tensors": {}}}))
+            saved_bc = {"stage": "bc", "seed": 1, "thinker_pass2_loops": 4}
+            manifest.write_text(json.dumps({"contract": saved_bc}))
+            warm_start = [
+                "--mode", "start", "--stage", "rl", "--motor-init-checkpoint", tmp,
+                "--thinker-checkpoint", str(thinker), "--output-dir", tmp, "--dry-run",
+            ]
+            with self.assertRaisesRegex(ValueError, "requires 4 thinker loops"):
+                p5.main(warm_start)
+            tensors = {"engine.core.controller.loop_query_embed": {"shape": [8, 5, 1024]}}
+            (thinker / "manifest.json").write_text(json.dumps({"model": {"tensors": tensors}}))
+            self.assertEqual(p5.main(warm_start), 0)
+
+    def test_motor_shards_keep_heldout_images_disjoint_and_resume_batch_cursor(self) -> None:
+        import io
+        from PIL import Image
+
+        from src.motor_env import synthesize_motor_chunks
+        from stages.stage5_motor.prepare_motor_dataset import Phase5MotorShardPacker
+        from stages.stage5_motor.train_motor import Phase5MotorShardLoader
+
+        def make_png(color: tuple[int, int, int]) -> bytes:
+            buffer = io.BytesIO()
+            Image.new("RGB", (32, 32), color).save(buffer, format="PNG")
+            return buffer.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packer = Phase5MotorShardPacker(Path(tmp), shard_size=2)
+            image_a, _, _ = packer.register_image(make_png((10, 20, 30)))
+            image_b, _, _ = packer.register_image(make_png((20, 30, 40)))
+            image_c, _, _ = packer.register_image(make_png((30, 40, 50)))
+            image_d, _, _ = packer.register_image(make_png((40, 50, 60)))
+            chunk = synthesize_motor_chunks(
+                start_xy=(0.1, 0.1), target_xy=(0.2, 0.2), action_kind="move"
+            )[0]
+
+            def add(split: str, image_id: int, prompt_id: int) -> bool:
+                return packer.add_sample(
+                    split=split,
+                    source_id="fixture",
+                    action_kind="move",
+                    image_id=image_id,
+                    prompt_ids=[prompt_id] * prompt_id,
+                    chunk=chunk,
+                )
+
+            for prompt_id, image_id in enumerate((image_a, image_a, image_b), start=1):
+                self.assertTrue(add("train", image_id, prompt_id))
+            self.assertFalse(add("dev", image_a, 4))
+            self.assertTrue(add("dev", image_c, 5))
+            self.assertFalse(add("test", image_c, 6))
+            self.assertTrue(add("test", image_d, 7))
+            # Recreate rows from a pre-fix pack, which assigned duplicate screenshots to both splits.
+            legacy_row = {
+                "source_id": "legacy-fixture",
+                "action_kind": "move",
+                "image_id": image_a,
+                "prompt_ids": [1, 2, 3],
+                "chunk": chunk,
+            }
+            packer._buffers["dev"].append(legacy_row)
+            packer._buffers["test"].append({**legacy_row, "image_id": image_c})
+            stats = packer.finalize()
+            self.assertEqual(stats["excluded_cross_split_samples"], 2)
+
+            loader = Phase5MotorShardLoader(Path(tmp), split="train", batch_size=1, seed=7)
+            starts = loader.iter_batches("cpu", infinite=True)
+            for cursor in range(2 * loader.batches_per_epoch):
+                resumed = next(loader.iter_batches("cpu", infinite=True, start_batch=cursor))
+                self.assertEqual(next(starts)["seqs"], resumed["seqs"])
+            selected = loader.iter_batches("cpu", shuffle=False, max_batches=2)
+            self.assertEqual([b["seqs"][0] for b in selected], [[1], [3, 3, 3]])
+            full = loader.iter_batches("cpu", shuffle=False, max_batches=0)
+            self.assertEqual([b["seqs"][0] for b in full], [[1], [2, 2], [3, 3, 3]])
+            loader.close()
+
+            dev_loader = Phase5MotorShardLoader(Path(tmp), split="dev", batch_size=1)
+            self.assertEqual(dev_loader.excluded_overlap_samples, 1)
+            self.assertEqual(dev_loader.batches_per_epoch, 1)
+            dev_batch = next(dev_loader.iter_batches("cpu", shuffle=False))
+            self.assertEqual(len(dev_batch["seqs"]), 1)
+            dev_loader.close()
+
+            test_loader = Phase5MotorShardLoader(Path(tmp), split="test", batch_size=1)
+            self.assertEqual(test_loader.excluded_overlap_samples, 1)
+            self.assertEqual(test_loader.batches_per_epoch, 1)
+            test_batch = next(test_loader.iter_batches("cpu", shuffle=False))
+            self.assertEqual(len(test_batch["seqs"]), 1)
+            test_loader.close()
+
     def test_mulaw_cursor_quantization_roundtrip(self) -> None:
         zero_bin = mulaw_quantize_delta(torch.tensor([0.0]))
         self.assertEqual(int(zero_bin.item()), MOTOR_ZERO_BIN)
@@ -450,12 +622,29 @@ class Phase5ActionMotorHeadTests(unittest.TestCase):
         lp, kl = p5.compute_chunk_logprob_and_kl(live_out, ref_out, sampled)
         self.assertEqual(tuple(lp.shape), (4,))
         self.assertEqual(tuple(kl.shape), (4,))
+        with torch.no_grad():
+            logits = {key: value.float() / 0.9 for key, value in live_out.items()}
+            dx = torch.distributions.Categorical(logits=logits["dx_logits"])
+            dy = torch.distributions.Categorical(logits=logits["dy_logits"])
+            keys = torch.distributions.Bernoulli(logits=logits["key_logits"])
+            burst = torch.distributions.Bernoulli(logits=logits["burst_logits"])
+            expected_lp = (
+                dx.log_prob(sampled["dx_bins"]).sum(-1)
+                + dy.log_prob(sampled["dy_bins"]).sum(-1)
+                + keys.log_prob(sampled["keys"]).sum((-1, -2))
+                + burst.log_prob(sampled["burst"])
+            )
+        torch.testing.assert_close(lp, expected_lp)
         # Identical live vs ref outputs must have ~0 KL, while drifting burst_logits alone must raise KL > 0
         self.assertTrue(torch.allclose(kl, torch.zeros_like(kl), atol=1e-5))
         drifted_out = dict(live_out)
         drifted_out["burst_logits"] = live_out["burst_logits"] + 3.0
         _, kl_burst_drift = p5.compute_chunk_logprob_and_kl(drifted_out, ref_out, sampled)
         self.assertTrue(bool((kl_burst_drift > 0.1).all()))
+        near_certain = dict(live_out, burst_logits=torch.full_like(live_out["burst_logits"], 40.0))
+        near_impossible = dict(ref_out, burst_logits=torch.full_like(ref_out["burst_logits"], -40.0))
+        _, saturated_kl = p5.compute_chunk_logprob_and_kl(near_certain, near_impossible, sampled)
+        torch.testing.assert_close(saturated_kl, torch.full_like(kl, 40.0 / 0.9))
         loss = -(lp.mean()) + 0.02 * kl.mean()
         loss.backward()
         self.assertIsNotNone(motor.dx_head.weight.grad)

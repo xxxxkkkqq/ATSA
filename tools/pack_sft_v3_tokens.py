@@ -42,10 +42,9 @@ from src.sft_curriculum import (
 )
 
 from src.sft_loss_mask import (
-    CHATML_ROLE_NORMALIZATION,
     THINK_END_TOKEN_ID,
     THINK_START_TOKEN_ID,
-    encode_assistant_only_episode,
+    window_chatml_messages_on_turn_boundaries,
 )
 
 BUCKETS: tuple[tuple[str, int], ...] = (
@@ -93,211 +92,19 @@ def split_ultra_long_messages_on_turn_boundaries(
     *,
     context_overlap_turns: int = 2,
 ) -> list[tuple[np.ndarray, np.ndarray, int, int]]:
-    """Encode a conversation into 1+ `(ids_u32, mask_u8, n_asst, n_tool)` segments `<= max_tokens`.
-
-    - Intact episodes `<= max_tokens` are encoded in a single pass with zero splitting.
-    - Episodes `> max_tokens` are partitioned strictly at complete ChatML turn boundaries,
-      preserving leading `system` + first `user` task prompt (`loss=False`) and up to
-      `context_overlap_turns` preceding turns (`loss=False`), with ZERO mid-turn BPE truncation.
-    """
-    max_tok = int(max_tokens)
-    try:
-        ep = encode_assistant_only_episode(
-            tokenizer,
-            messages,
-            tools=tools,
-            forbid_explicit_cot=True,
-            max_tokens=max_tok,
+    """Convert the shared assistant-only ChatML windows to the on-disk packer format."""
+    windows = window_chatml_messages_on_turn_boundaries(
+        tokenizer, messages, max_tokens, tools=tools, context_overlap_turns=context_overlap_turns,
+    )
+    return [
+        (
+            np.asarray(ep.input_ids, dtype=np.uint32),
+            np.asarray(ep.target_mask, dtype=np.uint8),
+            ep.num_assistant_turns,
+            ep.num_tool_turns,
         )
-        return [
-            (
-                np.asarray(ep.input_ids, dtype=np.uint32),
-                np.asarray(ep.target_mask, dtype=np.uint8),
-                int(ep.num_assistant_turns),
-                int(ep.num_tool_turns),
-            )
-        ]
-    except ValueError as exc:
-        if "exceeds max_tokens" not in str(exc):
-            return []
-
-    norm_msgs: list[dict[str, Any]] = []
-    for raw in messages:
-        if not isinstance(raw, dict):
-            continue
-        raw_role = str(raw.get("role") or "").strip().lower()
-        role = CHATML_ROLE_NORMALIZATION.get(raw_role)
-        content = str(raw.get("content") or "")
-        if role is None or not content:
-            continue
-        allow_loss = (role == "assistant") and (raw.get("loss", True) is not False)
-        norm_msgs.append({"role": role, "content": content, "loss": allow_loss})
-
-    if not norm_msgs or not any(m["loss"] for m in norm_msgs):
-        return []
-
-    turn_lens = [
-        len(
-            tokenizer.encode(
-                f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n",
-                add_special_tokens=False,
-            )
-        )
-        + 2
-        for m in norm_msgs
+        for ep in windows
     ]
-
-    prefix_end = 0
-    prefix_budget_cap = int(max_tok * 0.40)
-    prefix_toks = 0
-    idx = 0
-    while idx < len(norm_msgs) and norm_msgs[idx]["role"] == "system":
-        if prefix_toks + turn_lens[idx] <= prefix_budget_cap:
-            prefix_toks += turn_lens[idx]
-            prefix_end = idx + 1
-            idx += 1
-        else:
-            break
-    if idx < len(norm_msgs) and norm_msgs[idx]["role"] == "user":
-        if prefix_toks + turn_lens[idx] <= prefix_budget_cap:
-            prefix_toks += turn_lens[idx]
-            prefix_end = idx + 1
-
-    anchor_prefix = [
-        {"role": m["role"], "content": m["content"], "loss": False}
-        for m in norm_msgs[:prefix_end]
-    ]
-    tools_toks = 0
-    eff_tools = tools
-    if eff_tools:
-        tools_str = (
-            eff_tools
-            if isinstance(eff_tools, str)
-            else json.dumps(list(eff_tools), ensure_ascii=False)
-        )
-        tools_toks = len(tokenizer.encode(tools_str, add_special_tokens=False)) + 16
-        if prefix_toks + tools_toks > prefix_budget_cap:
-            eff_tools = None
-            tools_toks = 0
-
-    base_prefix_toks = prefix_toks + tools_toks
-    out: list[tuple[np.ndarray, np.ndarray, int, int]] = []
-    cur = prefix_end
-    n_turns = len(norm_msgs)
-
-    while cur < n_turns:
-        if turn_lens[cur] + base_prefix_toks > max_tok - 16:
-            if norm_msgs[cur]["loss"] and turn_lens[cur] <= max_tok - 16:
-                ctx_single: list[dict[str, Any]] = []
-                if cur > 0 and turn_lens[cur - 1] + turn_lens[cur] <= max_tok - 16:
-                    ctx_single.append(
-                        {
-                            "role": norm_msgs[cur - 1]["role"],
-                            "content": norm_msgs[cur - 1]["content"],
-                            "loss": False,
-                        }
-                    )
-                ctx_single.append(dict(norm_msgs[cur]))
-                try:
-                    ep_s = encode_assistant_only_episode(
-                        tokenizer,
-                        ctx_single,
-                        forbid_explicit_cot=True,
-                        max_tokens=max_tok,
-                    )
-                    out.append(
-                        (
-                            np.asarray(ep_s.input_ids, dtype=np.uint32),
-                            np.asarray(ep_s.target_mask, dtype=np.uint8),
-                            int(ep_s.num_assistant_turns),
-                            int(ep_s.num_tool_turns),
-                        )
-                    )
-                except ValueError:
-                    pass
-            cur += 1
-            continue
-
-        overlap_msgs: list[dict[str, Any]] = []
-        overlap_toks = 0
-        if context_overlap_turns > 0 and cur > prefix_end:
-            ov_cap = max(0, int((max_tok - base_prefix_toks) * 0.20))
-            ov_start = max(prefix_end, cur - int(context_overlap_turns))
-            for ov_i in reversed(range(ov_start, cur)):
-                if overlap_toks + turn_lens[ov_i] <= ov_cap:
-                    overlap_msgs.insert(
-                        0,
-                        {
-                            "role": norm_msgs[ov_i]["role"],
-                            "content": norm_msgs[ov_i]["content"],
-                            "loss": False,
-                        },
-                    )
-                    overlap_toks += turn_lens[ov_i]
-                else:
-                    break
-
-        used_toks = base_prefix_toks + overlap_toks
-        body_msgs: list[dict[str, Any]] = []
-        end_cur = cur
-        while end_cur < n_turns:
-            t_len = turn_lens[end_cur]
-            if used_toks + t_len > max_tok - 8:
-                break
-            body_msgs.append(dict(norm_msgs[end_cur]))
-            used_toks += t_len
-            end_cur += 1
-
-        if end_cur == cur:
-            cur += 1
-            continue
-
-        if any(m["loss"] for m in body_msgs):
-            cand_window = anchor_prefix + overlap_msgs + body_msgs
-            if cand_window and cand_window[0]["role"] == "assistant" and cur > 0:
-                prev_m = norm_msgs[cur - 1]
-                if used_toks + turn_lens[cur - 1] <= max_tok - 8:
-                    cand_window.insert(
-                        0,
-                        {
-                            "role": prev_m["role"],
-                            "content": prev_m["content"],
-                            "loss": False,
-                        },
-                    )
-            while body_msgs:
-                try:
-                    ep_w = encode_assistant_only_episode(
-                        tokenizer,
-                        cand_window,
-                        # Tool definitions are part of the non-supervised
-                        # system context and must survive even when the
-                        # prefix budget cannot retain a system/user anchor.
-                        tools=eff_tools,
-                        forbid_explicit_cot=True,
-                        max_tokens=max_tok,
-                    )
-                    out.append(
-                        (
-                            np.asarray(ep_w.input_ids, dtype=np.uint32),
-                            np.asarray(ep_w.target_mask, dtype=np.uint8),
-                            int(ep_w.num_assistant_turns),
-                            int(ep_w.num_tool_turns),
-                        )
-                    )
-                    break
-                except ValueError:
-                    if len(body_msgs) <= 1:
-                        break
-                    body_msgs.pop()
-                    end_cur -= 1
-                    if not any(m["loss"] for m in body_msgs):
-                        break
-                    cand_window = anchor_prefix + overlap_msgs + body_msgs
-
-        cur = max(cur + 1, end_cur)
-
-    return out
 
 
 _WORKER_TOK: Any = None

@@ -18,6 +18,39 @@ from tests.test_omni_long_context import _build_compact_cuda_engine
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for SubstepSwiGLUMoEBank tests")
 class SubstepMoeCudaTest(unittest.TestCase):
+    def test_adaptive_rollout_graph_preserves_samples_and_continuations(self):
+        from src.rl_v3.rollout import EngineDecodeCache, _decode_batched_turn
+
+        device = torch.device("cuda:0")
+        engine = _build_compact_cuda_engine(device, seed=103)
+        engine.sweep2_num_loops = 4
+        engine.sweep2_early_stop_eps = 0.025
+        bank = engine.attach_sweep2_moe(num_experts=8, top_k=4, expert_dim=64, seed=41)
+        omni = LanguageOnlyOmni(engine)
+        prompts = [[1, 2, 3], [12, 13, 14, 15]]
+
+        def generate(use_graph):
+            torch.manual_seed(642)
+            cache = EngineDecodeCache(engine, max_new_tokens=100)
+            initial = cache.prefill_grouped(prompts, 4)
+            telemetry = {}
+            ids, lp, q, snaps, loops = _decode_batched_turn(
+                cache, initial, ep_budgets=[7, 10, 13, 14, 85, 86, 87, 88],
+                stop_ids=frozenset(), temperature=1.0, top_p=1.0, top_k=0,
+                capture_snapshots=True, use_cuda_graph=use_graph, telemetry_out=telemetry,
+            )
+            cache.restore_snapshots(snaps)
+            after = cache.append_tokens([[seq[-1], 19] for seq in ids])
+            return ids, lp, q, loops, telemetry, after
+
+        with inference_context(omni):
+            for block in bank.blocks:
+                block.down_proj.normal_(std=0.03)
+            eager = generate(False)
+            captured = generate(True)
+        self.assertEqual(eager[:-1], captured[:-1])
+        torch.testing.assert_close(eager[-1], captured[-1], rtol=0, atol=0)
+
     def test_zero_init_identity_wakeup_and_incremental_decode_parity(self):
         device = torch.device("cuda:0")
         engine = _build_compact_cuda_engine(device, seed=20261208)

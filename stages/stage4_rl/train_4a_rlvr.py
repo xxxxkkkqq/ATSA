@@ -31,7 +31,7 @@ import json
 import math
 import os
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 from pathlib import Path
 import random
@@ -1303,7 +1303,6 @@ def train_phase4_rlvr(args: argparse.Namespace) -> int:
             "(pass --init-from-checkpoint or resume from a checkpoint with recorded contract)"
         )
 
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import torch
     from safetensors.torch import load_file
     from src.omni_checkpoint import load_omni_checkpoint

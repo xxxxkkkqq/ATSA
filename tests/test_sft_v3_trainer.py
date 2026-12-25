@@ -691,6 +691,41 @@ def test_split_sft_windows_keep_tools_without_a_repeated_anchor() -> None:
         assert "TOOL_SCHEMA" not in "".join(chr(token) for token in ids[mask.astype(bool)])
 
 
+def test_windowed_replies_match_naive_supervision_once_even_at_capacity() -> None:
+    from tools.pack_sft_v3_tokens import split_ultra_long_messages_on_turn_boundaries
+
+    class CharTokenizer:
+        def encode(self, text, *, add_special_tokens=False):
+            return list(map(ord, text))
+
+    rng = np.random.default_rng(872)
+    for _ in range(64):
+        budget = int(rng.integers(160, 480))
+        tools = "TOOL_SCHEMA"
+        schema = f"<|im_start|>system\n<tools>\n{tools}\n</tools><|im_end|>\n"
+        header = "<|im_start|>assistant\n"
+        end = "<|im_end|>"
+        capacity = budget - len(schema + header + end + "\n")
+        messages = [{"role": "system", "content": "S" * 90}]
+        expected = ""
+        for i in range(15):
+            role = "user" if i % 3 == 0 else "tool"
+            messages.append({"role": role, "content": "X" * int(rng.integers(1, budget + 20))})
+            size = capacity if i % 4 == 0 else int(rng.integers(1, capacity))
+            text = chr(97 + i) * size
+            supervise = i % 5 != 2
+            messages.append({"role": "assistant", "content": text, "loss": supervise})
+            if supervise:
+                expected += text + end
+        windows = split_ultra_long_messages_on_turn_boundaries(CharTokenizer(), messages, tools, budget)
+        actual = ""
+        for ids, mask, _, _ in windows:
+            assert len(ids) <= budget
+            assert tools in "".join(map(chr, ids))
+            actual += "".join(map(chr, ids[mask.astype(bool)]))
+        assert actual == expected
+
+
 def test_sft_v3_scripts_compile_and_no_heldout_in_phase2b() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     py_compile.compile(str(repo_root / "tools/pack_sft_v3_tokens.py"), doraise=True)

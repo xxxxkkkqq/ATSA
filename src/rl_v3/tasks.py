@@ -68,13 +68,7 @@ def classify_rl_task_track(rec: dict[str, Any]) -> str:
         return "swe_workspace"
     if vt in ("lean4", "lean4_v4331", "lean4_v4341"):
         return "lean4_formal"
-    if vt in ("code_lcb", "livecodebench"):
-        return "code_algo"
-    if vt == "code_test":
-        vp = rec.get("verifier_payload") or {}
-        ref = str(rec.get("reference_solution") or vp.get("reference_solution") or "")
-        if ref and family in ("bugfix_repair", "scientific_bcb"):
-            return "swe_workspace"
+    if vt in ("code_lcb", "livecodebench", "code_test"):
         return "code_algo"
     if vt in ("tptp", "graphwalks_set", "mcq", "short_qa", "livebench"):
         return "stem_logic_long"

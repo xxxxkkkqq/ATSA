@@ -34,7 +34,7 @@ import json
 import math
 import os
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 from pathlib import Path
 import random
@@ -336,7 +336,7 @@ def _build_packed_microbatches(
 class VerifiedTrajectoryReplayBuffer:
     """Bounded deduplicated ring buffer of strictly verified online RL trajectories."""
 
-    def __init__(self, capacity: int = 128, max_episode_tokens: int = 4096) -> None:
+    def __init__(self, capacity: int = 128, max_episode_tokens: int = runtime.RL_MAX_EPISODE_TOKENS) -> None:
         self.capacity = max(1, int(capacity))
         self.max_episode_tokens = max(256, int(max_episode_tokens))
         self._entries: dict[str, dict[str, Any]] = {}
@@ -366,7 +366,7 @@ class VerifiedTrajectoryReplayBuffer:
         style = int(task.get("prompt_style") or 0)
         track = str(task.get("rl_track") or classify_rl_task_track(task))
         for ep in episodes:
-            if float(ep.get("reward", 0.0)) < 1.0:
+            if float(ep.get("reward", 0.0)) != 1.0:
                 continue
             if (
                 bool(ep.get("truncated"))
@@ -410,10 +410,12 @@ class VerifiedTrajectoryReplayBuffer:
         rng: random.Random,
         dev: torch.device,
         *,
-        seq_len: int = 4096,
+        seq_len: int | None = None,
     ) -> tuple[torch.Tensor, Any, Any, torch.Tensor] | None:
         if not self._entries:
             return None
+        if seq_len is None:
+            seq_len = self.max_episode_tokens
         pool = list(self._entries.values())
         weights = [
             1.0
@@ -512,7 +514,7 @@ def _build_kl_probes(
 
 def _probe_logprobs(engine: OmniLanguageEngine, probe: dict[str, Any]) -> torch.Tensor:
     """Project only the sampled states, retaining the complete categorical distributions."""
-    engine.configure_long_context_chunking(probe["inp"].numel() > 16384)
+    engine.configure_long_context_chunking(probe["inp"].numel() > runtime.DENSE_TOKEN_LIMIT)
     schedule = probe["schedule"]
     hidden = engine.forward_packed(probe["packed"], schedule, input_ids=probe["inp"])
     weight = engine.core.embed_tokens.weight
@@ -560,7 +562,7 @@ def _populate_wave_reference_logprobs(
             if compute_old_logprobs:
                 weight = engine.core.embed_tokens.weight
                 for pg in packed_groups:
-                    engine.configure_long_context_chunking(pg["inp"].numel() > 16384)
+                    engine.configure_long_context_chunking(pg["inp"].numel() > runtime.DENSE_TOKEN_LIMIT)
                     want_replay = (enable_hmr or replay_moe) and has_replay_ctx
                     if want_replay:
                         r_state: dict[str, Any] = {
@@ -584,7 +586,7 @@ def _populate_wave_reference_logprobs(
                 try:
                     weight = engine.core.embed_tokens.weight
                     for pg in packed_groups:
-                        engine.configure_long_context_chunking(pg["inp"].numel() > 16384)
+                        engine.configure_long_context_chunking(pg["inp"].numel() > runtime.DENSE_TOKEN_LIMIT)
                         h_anc = engine.forward_packed(pg["packed"], pg["schedule"], input_ids=pg["inp"])
                         pg["anchor_logprobs"] = sharded_selected_logprobs_any(
                             h_anc[pg["schedule"].loss_subindices], pg["sup_tgt"], weight
@@ -717,7 +719,7 @@ def _run_wave_ppo_updates(
             for pg in packed_groups:
                 mb_toks = float(pg["sup_tgt"].numel())
                 mb_w = mb_toks / max(1.0, total_policy_toks)
-                engine.configure_long_context_chunking(pg["inp"].numel() > 16384)
+                engine.configure_long_context_chunking(pg["inp"].numel() > runtime.DENSE_TOKEN_LIMIT)
                 r_state = pg.get("sweep2_replay") if (enable_hmr or replay_moe) else None
                 ctx = (
                     engine.sweep2_replay_context(r_state, mode="replay")
@@ -775,7 +777,7 @@ def _run_wave_ppo_updates(
             if sft_replay is not None and sft_replay_weight > 0.0:
                 inp_r, packed_r, sched_r, tgt_r = sft_replay.next_batch(dev, seq_len=4096)
                 if tgt_r.numel() > 0:
-                    engine.configure_long_context_chunking(inp_r.numel() > 16384)
+                    engine.configure_long_context_chunking(inp_r.numel() > runtime.DENSE_TOKEN_LIMIT)
                     h_r = engine.forward_packed(packed_r, sched_r, input_ids=inp_r)
                     rloss, _ = sharded_tied_ce_loss(
                         h_r[sched_r.loss_subindices], tgt_r, engine.core.embed_tokens.weight
@@ -790,7 +792,7 @@ def _run_wave_ppo_updates(
                 inp_c, tgt_c = arr_t[:-1], arr_t[1:]
                 packed_c, pm_c = build_eos_isolated_pt_batch(inp_c, eos_id, dev)
                 if bool(pm_c.any()):
-                    engine.configure_long_context_chunking(inp_c.numel() > 16384)
+                    engine.configure_long_context_chunking(inp_c.numel() > runtime.DENSE_TOKEN_LIMIT)
                     sched_c = build_sweep2_schedule(packed_c, pm_c)
                     h_c = engine.forward_packed(packed_c, sched_c, input_ids=inp_c)
                     closs, _ = sharded_tied_ce_loss(
@@ -806,12 +808,13 @@ def _run_wave_ppo_updates(
                 and verified_replay_weight > 0.0
             ):
                 v_batch = verified_replay.sample_batch(
-                    replay_rng or random.Random(kl_probe_seed), dev, seq_len=4096
+                    replay_rng or random.Random(kl_probe_seed),
+                    dev,
                 )
                 if v_batch is not None:
                     inp_v, packed_v, sched_v, tgt_v = v_batch
                     if tgt_v.numel() > 0:
-                        engine.configure_long_context_chunking(inp_v.numel() > 16384)
+                        engine.configure_long_context_chunking(inp_v.numel() > runtime.DENSE_TOKEN_LIMIT)
                         h_v = engine.forward_packed(packed_v, sched_v, input_ids=inp_v)
                         vloss, _ = sharded_tied_ce_loss(
                             h_v[sched_v.loss_subindices], tgt_v, engine.core.embed_tokens.weight
@@ -1222,9 +1225,9 @@ def main() -> None:
     parser.add_argument("--tasks-per-step", type=int, default=4, help="Concurrent tasks per multiplexed GPU wave.")
     parser.add_argument("--group-size", type=int, default=6)
     parser.add_argument("--ppo-epochs", type=int, default=2, help="PPO/Turn-GSPO update epochs per rollout wave.")
-    parser.add_argument("--max-turns", type=int, default=8)
-    parser.add_argument("--max-turn-tokens", type=int, default=1536)
-    parser.add_argument("--max-episode-tokens", type=int, default=8192)
+    parser.add_argument("--max-turns", type=int, default=runtime.RL_MAX_TURNS)
+    parser.add_argument("--max-turn-tokens", type=int, default=runtime.RL_MAX_TURN_TOKENS)
+    parser.add_argument("--max-episode-tokens", type=int, default=runtime.RL_MAX_EPISODE_TOKENS)
     parser.add_argument("--max-long-episode-tokens", type=int, default=49152,
                         help="Total budget for isolated long prompts (0 disables the long bucket).")
     parser.add_argument("--long-turn-tokens", type=int, default=2560,
@@ -1523,7 +1526,8 @@ def main() -> None:
         f"hmr={enable_hmr} r3={replay_moe} router_lrx={args.router_lr_scale:g} "
         f"max_pack={args.max_pack_tokens} warp={warp_anchor is not None} "
         f"wave={args.tasks_per_step}x{args.group_size}={args.tasks_per_step * args.group_size} "
-        f"direct_answer_prob={args.direct_answer_prob} max_turn_tokens={args.max_turn_tokens} "
+        f"direct_answer_prob={args.direct_answer_prob} max_turns={args.max_turns} "
+        f"max_turn_tokens={args.max_turn_tokens} max_episode_tokens={args.max_episode_tokens} "
         f"ppo_epochs={args.ppo_epochs} k_schedule={[k.label for k in k_schedule]} bptt={args.bptt_loops}",
         flush=True,
     )
@@ -1544,10 +1548,12 @@ def main() -> None:
     kl_probe_episodes: list[dict[str, Any]] = round_state.get("kl_probe_episodes", [])
     verified_replay = VerifiedTrajectoryReplayBuffer(
         capacity=args.verified_rl_buffer_size,
-        max_episode_tokens=min(args.max_episode_tokens, 6144),
+        max_episode_tokens=args.max_episode_tokens,
     )
     verified_replay.load_state_dict(round_state.get("verified_replay", []))
     verified_replay_rng = random.Random(args.seed + 31337 + rollout_round)
+    if "verified_replay_rng" in round_state:
+        verified_replay_rng.setstate(round_state["verified_replay_rng"])
     stop_requested = False
 
     def request_stop(_signum: int, _frame: Any) -> None:
@@ -1578,6 +1584,7 @@ def main() -> None:
                     for ep in kl_probe_episodes
                 ] if empty_rounds else [],
                 "verified_replay": verified_replay.state_dict(),
+                "verified_replay_rng": verified_replay_rng.getstate(),
             },
         )
         last_saved_round = rollout_round
@@ -1792,13 +1799,15 @@ def main() -> None:
 
             if rollout_round % args.log_every == 0 or rollout_round == start_round + 1:
                 sig_pct = 100.0 * (step - start_step) / (rollout_round - start_round)
+                control_kl = step_metrics.get("control_kl")
+                control_kl_text = "n/a" if control_kl is None else f"{control_kl:.4f}"
                 print(
                     f"step={step}/{args.max_steps} round={rollout_round} updated={sig_pct:.0f}% "
                     f"sig={len(signal_groups)}/{len(wave_tasks)} skipped={skipped_prompts} long={long_prompts} "
                     f"{k_item.label} effK={mean_k:.2f} pass={pass_rate:.2f} r={mean_r:.3f} "
                     f"turns={mean_t:.2f} tools={mean_tools:.2f} leaks={cot_leaks} "
                     f"pg={pg_loss_val:.4f} kl={step_metrics.get('kl_div', 0.0):.4f}(b={kl_controller.beta:.3f}) "
-                    f"control_kl={step_metrics.get('control_kl', float('nan')):.4f} "
+                    f"control_kl={control_kl_text} "
                     f"tim={step_metrics.get('kl_rollout_train', 0.0):+.4f} ent={wave_diag['rollout_entropy']:.2f} "
                     f"uniq={wave_diag['unique_resp_ratio']:.2f} "
                     f"clip={step_metrics.get('clip_frac', 0.0):.2f} rep={rep_loss_val:.4f} "

@@ -5,7 +5,7 @@
 
 Supports 6 domain tracks with persistent per-episode workspaces:
   - ``math_tir`` & ``stem_logic_long``: ChatML ``<tool_call>`` with stateful ``run_python`` + ``search_knowledge``.
-  - ``code_algo``: Stateful ``run_python`` + ``search_knowledge`` + held-out fractional unit/LCB test progress.
+  - ``code_algo``: Stateful ``run_python`` + ``search_knowledge`` with binary unit/LCB verification.
   - ``swe_workspace``: Materialized `/workspace` repository (`solution.py`, `README_TASK.md`, `smoke_check.py`)
     with ``list_files``, ``read_file``, ``edit_file``, ``run_tests``, and ``run_python``.
   - ``lean4_formal``: Interactive Lean 4 + Mathlib compiler verification via ``check_lean4`` + ``search_knowledge``.
@@ -17,7 +17,9 @@ from __future__ import annotations
 import ast
 import builtins
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from dataclasses import dataclass, field
+import fnmatch
 import hashlib
 import json
 import os
@@ -46,6 +48,7 @@ from src.rl_v3.tasks import classify_rl_task_track
 from src.rlvr_verifiers import (
     DEFAULT_LEAN_BIN,
     FALLBACK_LEAN_BIN,
+    _CODE_BLOCK_RE,
     _STD_LEAN_PRELUDE,
     _get_lean_lsp_worker,
     _lean_axioms_clean,
@@ -57,8 +60,48 @@ from src.rlvr_verifiers import (
     has_explicit_cot_leak,
 )
 
-_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL | re.IGNORECASE)
 _OPEN_TOOL_CALL_RE = re.compile(r"<tool_call>", re.IGNORECASE)
+_QWEN_XML_FN_RE = re.compile(
+    r"<tool_call>\s*<function=([^\s>]+)>\s*(.*?)\s*</function>\s*</tool_call>",
+    re.DOTALL | re.IGNORECASE,
+)
+_QWEN_XML_PARAM_RE = re.compile(
+    r"<parameter=([^\s>]+)>(.*?)</parameter>",
+    re.DOTALL | re.IGNORECASE,
+)
+_V4A_PATCH_BLOCK_RE = re.compile(
+    r"(\*\*\*\s*Begin Patch\b.*?\*\*\*\s*End Patch)",
+    re.DOTALL,
+)
+
+
+def truncate_tool_output(text: str, limit: int = 3600) -> str:
+    """Preserve both leading context and trailing tracebacks when clipping tool output."""
+    if limit < 128 or len(text) <= limit:
+        return text[: max(0, limit)]
+    marker_budget = 64
+    keep = max(48, (limit - marker_budget) // 2)
+    omitted = len(text) - 2 * keep
+    if omitted <= 0:
+        return text[:limit]
+    return f"{text[:keep]}\n...[truncated {omitted} chars]...\n{text[-keep:]}"
+
+
+def is_chatml_tool_close(text: str) -> bool:
+    """A literal closing tag in a tool argument is part of the argument."""
+    opening = _OPEN_TOOL_CALL_RE.search(text)
+    if opening is None:
+        return True
+    body = text[opening.end():].lstrip()
+    if body.lower().startswith("<function="):
+        return re.search(r"</function>\s*</tool_call>", body, re.IGNORECASE) is not None
+    if body.startswith("{"):
+        try:
+            json.JSONDecoder(strict=False).raw_decode(body)
+        except json.JSONDecodeError as exc:
+            return not exc.msg.startswith("Unterminated string")
+    return True
+
 
 MATH_STEM_SYSTEM_PROMPT = (
     "You are an autonomous mathematical, scientific, and logical reasoning engine.\n"
@@ -113,30 +156,34 @@ class ParsedToolCall:
 
 def parse_chatml_tool_call(text: str) -> ParsedToolCall | None:
     """Parse a ChatML `<tool_call>{...}</tool_call>` into a canonical tool invocation."""
-    m = _TOOL_CALL_RE.search(text)
-    if not m:
-        if _OPEN_TOOL_CALL_RE.search(text):
-            return ParsedToolCall(
-                name="invalid",
-                arguments={},
-                parse_error="Malformed or unclosed `<tool_call>` JSON block.",
-            )
-        return None
+    obj: dict[str, Any] | None = None
+    decoder = json.JSONDecoder(strict=False)
+    for tc_open in re.finditer(r"<tool_call>\s*(?=\{)", text, re.IGNORECASE):
+        try:
+            cand_obj, end = decoder.raw_decode(text, tc_open.end())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(cand_obj, dict) and re.match(r"\s*</tool_call>", text[end:], re.IGNORECASE):
+            obj = cand_obj
+            break
 
-    raw_json = m.group(1).strip()
-    try:
-        obj = json.loads(raw_json, strict=False)
-    except ValueError as exc:
+    if obj is None:
+        xml_m = _QWEN_XML_FN_RE.search(text)
+        if xml_m is not None:
+            xml_args: dict[str, Any] = {}
+            for pm in _QWEN_XML_PARAM_RE.finditer(xml_m.group(2)):
+                p_key = pm.group(1).strip()
+                p_val = re.sub(r"^\r?\n|\r?\n$", "", pm.group(2))
+                xml_args[p_key] = p_val
+            obj = {"name": xml_m.group(1).strip(), "arguments": xml_args}
+
+    if obj is None:
+        if not _OPEN_TOOL_CALL_RE.search(text):
+            return None
         return ParsedToolCall(
             name="invalid",
             arguments={},
-            parse_error=f"Invalid JSON inside `<tool_call>`: {exc}",
-        )
-    if not isinstance(obj, dict):
-        return ParsedToolCall(
-            name="invalid",
-            arguments={},
-            parse_error="`<tool_call>` payload must be a JSON object.",
+            parse_error="Malformed or unclosed `<tool_call>` JSON block.",
         )
 
     fn_sub = obj.get("function") if isinstance(obj.get("function"), dict) else None
@@ -158,6 +205,7 @@ def parse_chatml_tool_call(text: str) -> ParsedToolCall | None:
         args = {k: v for k, v in obj.items() if k not in ("name", "tool", "function", "arguments")}
 
     alias_map = {
+        "exec": "exec",
         "run_python": "run_python",
         "python": "run_python",
         "execute_python": "run_python",
@@ -176,18 +224,30 @@ def parse_chatml_tool_call(text: str) -> ParsedToolCall | None:
         "search_docs": "search_knowledge",
         "web_search": "search_knowledge",
         "search": "search_knowledge",
+        "loogle": "search_knowledge",
+        "leansearch": "search_knowledge",
+        "lean_search": "search_knowledge",
+        "mathlib_search": "search_knowledge",
         "check_lean4": "check_lean4",
         "lean4_check": "check_lean4",
         "verify_lean4": "check_lean4",
+        "verify_lean": "check_lean4",
         "lean_check": "check_lean4",
         "list_files": "list_files",
         "ls": "list_files",
         "glob": "list_files",
+        "grep": "grep_files",
+        "grep_search": "grep_files",
+        "grep_files": "grep_files",
+        "rg": "grep_files",
+        "ripgrep": "grep_files",
         "read_file": "read_file",
         "read": "read_file",
         "cat": "read_file",
         "view_file": "read_file",
         "open_file": "read_file",
+        "open": "read_file",
+        "view": "read_file",
         "edit_file": "edit_file",
         "edit": "edit_file",
         "write": "edit_file",
@@ -195,6 +255,11 @@ def parse_chatml_tool_call(text: str) -> ParsedToolCall | None:
         "patch_file": "edit_file",
         "str_replace_editor": "edit_file",
         "str_replace": "edit_file",
+        "create": "edit_file",
+        "file_change": "edit_file",
+        "replace": "edit_file",
+        "apply_patch": "apply_patch",
+        "patch": "apply_patch",
         "run_tests": "run_tests",
         "pytest": "run_tests",
         "test": "run_tests",
@@ -374,39 +439,41 @@ def split_public_and_heldout_tests(test_code: str) -> tuple[str, list[str]]:
     except SyntaxError:
         return "", [raw]
 
-    lines = raw.splitlines(keepends=True)
-
-    def _stmt_src(node: ast.stmt) -> str:
-        s = getattr(node, "lineno", 1) - 1
-        e = getattr(node, "end_lineno", s + 1)
-        return "".join(lines[s:e]).rstrip()
-
     preamble_parts: list[str] = []
     units: list[str] = []
-
+    test_names = {
+        node.name for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test")
+    }
     for stmt in tree.body:
-        if isinstance(stmt, ast.FunctionDef) and stmt.name.startswith("test"):
-            fn_src = _stmt_src(stmt)
-            units.append(f"{fn_src}\n\n{stmt.name}()\n")
+        if isinstance(stmt, ast.FunctionDef) and stmt.name in test_names:
+            units.append(f"{ast.unparse(stmt)}\n\n{stmt.name}()\n")
         elif isinstance(stmt, ast.ClassDef):
-            test_methods = [
-                m.name
-                for m in stmt.body
+            tests = [
+                m for m in stmt.body
                 if isinstance(m, ast.FunctionDef) and m.name.startswith("test")
             ]
-            cls_src = _stmt_src(stmt)
-            if test_methods:
-                for m_name in test_methods:
-                    units.append(f"{cls_src}\n\n{stmt.name}({m_name!r}).debug()\n")
-            else:
-                preamble_parts.append(cls_src)
+            if not tests:
+                preamble_parts.append(ast.unparse(stmt))
+            for method in tests:
+                # Keep fixtures and helpers, but never publish sibling test methods.
+                case = copy(stmt)
+                case.body = [m for m in stmt.body if m is method or m not in tests]
+                units.append(f"{ast.unparse(case)}\n\n{stmt.name}({method.name!r}).debug()\n")
         elif isinstance(stmt, ast.Assert):
-            units.append(_stmt_src(stmt) + "\n")
+            units.append(ast.unparse(stmt) + "\n")
+        elif isinstance(stmt, ast.If) and units:
+            continue
+        elif (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id in test_names
+        ):
+            # The task builder appends calls to the entire suite after its definitions.
+            continue
         else:
-            # Skip `if __name__ == "__main__":` runners if we already extracted test units
-            if isinstance(stmt, ast.If) and units:
-                continue
-            preamble_parts.append(_stmt_src(stmt))
+            preamble_parts.append(ast.unparse(stmt))
 
     preamble = "\n".join(preamble_parts).strip()
     ws_path_prelude = "import os as _os, sys as _sys\n_sys.path.insert(0, _os.getcwd())\n"
@@ -810,6 +877,7 @@ class EpisodeEnvSession:
     had_repetition_collapse: bool = field(default=False, init=False)
     _last_tool_sig: str = field(default="", init=False, repr=False)
     _repeat_tool_streak: int = field(default=0, init=False, repr=False)
+    _truncation_retries: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.track = classify_rl_task_track(self.task)
@@ -834,16 +902,19 @@ class EpisodeEnvSession:
             buggy_explicit = str(self.task.get("buggy_code") or vp.get("buggy_code") or "").strip()
             ref_code = str(self.task.get("reference_solution") or vp.get("reference_solution") or "").strip()
             test_code = str(self.task.get("test_code") or vp.get("test_code") or "")
-            task_seed = int(
-                hashlib.blake2b(
-                    str(self.task.get("task_id") or self.task.get("prompt") or "0").encode("utf-8"),
-                    digest_size=4,
-                ).hexdigest(),
-                16,
-            )
+            if not buggy_explicit and self.task.get("agentic_family") == "bugfix_repair":
+                # Phase 4B stores the candidate in the prompt, before the public checks.
+                candidate = str(self.task.get("prompt") or "").partition(
+                    "The following candidate implementation contains one or more bugs and fails edge/unit tests:"
+                )[2]
+                match = _CODE_BLOCK_RE.match(candidate.lstrip())
+                if match:
+                    buggy_explicit = match.group(1)
             if buggy_explicit:
-                starter_code = (extract_code_block(buggy_explicit) or buggy_explicit).rstrip() + "\n"
+                starter_code = extract_code_block(buggy_explicit).rstrip() + "\n"
             elif ref_code:
+                task_key = str(self.task.get("task_id") or self.task.get("prompt") or "0")
+                task_seed = int.from_bytes(hashlib.blake2b(task_key.encode(), digest_size=4).digest())
                 starter_code, _ = seed_deterministic_bug(ref_code, seed=task_seed)
             else:
                 starter_code = "def solve(*args, **kwargs):\n    raise NotImplementedError('TODO')\n"
@@ -908,7 +979,252 @@ class EpisodeEnvSession:
         had_err = proc.returncode != 0 or "Traceback (most recent call last):" in out
         if not out:
             out = "(Execution succeeded with 0 stdout bytes.)" if proc.returncode == 0 else f"Exited with code {proc.returncode}."
-        return out[:3600], had_err
+        return truncate_tool_output(out, 3600), had_err
+
+    def _run_shell_in_workspace(self, command: str) -> tuple[str, bool]:
+        ws = self._ensure_workspace()
+        try:
+            proc = run_sandboxed_shell(
+                command,
+                workspace_dir=ws,
+                python_bin=self.resources.python_bin,
+                timeout_seconds=self.sandbox_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return f"TimeoutExpired: command exceeded {self.sandbox_timeout:.1f}s.", True
+        except OSError as exc:
+            return f"SandboxError: {exc}", True
+        sol_p = ws / "solution.py"
+        if sol_p.is_file() and self.initial_solution_hash:
+            cur_h = hashlib.sha256(sol_p.read_bytes()).hexdigest()
+            if cur_h != self.initial_solution_hash:
+                self.workspace_edited = True
+        out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+        had_err = proc.returncode != 0
+        if proc.returncode != 0:
+            out = f"[exit code {proc.returncode}]\n{out}".strip()
+        elif not out:
+            out = "(Command exited 0 with 0 stdout bytes.)"
+        return truncate_tool_output(out, 3600), had_err
+
+    @staticmethod
+    def _apply_hunk_lines(cur_lines: list[str], hunks: list[list[str]]) -> list[str] | None:
+        lines = list(cur_lines)
+        search_pos = 0
+        for hunk in hunks:
+            old_chunk: list[str] = []
+            new_chunk: list[str] = []
+            for raw_ln in hunk:
+                if raw_ln.startswith(("\\ No newline", "*** End of File")):
+                    continue
+                if raw_ln.startswith("-"):
+                    old_chunk.append(raw_ln[1:])
+                elif raw_ln.startswith("+"):
+                    new_chunk.append(raw_ln[1:])
+                elif raw_ln.startswith(" "):
+                    old_chunk.append(raw_ln[1:])
+                    new_chunk.append(raw_ln[1:])
+                else:
+                    old_chunk.append(raw_ln)
+                    new_chunk.append(raw_ln)
+            if not old_chunk:
+                lines[search_pos:search_pos] = new_chunk
+                search_pos += len(new_chunk)
+                continue
+            m_len = len(old_chunk)
+            found = -1
+            for start_from in (search_pos, 0):
+                for idx in range(start_from, len(lines) - m_len + 1):
+                    if lines[idx : idx + m_len] == old_chunk:
+                        found = idx
+                        break
+                if found >= 0:
+                    break
+            if found < 0:
+                stripped_old = [s.rstrip() for s in old_chunk]
+                for idx in range(0, len(lines) - m_len + 1):
+                    if [s.rstrip() for s in lines[idx : idx + m_len]] == stripped_old:
+                        found = idx
+                        break
+            if found < 0:
+                return None
+            lines[found : found + m_len] = new_chunk
+            search_pos = found + len(new_chunk)
+        return lines
+
+    def _write_patch_files(self, changes: dict[Path, str | None]) -> tuple[str, bool]:
+        # Move originals aside on the same filesystem so a failed write can be rolled back.
+        for path in changes:
+            if path.is_dir() or any(parent in changes or parent.is_file() for parent in path.parents):
+                return f"PatchError: conflicting file and directory paths at {path.name!r}.", True
+        with tempfile.TemporaryDirectory(dir=self._ensure_workspace()) as tmp:
+            backups: dict[Path, Path | None] = {}
+            created_dirs: list[Path] = []
+            try:
+                for i, (path, content) in enumerate(changes.items()):
+                    backups[path] = path.replace(Path(tmp) / str(i)) if path.exists() else None
+                    if content is not None:
+                        for parent in reversed(path.parents):
+                            if not parent.exists():
+                                parent.mkdir()
+                                created_dirs.append(parent)
+                        path.write_text(content, encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                for path, backup in reversed(backups.items()):
+                    if backup is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        backup.replace(path)
+                for parent in reversed(created_dirs):
+                    parent.rmdir()
+                return f"PatchError: {exc}", True
+        self.workspace_edited = True
+        names = ", ".join(f"`{path.name}`" for path in changes)
+        return f"Applied patch to {names}. Run `run_tests` to verify.", False
+
+    def _apply_workspace_patch(self, patch_text: str, default_rel: str = "solution.py") -> tuple[str, bool]:
+        raw = (patch_text or "").strip()
+        if not raw:
+            return "PatchError: empty patch payload.", True
+
+        # Handle >>> SEARCH / ======= / <<< REPLACE blocks when present
+        if "<<<<<<< SEARCH" in raw or ">>> SEARCH" in raw:
+            sr_re = re.compile(
+                r"(?:<<<<<<< SEARCH|>>> SEARCH)\r?\n(.*?)\r?\n=======\r?\n(.*?)\r?\n(?:>>>>>>> REPLACE|<<< REPLACE|>>>>>>>)",
+                re.DOTALL,
+            )
+            blocks = list(sr_re.finditer(raw))
+            if not blocks:
+                return "PatchError: malformed SEARCH/REPLACE block.", True
+            target = self._resolve_safe_path(default_rel)
+            if target is None or target.name == "smoke_check.py" or not target.is_file():
+                return f"PermissionError: cannot patch {default_rel!r}.", True
+            cur_src = target.read_text(encoding="utf-8", errors="replace")
+            for blk in blocks:
+                old_s, new_s = blk.group(1), blk.group(2)
+                if old_s not in cur_src:
+                    return f"PatchError: SEARCH block not found in `{target.name}`.", True
+                cur_src = cur_src.replace(old_s, new_s, 1)
+            return self._write_patch_files({target: cur_src})
+
+        staged_writes: dict[Path, str | None] = {}
+        cur_op: str | None = None
+        cur_target: Path | None = None
+        move_target: Path | None = None
+        cur_rel: str = ""
+        cur_hunks: list[list[str]] = []
+        cur_add_lines: list[str] = []
+
+        def _flush_current() -> str | None:
+            if cur_op is None or cur_target is None:
+                return None
+            exists = staged_writes[cur_target] is not None if cur_target in staged_writes else cur_target.exists()
+            if cur_op == "delete":
+                if not exists:
+                    return f"FileNotFoundError: `{cur_rel}` does not exist."
+                staged_writes[cur_target] = None
+                return None
+            if cur_op == "add":
+                if exists:
+                    return f"FileExistsError: {cur_rel!r} already exists."
+                body = "\n".join(cur_add_lines)
+                if body and not body.endswith("\n"):
+                    body += "\n"
+                staged_writes[cur_target] = body
+                return None
+            if cur_target in staged_writes:
+                base_text = staged_writes[cur_target]
+                if base_text is None:
+                    return f"FileNotFoundError: {cur_rel!r} was already deleted."
+            elif cur_target.is_file():
+                base_text = cur_target.read_text(encoding="utf-8", errors="replace")
+            else:
+                return f"FileNotFoundError: `{cur_rel}` not found in `/workspace`."
+            active_hunks = [h for h in cur_hunks if h]
+            if not active_hunks and move_target is None:
+                return f"PatchError: no diff hunks found for `{cur_rel}`."
+            if active_hunks:
+                patched = self._apply_hunk_lines(base_text.splitlines(), active_hunks)
+                if patched is None:
+                    return f"PatchError: hunk context mismatch in `{cur_target.name}`. Call `read_file` first."
+                base_text = "\n".join(patched) + ("\n" if patched else "")
+            if move_target is not None:
+                staged_writes[cur_target] = None
+            staged_writes[move_target or cur_target] = base_text
+            return None
+
+        for ln in raw.splitlines():
+            if ln.startswith("*** Begin Patch") or ln.startswith("*** End Patch"):
+                continue
+            if ln.startswith("*** Move to:"):
+                if cur_op != "update" or move_target is not None:
+                    return "PatchError: Move to requires one Update File header.", True
+                move_rel = ln[len("*** Move to:") :].strip()
+                move_target = self._resolve_safe_path(move_rel)
+                if move_target is None or move_target.name == "smoke_check.py":
+                    return f"PermissionError: cannot move to {move_rel!r}.", True
+                if move_target.exists() or move_target in staged_writes:
+                    return f"FileExistsError: {move_rel!r} already exists.", True
+                continue
+            v4a_m = re.match(r"^\*\*\*\s+(Add|Update|Delete)\s+File:\s*(.+)$", ln)
+            if v4a_m:
+                err = _flush_current()
+                if err is not None:
+                    return err, True
+                verb, rel_p = v4a_m.group(1).lower(), v4a_m.group(2).strip()
+                t_path = self._resolve_safe_path(rel_p)
+                if t_path is None or t_path.name == "smoke_check.py":
+                    return f"PermissionError: cannot write to {rel_p!r}.", True
+                cur_op = verb
+                cur_target = t_path
+                move_target = None
+                cur_rel = rel_p
+                cur_hunks = []
+                cur_add_lines = []
+                continue
+            if ln.startswith("--- "):
+                continue
+            if ln.startswith("+++ "):
+                err = _flush_current()
+                if err is not None:
+                    return err, True
+                raw_p = ln[4:].split("\t", 1)[0].strip()
+                if raw_p.startswith(("a/", "b/")):
+                    raw_p = raw_p[2:]
+                t_path = self._resolve_safe_path(raw_p)
+                if t_path is None or t_path.name == "smoke_check.py":
+                    return f"PermissionError: cannot write to {raw_p!r}.", True
+                cur_op = "update"
+                cur_target = t_path
+                move_target = None
+                cur_rel = raw_p
+                cur_hunks = []
+                cur_add_lines = []
+                continue
+            if cur_op is None and (ln.startswith("@@") or ln.startswith(("-", "+"))):
+                t_path = self._resolve_safe_path(default_rel)
+                if t_path is None or t_path.name == "smoke_check.py":
+                    return f"PermissionError: cannot write to {default_rel!r}.", True
+                cur_op = "update"
+                cur_target = t_path
+                cur_rel = default_rel
+                cur_hunks = [[]]
+            if cur_op == "add":
+                cur_add_lines.append(ln[1:] if ln.startswith("+") else ln)
+            elif cur_op == "update":
+                if ln.startswith("@@"):
+                    cur_hunks.append([])
+                else:
+                    if not cur_hunks:
+                        cur_hunks.append([])
+                    cur_hunks[-1].append(ln)
+
+        err = _flush_current()
+        if err is not None:
+            return err, True
+        if not staged_writes:
+            return "PatchError: unrecognized patch format.", True
+        return self._write_patch_files(staged_writes)
 
     def read_workspace_solution(self) -> str:
         if self.workspace_dir is None:
@@ -925,16 +1241,16 @@ class EpisodeEnvSession:
         *,
         is_final_allowed_turn: bool,
         truncated: bool = False,
+        allow_truncation_retry: bool = False,
     ) -> TurnStepOutcome:
         """Process one assistant turn, executing any requested tool in `/dev/shm`."""
         self.turns_used += 1
-        # A cut-off action is terminal. Never execute a partial call or turn
-        # its prefix into a fresh tool observation for the next decode.
-        self.truncated = truncated
-        is_final_allowed_turn = is_final_allowed_turn or truncated or bool(self.task.get("direct_answer"))
+        is_direct = bool(self.task.get("direct_answer"))
+        is_final_allowed_turn = is_final_allowed_turn or is_direct
         text = (turn_text or "").strip()
 
         if has_explicit_cot_leak(text, turn_token_ids):
+            self.truncated = bool(truncated)
             self.cot_leaked = True
             self.final_answer_text = text
             self.final_answer_token_ids = list(turn_token_ids)
@@ -945,6 +1261,56 @@ class EpisodeEnvSession:
 
         if has_repetition_collapse(text):
             self.had_repetition_collapse = True
+
+        # Never execute a cut-off tool call or score a truncated prefix.
+        # When turns and episode budget remain on a non-collapsed tool episode,
+        # return a concise truncation error observation so the policy can recover.
+        if truncated:
+            self.truncated = True
+            self.final_answer_text = text
+            self.final_answer_token_ids = list(turn_token_ids)
+            attempted_tool = (self.track == "agentic_ood_harness") or (_OPEN_TOOL_CALL_RE.search(text) is not None)
+            if (
+                allow_truncation_retry
+                and not is_final_allowed_turn
+                and not self.had_repetition_collapse
+                and self._truncation_retries < 2
+            ):
+                self._truncation_retries += 1
+                self.ended_on_tool_call = True
+                self.had_execution_error = True
+                self.protocol_errors += 1
+                self.turn_had_error.append(True)
+                if self.harness is not None:
+                    guidance = f"Emit one concise {self.harness.protocol} action using the tools in the system prompt."
+                else:
+                    guidance = "Use a targeted edit or one concise tool call, or give a short final answer."
+                return TurnStepOutcome(
+                    done=False,
+                    is_tool_call=True,
+                    observation_text=(
+                        "ToolCallError: Response exceeded the single-turn token limit and was cut off before completion. "
+                        + guidance
+                    ),
+                    had_error=True,
+                )
+            if attempted_tool:
+                self.ended_on_tool_call = True
+                self.had_execution_error = True
+                if self.track == "agentic_ood_harness":
+                    self.protocol_errors += 1
+                else:
+                    maybe_parsed = parse_chatml_tool_call(text)
+                    if maybe_parsed is not None and maybe_parsed.name == "invalid":
+                        self.protocol_errors += 1
+                self.turn_had_error.append(True)
+                return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
+            self.ended_on_tool_call = False
+            self.turn_had_error.append(True)
+            return TurnStepOutcome(done=True, is_tool_call=False, had_error=True)
+
+        self.truncated = False
+        self._truncation_retries = 0
 
         if self.track == "agentic_ood_harness":
             return self._step_ood_harness_turn(text, turn_token_ids, is_final_allowed_turn=is_final_allowed_turn)
@@ -957,7 +1323,7 @@ class EpisodeEnvSession:
             self.turn_had_error.append(False)
             return TurnStepOutcome(done=True, is_tool_call=False)
 
-        if parsed.name == "submit" and not truncated and not self.task.get("direct_answer"):
+        if parsed.name == "submit" and not is_direct:
             s_args = parsed.arguments if isinstance(parsed.arguments, dict) else {}
             sub_ans = str(
                 s_args.get("answer")
@@ -991,6 +1357,7 @@ class EpisodeEnvSession:
             return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
 
         if parsed.name == "invalid":
+            self.ended_on_tool_call = True
             self.turn_had_error.append(True)
             return TurnStepOutcome(
                 done=False,
@@ -1028,6 +1395,7 @@ class EpisodeEnvSession:
             )
         if had_err:
             self.had_execution_error = True
+        self.ended_on_tool_call = True
         self.turn_had_error.append(had_err)
         return TurnStepOutcome(
             done=False,
@@ -1057,30 +1425,114 @@ class EpisodeEnvSession:
             command = str(args.get("command") or args.get("cmd") or args.get("value") or "").strip()
             if not command:
                 return "ToolCallError: `bash` requires a non-empty `command` argument.", True
-            ws = self._ensure_workspace()
-            try:
-                proc = run_sandboxed_shell(
-                    command,
-                    workspace_dir=ws,
-                    python_bin=self.resources.python_bin,
-                    timeout_seconds=self.sandbox_timeout,
+            return self._run_shell_in_workspace(command)
+
+        if parsed.name == "exec":
+            direct_cmd = str(args.get("command") or args.get("cmd") or "").strip()
+            if direct_cmd:
+                return self._run_shell_in_workspace(direct_cmd)
+            direct_py = str(args.get("code") or args.get("script") or args.get("python") or "").strip()
+            if direct_py:
+                return self._run_python_in_workspace(direct_py)
+            src_js = str(args.get("source") or args.get("js") or args.get("input") or "").strip()
+            if src_js:
+                outputs: list[str] = []
+                any_err = False
+                for pm in _V4A_PATCH_BLOCK_RE.finditer(src_js):
+                    p_out, p_err = self._apply_workspace_patch(pm.group(1))
+                    outputs.append(p_out)
+                    any_err = any_err or p_err
+                decoder = json.JSONDecoder(strict=False)
+                extracted_cmds: list[str] = []
+                for cm in re.finditer(r"exec_command\s*\(\s*(?=\{)", src_js):
+                    try:
+                        c_obj, _ = decoder.raw_decode(src_js, cm.end())
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(c_obj, dict):
+                        c_str = str(c_obj.get("cmd") or c_obj.get("command") or "").strip()
+                        if c_str:
+                            extracted_cmds.append(c_str)
+                if not extracted_cmds:
+                    for sm in re.finditer(r"exec_command\s*\(\s*([\"'])((?:\\.|(?!\1).)+)\1\s*\)", src_js):
+                        c_str = sm.group(2).encode("utf-8").decode("unicode_escape", errors="replace").strip()
+                        if c_str:
+                            extracted_cmds.append(c_str)
+                for c_str in extracted_cmds[:4]:
+                    c_out, c_err = self._run_shell_in_workspace(c_str)
+                    outputs.append(c_out)
+                    any_err = any_err or c_err
+                if outputs:
+                    return truncate_tool_output("\n".join(outputs), 3600), any_err
+                return (
+                    "ToolCallError: `exec` JS wrapper without `exec_command` or `*** Begin Patch` is unsupported; "
+                    "call `bash`, `read_file`, `edit_file`, `apply_patch`, or `run_python` directly.",
+                    True,
                 )
-            except subprocess.TimeoutExpired:
-                return f"TimeoutExpired: command exceeded {self.sandbox_timeout:.1f}s.", True
-            except OSError as exc:
-                return f"SandboxError: {exc}", True
-            sol_p = ws / "solution.py"
-            if sol_p.is_file() and self.initial_solution_hash:
-                cur_h = hashlib.sha256(sol_p.read_bytes()).hexdigest()
-                if cur_h != self.initial_solution_hash:
-                    self.workspace_edited = True
-            out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
-            had_err = proc.returncode != 0
-            if proc.returncode != 0:
-                out = f"[exit code {proc.returncode}]\n{out}".strip()
-            elif not out:
-                out = "(Command exited 0 with 0 stdout bytes.)"
-            return out[:3600], had_err
+            fallback_val = str(args.get("value") or "").strip()
+            if fallback_val:
+                return self._run_shell_in_workspace(fallback_val)
+            return "ToolCallError: `exec` requires `command`, `code`, or `source`.", True
+
+        if parsed.name == "grep_files":
+            pattern = str(
+                args.get("pattern") or args.get("query") or args.get("regex") or args.get("value") or ""
+            ).strip()
+            if not pattern:
+                return "ToolCallError: `grep` requires a non-empty `pattern` argument.", True
+            rel_path = str(
+                args.get("path") or args.get("dir") or args.get("file_path") or args.get("FILENAME") or "."
+            )
+            target = self._resolve_safe_path(rel_path)
+            if target is None or not target.exists():
+                return "PathError: path outside `/workspace` or does not exist.", True
+            inc = str(args.get("include") or args.get("glob") or "").strip()
+            flags = re.IGNORECASE if bool(args.get("case_insensitive") or args.get("-i")) else 0
+            try:
+                rx = re.compile(pattern, flags)
+            except re.error:
+                rx = re.compile(re.escape(pattern), flags)
+            ws_root = self._ensure_workspace().resolve()
+            cand_files = [target] if target.is_file() else sorted(p for p in target.rglob("*") if p.is_file())
+            matches: list[str] = []
+            for fp in cand_files:
+                if inc and not fnmatch.fnmatch(fp.name, inc):
+                    continue
+                try:
+                    if fp.stat().st_size > 1_048_576:
+                        continue
+                    lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                rel_disp = fp.relative_to(ws_root).as_posix()
+                for idx, line in enumerate(lines, start=1):
+                    if rx.search(line):
+                        matches.append(f"{rel_disp}:{idx}: {line[:240]}")
+                        if len(matches) >= 80:
+                            break
+                if len(matches) >= 80:
+                    break
+            if not matches:
+                return "No matches found.", False
+            return truncate_tool_output("\n".join(matches), 3600), False
+
+        if parsed.name == "apply_patch":
+            patch_txt = str(
+                args.get("patch")
+                or args.get("input")
+                or args.get("diff")
+                or args.get("content")
+                or args.get("value")
+                or ""
+            ).strip()
+            def_rel = str(
+                args.get("path")
+                or args.get("file_path")
+                or args.get("FILENAME")
+                or args.get("filename")
+                or "solution.py"
+            )
+            return self._apply_workspace_patch(patch_txt, default_rel=def_rel)
 
         if parsed.name == "search_knowledge":
             query = str(args.get("query") or args.get("q") or args.get("value") or "").strip()
@@ -1110,7 +1562,18 @@ class EpisodeEnvSession:
             return "Files in `/workspace`:\n" + "\n".join(entries), False
 
         if parsed.name == "read_file":
-            rel = str(args.get("path") or args.get("file_path") or args.get("filePath") or args.get("file") or "solution.py")
+            raw_cmd = str(args.get("command") or "").strip()
+            cmd_file = raw_cmd[5:].strip() if raw_cmd.lower().startswith("open ") else ""
+            rel = str(
+                args.get("path")
+                or args.get("file_path")
+                or args.get("filePath")
+                or args.get("file")
+                or args.get("FILENAME")
+                or args.get("filename")
+                or cmd_file
+                or "solution.py"
+            )
             target = self._resolve_safe_path(rel)
             if target is None or not target.is_file():
                 return f"FileNotFoundError: {rel!r} not found in `/workspace`.", True
@@ -1118,9 +1581,15 @@ class EpisodeEnvSession:
             if not all_lines:
                 return f"File `{target.name}` is empty (0 lines).", False
             raw_start = args.get("start_line") if "start_line" in args else args.get("offset")
+            view_range = args.get("view_range")
+            if raw_start is None and isinstance(view_range, (list, tuple)) and len(view_range) >= 1:
+                raw_start = view_range[0]
             s_line = max(1, min(len(all_lines), self._safe_int(raw_start, 1)))
             if "end_line" in args:
                 raw_end = self._safe_int(args.get("end_line"), min(len(all_lines), s_line + 199))
+            elif isinstance(view_range, (list, tuple)) and len(view_range) >= 2:
+                vr_end = self._safe_int(view_range[1], -1)
+                raw_end = len(all_lines) if vr_end < 0 else vr_end
             elif "limit" in args:
                 raw_end = s_line + max(1, self._safe_int(args.get("limit"), 200)) - 1
             else:
@@ -1130,16 +1599,39 @@ class EpisodeEnvSession:
             return f"File `{target.name}` (lines {s_line}-{e_line} of {len(all_lines)}):\n" + "\n".join(numbered), False
 
         if parsed.name == "edit_file":
-            rel = str(args.get("path") or args.get("file_path") or args.get("filePath") or args.get("file") or "solution.py")
+            sub_cmd = str(args.get("command") or "").strip().lower()
+            if sub_cmd == "view":
+                return self._execute_chatml_tool(
+                    ParsedToolCall(name="read_file", arguments=args, raw_name=parsed.raw_name)
+                )
+            rel = str(
+                args.get("path")
+                or args.get("file_path")
+                or args.get("filePath")
+                or args.get("file")
+                or args.get("FILENAME")
+                or args.get("filename")
+                or "solution.py"
+            )
+            raw_patch = args.get("patch") or args.get("diff")
+            if isinstance(raw_patch, str) and raw_patch.strip():
+                return self._apply_workspace_patch(raw_patch, default_rel=rel)
             target = self._resolve_safe_path(rel)
             if target is None or target.name == "smoke_check.py":
                 return f"PermissionError: cannot write to {rel!r}.", True
             if target.exists() and target.is_dir():
                 return f"IsADirectoryError: {rel!r} is a directory.", True
+            is_create = parsed.raw_name.lower() == "create" or sub_cmd == "create"
             if parsed.raw_name.lower() in ("write", "write_file") and "content" not in args and "new_string" in args:
                 args = {**args, "content": args["new_string"]}
+            if "content" not in args and "file_text" in args and (is_create or "old_str" not in args):
+                args = {**args, "content": args["file_text"]}
+            if is_create and "content" not in args:
+                args = {**args, "content": args.get("new_str") or args.get("new_string") or ""}
             if "content" in args and args["content"] is not None:
                 new_src = str(args["content"])
+                if new_src.lstrip().startswith(("*** Begin Patch", "<<<<<<< SEARCH", ">>> SEARCH")):
+                    return self._apply_workspace_patch(new_src, default_rel=rel)
                 if not new_src.endswith("\n"):
                     new_src += "\n"
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -1162,7 +1654,12 @@ class EpisodeEnvSession:
             cur_src = target.read_text(encoding="utf-8", errors="replace")
             if not old_text or old_text not in cur_src:
                 return f"EditError: `old_text` not found verbatim in `{target.name}`. Call `read_file` first.", True
-            replace_all = bool(args.get("replace_all", False))
+            raw_ra = args.get("replace_all", False)
+            replace_all = (
+                raw_ra.strip().lower() in ("true", "1", "yes")
+                if isinstance(raw_ra, str)
+                else bool(raw_ra)
+            )
             updated = cur_src.replace(old_text, new_text) if replace_all else cur_src.replace(old_text, new_text, 1)
             target.write_text(updated, encoding="utf-8")
             self.workspace_edited = True
@@ -1194,7 +1691,7 @@ class EpisodeEnvSession:
             had_err = proc.returncode != 0 or "Traceback (most recent call last):" in out
             if not out:
                 out = "Public smoke test passed." if not had_err else f"Smoke check exited with code {proc.returncode}."
-            return out[:3600], had_err
+            return truncate_tool_output(out, 3600), had_err
 
         return f"ToolCallError: unhandled tool {parsed.name!r}.", True
 
@@ -1238,6 +1735,7 @@ class EpisodeEnvSession:
                 self.ended_on_tool_call = True
                 self.turn_had_error.append(True)
                 return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
+            self.ended_on_tool_call = True
             self.turn_had_error.append(True)
             return TurnStepOutcome(
                 done=False,
@@ -1261,6 +1759,7 @@ class EpisodeEnvSession:
         self.tool_calls_count += 1
         if parsed.kind == "search_docs":
             serp = self.resources.search_knowledge(parsed.payload, top_k=3)
+            self.ended_on_tool_call = True
             self.turn_had_error.append(False)
             return TurnStepOutcome(
                 done=False,
@@ -1274,6 +1773,7 @@ class EpisodeEnvSession:
         mapped_code, os_err = virtualize_code_for_os(parsed.payload, self.harness, target_ws_str)
         if os_err is not None:
             self.had_execution_error = True
+            self.ended_on_tool_call = True
             self.turn_had_error.append(True)
             return TurnStepOutcome(
                 done=False,
@@ -1284,6 +1784,7 @@ class EpisodeEnvSession:
         out, had_err = self._run_python_in_workspace(mapped_code or "")
         if had_err:
             self.had_execution_error = True
+        self.ended_on_tool_call = True
         self.turn_had_error.append(had_err)
         return TurnStepOutcome(
             done=False,

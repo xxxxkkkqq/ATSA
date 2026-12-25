@@ -429,7 +429,8 @@ def _turn_surrogate_from_logprobs(
     # importance weights can correct mass only on the sampled support.
     behavior_lp = sampling_lp if sampling_lp is not None else roll_lp
     tis_turn = mis_turn_keep
-    tis_tok = mis_turn_keep[turn_ids]
+    keep_tok = mis_turn_keep[turn_ids]
+    tis_tok = keep_tok
     if behavior_lp is not None and tis_cap > 0.0:
         log_rho = (old_lp - behavior_lp).clamp(-10.0, 10.0)
         if loss_mode == "turn_gspo":
@@ -521,7 +522,9 @@ def _turn_surrogate_from_logprobs(
     # Clamp [-10, 10] to prevent exp(20)=4.85e8 gradient explosions.
     log_ref = (anc_lp - lp_var).clamp(-10.0, 10.0)
     kl_tok = torch.expm1(log_ref) - log_ref
-    kl_loss = (kl_tok * tok_weights).sum()
+    # Rejected turns contribute no gradient, even with a nonzero KL penalty.
+    # Retain the wave denominator so splitting a batch cannot change its loss.
+    kl_loss = (kl_tok * tok_weights * keep_tok).sum()
     mc_entropy = float(((-lp_var) * tok_weights).sum().detach().item())
     # The policy gradient sums actions per trajectory. Keep the KL penalty and
     # all diagnostics in per-token units even when the trajectory scale changes.

@@ -193,11 +193,11 @@ def build_stage4_rl_v3_command(
     loss_mode: str = "sapo",
     max_steps: int = 10000,
     group_size: int = 6,
-    max_turns: int = 8,
-    max_turn_tokens: int = 1536,
+    max_turns: int = runtime.RL_MAX_TURNS,
+    max_turn_tokens: int = runtime.RL_MAX_TURN_TOKENS,
     direct_answer_prob: float = 0.5,
     time_limit_hours: float | None = None,
-    max_episode_tokens: int = 8192,
+    max_episode_tokens: int = runtime.RL_MAX_EPISODE_TOKENS,
     max_long_episode_tokens: int = 49152,
     long_turn_tokens: int = 2560,
     policy_reference_tokens: int = 640,
@@ -346,7 +346,7 @@ def main() -> None:
     parser.add_argument("--pareto-parent-name", type=str, default="stage4-rl-v3-pareto")
     parser.add_argument("--rl-max-steps", type=int, default=10000)
     parser.add_argument("--rl-time-limit-hours", type=float, default=None)
-    parser.add_argument("--rl-max-turn-tokens", type=int, default=1536)
+    parser.add_argument("--rl-max-turn-tokens", type=int, default=runtime.RL_MAX_TURN_TOKENS)
     parser.add_argument("--rl-direct-answer-prob", type=float, default=0.5)
     parser.add_argument("--rl-temperature", type=float, default=1.0)
     parser.add_argument("--rl-top-p", type=float, default=1.0)
@@ -415,7 +415,7 @@ def main() -> None:
 
     env = dict(os.environ)
     env["ATSA_EXTENDED_TRITON"] = "1"
-    env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    env["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
     env["PYTHONUNBUFFERED"] = "1"
 
     if not args.skip_124m_vark:

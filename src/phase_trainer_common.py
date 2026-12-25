@@ -778,7 +778,7 @@ def run_phase12_training(args: argparse.Namespace, *, phase: int, stage_label: s
         print(json.dumps({"dry_run": True, "contract": contract}, sort_keys=True))
         return 0
 
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
     import torch
     from src.omni_checkpoint import load_omni_checkpoint, save_omni_checkpoint

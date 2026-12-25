@@ -812,7 +812,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
     import torch
     from src.omni_data import MediaResolver
     from tools.eval_memory_state_tracking import (

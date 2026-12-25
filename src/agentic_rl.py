@@ -20,7 +20,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import math
-import os
 from pathlib import Path
 import random
 import re
@@ -194,16 +193,10 @@ def format_harness_action(kind: str, payload: str, spec: HarnessSpec) -> str:
 
 
 def _parse_json_tool_payload(
-    candidate: str,
+    obj: dict[str, Any],
     alias_map: dict[str, str],
     spec: HarnessSpec,
-) -> ParsedAgentAction | None:
-    try:
-        obj = json.loads(candidate, strict=False)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(obj, dict):
-        return None
+) -> ParsedAgentAction:
     fn_sub = obj.get("function") if isinstance(obj.get("function"), dict) else None
     tname = str(
         obj.get("tool")
@@ -273,23 +266,27 @@ def parse_harness_action(response: str, spec: HarnessSpec) -> ParsedAgentAction:
         return ParsedAgentAction("invalid", "", error="Empty action output.")
 
     if spec.protocol == "json_function":
-        candidates: list[str] = []
-        tc_match = re.search(r"<tool_call>\s*(.*?)\s*</tool_call>", text, re.DOTALL | re.IGNORECASE)
-        if tc_match:
-            candidates.append(tc_match.group(1).strip())
-        fence = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
-        if fence:
-            candidates.append(fence.group(1).strip())
-        brace_start = text.find("{")
-        brace_end = text.rfind("}")
-        if 0 <= brace_start < brace_end:
-            candidates.append(text[brace_start : brace_end + 1])
-        candidates.append(text)
-
-        for cand in candidates:
-            parsed_json = _parse_json_tool_payload(cand, alias_map, spec)
-            if parsed_json is not None:
+        # The same scanner handles plain, fenced and ChatML-wrapped JSON.
+        decoder = json.JSONDecoder(strict=False)
+        first_invalid: ParsedAgentAction | None = None
+        pos = 0
+        while (brace := text.find("{", pos)) >= 0:
+            try:
+                obj, end = decoder.raw_decode(text, brace)
+            except json.JSONDecodeError as exc:
+                # A valid inner object is not a complete streamed function call.
+                if exc.pos == len(text) or exc.msg.startswith("Unterminated string"):
+                    break
+                pos = brace + 1
+                continue
+            pos = end
+            parsed_json = _parse_json_tool_payload(obj, alias_map, spec)
+            if parsed_json.kind != "invalid":
                 return parsed_json
+            if first_invalid is None:
+                first_invalid = parsed_json
+        if first_invalid is not None:
+            return first_invalid
         return ParsedAgentAction(
             "invalid",
             "",
@@ -321,11 +318,14 @@ def parse_harness_action(response: str, spec: HarnessSpec) -> ParsedAgentAction:
                 )
             return ParsedAgentAction(canonical, m.group(2).strip(), raw_tool_name=tname)
 
-        tc_json = re.search(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", text, re.DOTALL | re.IGNORECASE)
-        if tc_json:
-            parsed_tc = _parse_json_tool_payload(tc_json.group(1).strip(), alias_map, spec)
-            if parsed_tc is not None:
-                return parsed_tc
+        decoder = json.JSONDecoder(strict=False)
+        for tc_open in re.finditer(r"<tool_call>\s*(?=\{)", text, re.IGNORECASE):
+            try:
+                obj, end = decoder.raw_decode(text, tc_open.end())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and re.match(r"\s*</tool_call>", text[end:], re.IGNORECASE):
+                return _parse_json_tool_payload(obj, alias_map, spec)
 
         for t_alias, canonical in alias_map.items():
             m_tag = re.search(
@@ -347,20 +347,22 @@ def parse_harness_action(response: str, spec: HarnessSpec) -> ParsedAgentAction:
         )
 
     if spec.protocol == "fenced_directive":
-        for m in re.finditer(r"```([A-Za-z0-9_-]+)\s*\n(.*?)```", text, re.DOTALL):
+        # Backticks inside a quoted argument do not end the directive.
+        first_name = ""
+        for m in re.finditer(r"```([A-Za-z0-9_-]+)[ \t]*\r?\n(.*?)^[ \t]*```", text, re.DOTALL | re.MULTILINE):
             tname = m.group(1).strip()
             canonical = alias_map.get(tname)
             if canonical is not None:
                 return ParsedAgentAction(canonical, m.group(2).strip(), raw_tool_name=tname)
-        first_fence = re.search(r"```([A-Za-z0-9_-]+)\s*\n(.*?)```", text, re.DOTALL)
-        if first_fence:
-            tname = first_fence.group(1).strip()
+            if not first_name:
+                first_name = tname
+        if first_name:
             return ParsedAgentAction(
                 "invalid",
                 "",
-                raw_tool_name=tname,
+                raw_tool_name=first_name,
                 error=(
-                    f"Unrecognized directive fence `{tname}`. Start the code fence with "
+                    f"Unrecognized directive fence `{first_name}`. Start the code fence with "
                     f"```{spec.run_tool_name} , ```{spec.search_tool_name} , or ```{spec.submit_tool_name} ."
                 ),
             )

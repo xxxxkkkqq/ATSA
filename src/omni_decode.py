@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import gc
 from typing import Any
 
@@ -188,6 +189,46 @@ class IncrementalDecodeCache:
         self.sweeps.refresh_weights()
 
 
+@torch.no_grad()
+def capture_cached_step(
+    cache: Any, input_ids: torch.Tensor, project: Callable | None = None,
+) -> tuple[torch.cuda.CUDAGraph, Any]:
+    """Capture one fixed-batch decode step without consuming a token or advancing KV cursors."""
+    global _GRAPH_KERNEL_JIT_WARMED
+    graph = torch.cuda.CUDAGraph()
+    buffers = cache.mutable_tensors()
+    snapshot = [value.clone() for value in buffers]
+    maximum_length = cache.sweeps._maximum_length
+
+    def restore() -> None:
+        for value, saved in zip(buffers, snapshot, strict=True):
+            value.copy_(saved)
+        cache.sweeps._maximum_length = maximum_length
+
+    def run():
+        logits = cache.step(input_ids)
+        return logits if project is None else project(logits)
+
+    current = torch.cuda.current_stream(cache.device)
+    stream = torch.cuda.Stream(device=cache.device)
+    stream.wait_stream(current)
+    try:
+        with torch.cuda.stream(stream):
+            for _ in range(1 if _GRAPH_KERNEL_JIT_WARMED else 2):
+                run()
+                restore()
+        stream.synchronize()
+        if not _GRAPH_KERNEL_JIT_WARMED:
+            gc.collect()
+        with torch.cuda.graph(graph, stream=stream):
+            output = run()
+    finally:
+        current.wait_stream(stream)
+        restore()
+    _GRAPH_KERNEL_JIT_WARMED = True
+    return graph, output
+
+
 class CudaGraphGreedyDecode:
     """Capture a fixed-batch cached step, including the tied head and argmax."""
 
@@ -199,44 +240,17 @@ class CudaGraphGreedyDecode:
         *,
         track_margin: bool = False,
     ) -> None:
-        global _GRAPH_KERNEL_JIT_WARMED
         self.cache = cache
         self.input_ids = first_tokens.clone()
-        self.graph = torch.cuda.CUDAGraph()
-        buffers = cache.mutable_tensors()
-        snapshot = [value.clone() for value in buffers]
-        maximum_length = cache.sweeps._maximum_length
+        if track_margin:
+            from src.omni_decode_sampling import argmax_with_margin
 
-        def restore() -> None:
-            for value, saved in zip(buffers, snapshot, strict=True):
-                value.copy_(saved)
-            cache.sweeps._maximum_length = maximum_length
-
-        current = torch.cuda.current_stream(cache.device)
-        stream = torch.cuda.Stream(device=cache.device)
-        stream.wait_stream(current)
-        warmup_iters = 1 if _GRAPH_KERNEL_JIT_WARMED else 2
-        with torch.cuda.stream(stream):
-            for _ in range(warmup_iters):
-                cache.step(self.input_ids).argmax(dim=-1)
-                restore()
-        stream.synchronize()
-        if not _GRAPH_KERNEL_JIT_WARMED:
-            gc.collect()
-            torch.cuda.empty_cache()
-        with torch.cuda.stream(stream):
-            with torch.cuda.graph(self.graph, stream=stream):
-                logits = cache.step(self.input_ids)
-                if track_margin:
-                    from src.omni_decode_sampling import argmax_with_margin
-
-                    self.output_ids, self.output_margin = argmax_with_margin(logits)
-                else:
-                    self.output_ids = logits.argmax(dim=-1)
-                    self.output_margin = None
-        current.wait_stream(stream)
-        restore()
-        _GRAPH_KERNEL_JIT_WARMED = True
+            self.graph, (self.output_ids, self.output_margin) = capture_cached_step(
+                cache, self.input_ids, argmax_with_margin,
+            )
+        else:
+            self.graph, self.output_ids = capture_cached_step(cache, self.input_ids, lambda x: x.argmax(dim=-1))
+            self.output_margin = None
 
     @torch.no_grad()
     def step(self, token_ids: torch.Tensor) -> torch.Tensor:
@@ -258,7 +272,6 @@ class CudaGraphTopPSampleDecode:
         top_p: float = 0.95,
         top_k: int = 128,
     ) -> None:
-        global _GRAPH_KERNEL_JIT_WARMED
         self.cache = cache
         self.temperature = float(temperature)
         self.top_p = float(top_p)
@@ -266,15 +279,6 @@ class CudaGraphTopPSampleDecode:
         self.input_ids = first_tokens.clone()
         batch_size = int(first_tokens.shape[0])
         self.exp_noise = torch.ones((batch_size, self.top_k), dtype=torch.float32, device=cache.device)
-        self.graph = torch.cuda.CUDAGraph()
-        buffers = cache.mutable_tensors()
-        snapshot = [value.clone() for value in buffers]
-        maximum_length = cache.sweeps._maximum_length
-
-        def restore() -> None:
-            for value, saved in zip(buffers, snapshot, strict=True):
-                value.copy_(saved)
-            cache.sweeps._maximum_length = maximum_length
 
         def _sample_from_logits(logits: torch.Tensor) -> torch.Tensor:
             if self.temperature <= 1e-5:
@@ -289,25 +293,7 @@ class CudaGraphTopPSampleDecode:
             rel = scores.argmax(dim=-1, keepdim=True)
             return top_idx.gather(-1, rel).squeeze(-1)
 
-        current = torch.cuda.current_stream(cache.device)
-        stream = torch.cuda.Stream(device=cache.device)
-        stream.wait_stream(current)
-        warmup_iters = 1 if _GRAPH_KERNEL_JIT_WARMED else 2
-        with torch.cuda.stream(stream):
-            for _ in range(warmup_iters):
-                _sample_from_logits(cache.step(self.input_ids))
-                restore()
-        stream.synchronize()
-        if not _GRAPH_KERNEL_JIT_WARMED:
-            gc.collect()
-            torch.cuda.empty_cache()
-        with torch.cuda.stream(stream):
-            with torch.cuda.graph(self.graph, stream=stream):
-                logits = cache.step(self.input_ids)
-                self.output_ids = _sample_from_logits(logits)
-        current.wait_stream(stream)
-        restore()
-        _GRAPH_KERNEL_JIT_WARMED = True
+        self.graph, self.output_ids = capture_cached_step(cache, self.input_ids, _sample_from_logits)
 
     @torch.no_grad()
     def step(self, token_ids: torch.Tensor) -> torch.Tensor:

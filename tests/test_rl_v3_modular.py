@@ -9,13 +9,12 @@ import json
 from pathlib import Path
 import random
 import tempfile
+from typing import Any
 import unittest
 from unittest.mock import Mock, patch
 
 import torch
 import torch.nn.functional as F
-
-ROOT = Path(__file__).resolve().parents[1]
 
 from src.rl_v3.envs import (
     EpisodeEnvSession,
@@ -61,6 +60,7 @@ from stages.stage4_rl.train_unified_rl import (
 from tools.run_post_sft_v3_pipeline import build_stage4_rl_v3_command, verify_checkpoint_safetensors
 
 
+ROOT = Path(__file__).resolve().parents[1]
 SFT_V3_PARENT = Path("/data/turing-language-lab/omni-modal/parents/sft-v3-vark-7500")
 
 
@@ -257,6 +257,55 @@ class TestRLv3Modular(unittest.TestCase):
             self.assertAlmostEqual(sampler._tier_competence_weight("math_tir", 2), 1.15)
             sampler.record_outcome(mixed, [1.0])
             self.assertEqual(sampler.track_summary()["scaled_variance_ema"]["math_tir:tier2"], 1.15)
+
+    def test_swe_candidate_and_public_checks_match_the_task(self) -> None:
+        candidate = "def double(x):\n    return x + 1"
+        tests = (
+            "def test_first():\n    assert double(1) == 2\n"
+            "def test_second():\n    assert double(2) == 4\n"
+            "def test_third():\n    assert double(3) == 6\n"
+            "test_first()\ntest_second()\ntest_third()\n"
+        )
+        task = {
+            "rl_track": "swe_workspace",
+            "agentic_family": "bugfix_repair",
+            "prompt": (
+                "The following candidate implementation contains one or more bugs and fails edge/unit tests:\n"
+                + "```python\n" + candidate + "\n```\nPublic checks:\n```python\nassert double(1) == 2\n```"
+            ),
+            "reference_solution": "def double(x):\n    return 2 * x",
+            "test_code": tests,
+        }
+        resources = SharedRLToolResources(max_workers=1, knowledge_db_path=None)
+        session = EpisodeEnvSession(task=task, resources=resources)
+        try:
+            self.assertEqual(session.read_workspace_solution().strip(), candidate)
+            smoke, units = split_public_and_heldout_tests(tests)
+            self.assertEqual(len(units), 3)
+            self.assertNotIn("test_second", smoke)
+            self.assertNotIn("test_third", smoke)
+            result = session.step_turn(
+                '<tool_call>{"name":"run_tests","arguments":{}}</tool_call>', [1],
+                is_final_allowed_turn=False,
+            )
+            self.assertFalse(result.had_error, result.observation_text)
+        finally:
+            session.close()
+            resources.close()
+
+        smoke, units = split_public_and_heldout_tests(
+            "import unittest\nclass Tests(unittest.TestCase):\n"
+            "    def setUp(self): self.x = 1\n"
+            "    def test_public(self): self.assertEqual(self.x, 1)\n"
+            "    def test_hidden(self): self.assertEqual(self.x, 1)\n"
+            "    def test_private(self): self.assertEqual(self.x, 1)\n"
+        )
+        self.assertIn("setUp", smoke)
+        self.assertIn("test_public", smoke)
+        self.assertNotIn("test_hidden", smoke)
+        self.assertNotIn("test_private", smoke)
+        for unit in units:
+            exec(unit, {})
 
     def test_swe_workspace_bug_seeding_stateful_edit_and_score_reward(self) -> None:
         clean_ref = (
@@ -595,6 +644,8 @@ class TestRLv3Modular(unittest.TestCase):
         self.assertIn("--tis-cap", cmd)
         self.assertIn("--router-lr-scale", cmd)
         self.assertIn("--max-pack-tokens", cmd)
+        for option, value in (("--max-episode-tokens", "12288"), ("--max-turn-tokens", "2048"), ("--max-turns", "10")):
+            self.assertEqual(cmd[cmd.index(option) + 1], value)
 
         # Verify MoE router parameters receive conservative 0.25x proc_lr (NOT loop_mem_lr!)
         pg_by_name = {g.get("group_name"): g for g in opt.param_groups}
@@ -668,7 +719,7 @@ class TestRLv3Modular(unittest.TestCase):
 
             def append_tokens(self, chunks: list[list[int]]) -> torch.Tensor:
                 self.turn += 1
-                self.lens = [l + len(c) for l, c in zip(self.lens, chunks)]
+                self.lens = [length + len(chunk) for length, chunk in zip(self.lens, chunks)]
                 # Turn 2 emits correct final answer (token 6)
                 logits = torch.full((len(chunks), 32), -20.0)
                 logits[:, 6] = 20.0
@@ -1192,6 +1243,57 @@ class TestRLv3FrontierUpgrades(unittest.TestCase):
             self.assertFalse(sig_u)
             self.assertEqual(ep_u, [0.0] * 6)
 
+    def test_sharded_policy_and_kl_match_per_action_reference_after_rejection(self) -> None:
+        rng = torch.Generator().manual_seed(955)
+        for mode in ("sapo", "turn_gspo", "token_dapo", "rloo"):
+            for _ in range(8):
+                lengths = torch.randint(1, 10, (4,), generator=rng)
+                turn_ids = torch.repeat_interleave(torch.arange(4), lengths)
+                n = len(turn_ids)
+                h = torch.randn(n, 6, generator=rng, requires_grad=True)
+                w = torch.randn(17, 6, generator=rng, requires_grad=True)
+                targets = torch.randint(17, (n,), generator=rng)
+                adv = torch.randn(4, generator=rng)
+                logits = h.double() @ w.double().T
+                lp = logits.log_softmax(-1)[torch.arange(n), targets]
+                old = lp.detach().float() + torch.randn(n, generator=rng) * 0.4
+                anchor = old + torch.randn(n, generator=rng) * 0.6
+                sampled = old + torch.randn(n, generator=rng) * 0.7
+                rollout = old + 0.02 * torch.randn(n, generator=rng)
+                rollout[turn_ids == 1] -= 1.5
+                loss, metrics = sharded_turn_gspo_kl_loss(
+                    h, targets, w, old, anchor, turn_ids, adv,
+                    rollout_logprobs=rollout, sampling_logprobs=sampled,
+                    loss_mode=mode, eps_low=0.2, eps_high=0.28, kl_beta=0.17, shard_rows=3,
+                )
+                # Dense double-precision oracle. Each retained action gets exactly 1/n.
+                expected = 0.0
+                for turn, advantage in enumerate(adv.tolist()):
+                    positions = [i for i in range(n) if turn_ids[i] == turn]
+                    drift = sum(float(rollout[i] - old[i]) for i in positions) / len(positions)
+                    if abs(drift) > 0.5:
+                        continue
+                    for i in positions:
+                        group = positions if mode == "turn_gspo" else [i]
+                        ratio = (lp[group] - old[group]).mean().exp()
+                        correction = (old[group] - sampled[group]).double().mean().exp().clamp(max=2)
+                        if mode == "sapo":
+                            tau = 1.0 if advantage >= 0 else 1.05
+                            reward = advantage * 4 / tau * torch.sigmoid(tau * (ratio - 1))
+                        else:
+                            reward = min(advantage * ratio, advantage * ratio.clamp(0.8, 1.28))
+                            if advantage < 0:
+                                reward = max(reward, 3 * advantage)
+                        ref_delta = anchor[i] - lp[i]
+                        kl = ref_delta.exp() - 1 - ref_delta
+                        expected += (-reward * correction + 0.17 * kl) / n
+                actual_grads = torch.autograd.grad(loss, (h, w))
+                expected_grads = torch.autograd.grad(expected, (h, w))
+                torch.testing.assert_close(loss, expected.float(), atol=3e-6, rtol=2e-5)
+                torch.testing.assert_close(actual_grads, expected_grads, atol=3e-6, rtol=2e-5)
+                self.assertEqual(int(actual_grads[0][turn_ids == 1].count_nonzero()), 0)
+                self.assertAlmostEqual(metrics["mis_drop_frac"], int(lengths[1]) / n, places=6)
+
     def test_tim_tis_mis_guard_and_safe_kl_clamp(self) -> None:
         from src.rl_v3.objectives import _turn_surrogate_from_logprobs
 
@@ -1503,7 +1605,7 @@ class TestRLv3FrontierUpgrades(unittest.TestCase):
                 self.lens = [s.src_len for s in snaps]
 
             def append_tokens(self, chunks: list[list[int]]) -> torch.Tensor:
-                self.lens = [l + len(c) for l, c in zip(self.lens, chunks)]
+                self.lens = [length + len(chunk) for length, chunk in zip(self.lens, chunks)]
                 logits = torch.full((len(chunks), 32), -5.0)
                 logits[:, 12] = 5.0  # Turn 2 sampled token ID = 12 (final answer)
                 return logits
@@ -1904,6 +2006,24 @@ class TestRLv3DemoBoundaryAndReplayFixes(unittest.TestCase):
         self.assertNotIn(10, tgt.tolist())
         self.assertNotIn(30, tgt.tolist())
 
+    def test_full_episode_survives_verified_replay_and_resume(self) -> None:
+        ids = list(range(12288))
+        mask = [idx % 3 != 0 for idx in ids]
+        buf = VerifiedTrajectoryReplayBuffer()
+        self.assertTrue(buf.consider_group({"task_id": "long"}, [{"reward": 1.0, "input_ids": ids, "target_mask": mask}]))
+        restored = VerifiedTrajectoryReplayBuffer()
+        restored.load_state_dict(buf.state_dict())
+        with (
+            patch("stages.stage4_rl.train_unified_rl.build_packed_metadata"),
+            patch("stages.stage4_rl.train_unified_rl.build_sweep2_schedule") as schedule,
+        ):
+            batch = restored.sample_batch(random.Random(7), torch.device("cpu"))
+        self.assertIsNotNone(batch)
+        inputs, _, _, targets = batch
+        self.assertEqual(inputs.tolist(), ids)
+        self.assertEqual(targets.tolist(), [idx for idx in ids if mask[idx]])
+        self.assertEqual(schedule.call_args.args[1].tolist(), mask[1:] + [False])
+
     def test_sft_replay_targeted_mix_backward_compatible_state_and_control_dialogues(self) -> None:
         from transformers import AutoTokenizer
         from src import runtime_config as runtime
@@ -1943,10 +2063,14 @@ class TestRLv3DemoBoundaryAndReplayFixes(unittest.TestCase):
             self.assertTrue(all(not x for x in asst_losses[:-1]))
 
             stream = SFTv3ReplayStream(tmp, runtime.DONOR_DIR, seed=11, enable_targeted_mix=True)
+            stream._sample_control_episode(2048)
+            stream._aux_rng.random()
             st = stream.state_dict()
-            self.assertEqual(set(st.keys()), {"inventory", "seed", "rng_state"})
             stream2 = SFTv3ReplayStream(tmp, runtime.DONOR_DIR, seed=11, enable_targeted_mix=True)
+            stream2.load_state_dict({key: st[key] for key in ("inventory", "seed", "rng_state")})
+            self.assertEqual(stream2.rng.getstate(), stream.rng.getstate())
             stream2.load_state_dict(st)
+            self.assertEqual(stream2.state_dict(), st)
             with (
                 patch("src.cpt_streams.build_packed_metadata", return_value=object()),
                 patch(
@@ -1956,7 +2080,13 @@ class TestRLv3DemoBoundaryAndReplayFixes(unittest.TestCase):
                     )(),
                 ),
             ):
-                _inp, _pk, sched, tgt = stream2.next_batch(torch.device("cpu"), seq_len=1024)
+                for _ in range(4):
+                    inp, _pk, sched, tgt = stream2.next_batch(torch.device("cpu"), seq_len=1024)
+                    ref, _, ref_sched, ref_tgt = stream.next_batch(torch.device("cpu"), seq_len=1024)
+                    self.assertTrue(torch.equal(inp, ref))
+                    self.assertTrue(torch.equal(tgt, ref_tgt))
+                    self.assertTrue(torch.equal(sched.loss_subindices, ref_sched.loss_subindices))
+                    self.assertEqual(stream2.state_dict(), stream.state_dict())
             self.assertGreater(tgt.numel(), 0)
             self.assertEqual(sched.loss_subindices.numel(), tgt.numel())
 
@@ -1968,9 +2098,10 @@ class TestRLv3DemoBoundaryAndReplayFixes(unittest.TestCase):
         tok = AutoTokenizer.from_pretrained(str(runtime.DONOR_DIR), trust_remote_code=True, local_files_only=True)
         im_end_id = int(tok.convert_tokens_to_ids("<|im_end|>"))
         tool_close_id = int(tok.convert_tokens_to_ids("</tool_call>"))
+        code = "s = '<tool_call></tool_call>'\nprint(6*7)"
         call_ids = list(
             tok.encode(
-                '<tool_call>{"name": "run_python", "arguments": {"code": "print(6*7)"}}',
+                "<tool_call>" + json.dumps({"name": "run_python", "arguments": {"code": code}}),
                 add_special_tokens=False,
             )
         )
@@ -1998,7 +2129,7 @@ class TestRLv3DemoBoundaryAndReplayFixes(unittest.TestCase):
                 self.step_i += 1
                 seq = turn0_seq if self.turn == 0 else turn1_seq
                 nxt = seq[min(self.step_i, len(seq) - 1)]
-                self.lens = [l + 1 for l in self.lens]
+                self.lens = [length + 1 for length in self.lens]
                 return self._logit_for(nxt, int(token_ids.numel()))
 
             def get_mean_loops(self) -> list[float]:
@@ -2011,7 +2142,7 @@ class TestRLv3DemoBoundaryAndReplayFixes(unittest.TestCase):
                 self.lens = [s.src_len for s in snaps]
 
             def append_tokens(self, chunks: list[list[int]]) -> torch.Tensor:
-                self.lens = [l + len(c) for l, c in zip(self.lens, chunks)]
+                self.lens = [length + len(chunk) for length, chunk in zip(self.lens, chunks)]
                 self.turn = 1
                 self.step_i = 0
                 return self._logit_for(turn1_seq[0], len(chunks))
@@ -2153,6 +2284,611 @@ class TestRLv3DemoBoundaryAndReplayFixes(unittest.TestCase):
                 s3.close()
         finally:
             res.close()
+
+    def test_ood_protocol_stops_only_at_the_outer_closing_token(self) -> None:
+        from transformers import AutoTokenizer
+        from src import runtime_config as runtime
+        from src.agentic_rl import HarnessSpec, format_harness_action, parse_harness_action
+        from src.rl_v3.rollout import _build_ood_turn_stop_checker
+
+        tok = AutoTokenizer.from_pretrained(runtime.DONOR_DIR, local_files_only=True)
+        rng = random.Random(9292)
+        for protocol in ("json_function", "xml_tag", "fenced_directive"):
+            spec = HarnessSpec(protocol, "linux_posix", "exec_py", "lookup", "done")
+            trigger, check = _build_ood_turn_stop_checker(tok, spec)
+            for i in range(40):
+                kind = rng.choice(["run_python", "search_docs", "submit_answer"])
+                payload = rng.choice(['x = {"a": "}"}', 'print("</tool_call>")', 'print("```")', '你好🧮']) + f" # {i}"
+                text = format_harness_action(kind, payload, spec)
+                if protocol == "json_function" and i % 2:
+                    tool, field = {"run_python": ("exec_py", "code"), "search_docs": ("lookup", "query"),
+                                   "submit_answer": ("done", "answer")}[kind]
+                    args = {"name": "not_a_tool", field: payload}
+                    text = json.dumps({"function": {"name": tool, "arguments": args}})
+                ids = tok.encode(text, add_special_tokens=False)
+                for end, token in enumerate(ids, 1):
+                    if trigger in tok.decode([token], skip_special_tokens=True):
+                        self.assertEqual(check(ids[:end]), end == len(ids), msg=text)
+                self.assertTrue(check(ids), msg=text)
+                parsed = parse_harness_action(tok.decode(ids, skip_special_tokens=True), spec)
+                self.assertEqual((parsed.kind, parsed.payload), (kind, payload))
+
+    def test_patch_rolls_back_write_failure_and_moves_updated_content(self) -> None:
+        session = EpisodeEnvSession({"rl_track": "swe_workspace", "buggy_code": "x = 1"}, Mock())
+        self.addCleanup(session.close)
+        ws = session.workspace_dir
+        original = (ws / "solution.py").read_bytes()
+        update = "*** Update File: solution.py\n@@\n-x = 1\n+x = 2\n"
+        write_text = Path.write_text
+
+        def fail_second_write(path, *args, **kwargs):
+            if path.name == "second.py":
+                raise OSError("injected write failure")
+            return write_text(path, *args, **kwargs)
+
+        with patch.object(Path, "write_text", fail_second_write):
+            message, failed = session._apply_workspace_patch(update + "*** Add File: lib/second.py\n+pass")
+        self.assertTrue(failed)
+        self.assertIn("injected write failure", message)
+        self.assertFalse((ws / "lib").exists())
+        self.assertFalse(session.workspace_edited)
+        self.assertTrue(session._apply_workspace_patch("*** Add File: solution.py\n+pass")[1])
+        self.assertEqual((ws / "solution.py").read_bytes(), original)
+        moved = update.replace("@@", "*** Move to: lib/second.py\n@@")
+        self.assertFalse(session._apply_workspace_patch(moved)[1])
+        self.assertFalse((ws / "solution.py").exists())
+        self.assertEqual((ws / "lib/second.py").read_text(), "x = 2\n")
+
+    def test_truncation_retry_keeps_workspace_and_respects_terminal_turns(self) -> None:
+        task = {"rl_track": "swe_workspace", "buggy_code": "x = 1"}
+        session = EpisodeEnvSession(task, Mock())
+        self.addCleanup(session.close)
+        edit = '<tool_call>{"name":"edit_file","arguments":{"path":"solution.py","content":"x = 2"}}</tool_call>'
+        self.assertFalse(session.step_turn(edit, [1], is_final_allowed_turn=False).had_error)
+        for attempt in range(3):
+            outcome = session.step_turn(edit.replace("x = 2", "x = 3"), [2], is_final_allowed_turn=False,
+                                        truncated=True, allow_truncation_retry=True)
+            self.assertEqual(outcome.done, attempt == 2)
+            self.assertEqual(session.read_workspace_solution().strip(), "x = 2")
+        self.assertEqual(session.tool_calls_count, 1)
+        for direct, last, room in [(True, False, True), (False, True, True), (False, False, False)]:
+            sess = EpisodeEnvSession({"rl_track": "math_tir", "direct_answer": direct}, Mock())
+            result = sess.step_turn(edit, [3], is_final_allowed_turn=last, truncated=True, allow_truncation_retry=room)
+            self.assertTrue(result.done)
+            self.assertTrue(sess.truncated)
+            self.assertEqual(sess.tool_calls_count, 0)
+
+    def test_sft_native_tools_truncation_retry_recovery_and_ood_closing_token_stop(self) -> None:
+        from stages.stage4_rl.train_unified_rl import VerifiedTrajectoryReplayBuffer
+        from src.agentic_rl import HarnessSpec, parse_harness_action
+        from src.rl_v3.envs import truncate_tool_output
+        from src.rl_v3.rollout import rollout_multiplexed_wave
+
+        # 1. Head + tail tool output truncation preserves bottom Python tracebacks
+        long_trace = "HEADER_LINE\n" + ("mid_output_line\n" * 400) + "AssertionError: expected 42 got 41"
+        clipped = truncate_tool_output(long_trace, limit=600)
+        self.assertLessEqual(len(clipped), 600)
+        self.assertTrue(clipped.startswith("HEADER_LINE\n"))
+        self.assertTrue(clipped.endswith("AssertionError: expected 42 got 41"))
+
+        # 2. Nested `</tool_call>`, Qwen XML `<function=...>`, and SFT v3 aliases
+        nested_tc = parse_chatml_tool_call(
+            '<tool_call>{"name": "run_python", "arguments": {"code": "s = \'</tool_call>\'\\nprint(len(s))"}}</tool_call>'
+        )
+        self.assertIsNotNone(nested_tc)
+        assert nested_tc is not None
+        self.assertEqual(nested_tc.name, "run_python")
+        self.assertIn("</tool_call>", nested_tc.arguments["code"])
+
+        qwen_xml = parse_chatml_tool_call(
+            "<tool_call>\n<function=replace>\n<parameter=FILENAME>\nsolution.py\n</parameter>\n"
+            "<parameter=old_text>\n    return x + 1\n</parameter>\n"
+            "<parameter=new_text>\n    return x * 2\n</parameter>\n</function>\n</tool_call>"
+        )
+        self.assertIsNotNone(qwen_xml)
+        assert qwen_xml is not None
+        self.assertEqual(qwen_xml.name, "edit_file")
+        self.assertEqual(qwen_xml.arguments["FILENAME"], "solution.py")
+        self.assertTrue(qwen_xml.arguments["old_text"].startswith("    return"))
+
+        self.assertEqual(
+            parse_chatml_tool_call('<tool_call>{"name": "verify_lean", "arguments": {"proof": "by simp"}}</tool_call>').name,
+            "check_lean4",
+        )
+        self.assertEqual(
+            parse_chatml_tool_call('<tool_call>{"name": "loogle", "arguments": {"query": "Nat.add_comm"}}</tool_call>').name,
+            "search_knowledge",
+        )
+
+        res = SharedRLToolResources(max_workers=2, knowledge_db_path=None)
+        nl = chr(10)
+        swe_task = {
+            "task_id": "swe_sft_native_t",
+            "rl_track": "swe_workspace",
+            "verifier_type": "code_test",
+            "prompt": "Fix `double_val(x)` in `/workspace/solution.py`.",
+            "buggy_code": f"def double_val(x):{nl}    return x + 1{nl}",
+            "test_code": f"def test_a():{nl}    assert double_val(3) == 6{nl}{nl}def test_b():{nl}    assert double_val(-2) == -4{nl}",
+        }
+        try:
+            # 3. SFT-native `Grep`, `exec` (Codex JS `tools.exec_command`), atomic `apply_patch`, and truncation retry
+            sess = EpisodeEnvSession(task=swe_task, resources=res)
+            try:
+                # Turn 1: Cut-off oversized turn -> retry allowed, zero execution, score is 0.0 until recovered
+                t1_cut = sess.step_turn(
+                    '<tool_call>{"name": "edit_file", "arguments": {"path": "solution.py", "content": "def double_val(x):',
+                    [1, 2],
+                    is_final_allowed_turn=False,
+                    truncated=True,
+                    allow_truncation_retry=True,
+                )
+                self.assertFalse(t1_cut.done)
+                self.assertTrue(t1_cut.had_error)
+                self.assertIn("exceeded the single-turn token limit", t1_cut.observation_text)
+                self.assertEqual(score_rl_v3_episode(swe_task, sess), 0.0)
+
+                # Turn 2: SFT-native `Grep` tool
+                o_grep = sess.step_turn(
+                    '<tool_call>{"name": "Grep", "arguments": {"pattern": "return", "path": "solution.py"}}</tool_call>',
+                    [3],
+                    is_final_allowed_turn=False,
+                )
+                self.assertFalse(o_grep.had_error)
+                self.assertIn("solution.py:2:", o_grep.observation_text)
+
+                # Turn 3: Multi-file patch touching forbidden `smoke_check.py` must roll back atomically!
+                bad_patch = json.dumps(
+                    {
+                        "name": "apply_patch",
+                        "arguments": {
+                            "patch": (
+                                "*** Begin Patch\n"
+                                "*** Update File: solution.py\n"
+                                "@@\n-    return x + 1\n+    return x * 999\n"
+                                "*** Update File: smoke_check.py\n"
+                                "@@\n-assert\n+pass\n"
+                                "*** End Patch"
+                            )
+                        },
+                    }
+                )
+                o_bad_p = sess.step_turn(f"<tool_call>{bad_patch}</tool_call>", [4], is_final_allowed_turn=False)
+                self.assertTrue(o_bad_p.had_error)
+                self.assertIn("return x + 1", sess.read_workspace_solution())
+
+                # Turn 4: Valid V4A `apply_patch`
+                good_patch = json.dumps(
+                    {
+                        "name": "apply_patch",
+                        "arguments": {
+                            "input": (
+                                "*** Begin Patch\n"
+                                "*** Update File: solution.py\n"
+                                "@@\n def double_val(x):\n-    return x + 1\n+    return x * 2\n"
+                                "*** End Patch"
+                            )
+                        },
+                    }
+                )
+                o_good_p = sess.step_turn(f"<tool_call>{good_patch}</tool_call>", [5], is_final_allowed_turn=False)
+                self.assertFalse(o_good_p.had_error)
+
+                # Turn 5: SFT-native `exec` wrapping `tools.exec_command({"cmd": ...})`
+                js_exec = json.dumps(
+                    {
+                        "name": "exec",
+                        "arguments": {
+                            "source": 'const r = await tools.exec_command({"cmd": "python3 smoke_check.py"});\nconsole.log(r);'
+                        },
+                    }
+                )
+                o_js = sess.step_turn(f"<tool_call>{js_exec}</tool_call>", [6], is_final_allowed_turn=False)
+                self.assertFalse(o_js.had_error)
+
+                # Turn 6: Concise completion -> scores 1.0 in RL, excluded from CE VerifiedTrajectoryReplayBuffer
+                o_done = sess.step_turn("Fixed `double_val` in `solution.py`.", [7], is_final_allowed_turn=True)
+                self.assertTrue(o_done.done)
+                self.assertFalse(sess.truncated)
+                self.assertFalse(sess.ended_on_tool_call)
+                self.assertEqual(score_rl_v3_episode(swe_task, sess), 1.0)
+                vbuf = VerifiedTrajectoryReplayBuffer(capacity=8, max_episode_tokens=12288)
+                added = vbuf.consider_group(
+                    swe_task,
+                    [
+                        {
+                            "reward": 1.0,
+                            "truncated": sess.truncated,
+                            "cot_leaked": sess.cot_leaked,
+                            "ended_on_tool_call": sess.ended_on_tool_call,
+                            "protocol_errors": sess.protocol_errors,
+                            "tool_calls": sess.tool_calls_count,
+                            "input_ids": [1, 2, 3, 4, 5, 6],
+                            "target_mask": [False, True, False, True, False, True],
+                        }
+                    ],
+                )
+                self.assertFalse(added)
+            finally:
+                sess.close()
+
+            # Repetition-collapsed truncated turn terminates immediately without wasting retry budget
+            sess_rep = EpisodeEnvSession(task=swe_task, resources=res)
+            try:
+                rep_txt = '<tool_call>{"name": "bash", "arguments": {"command": "rg ' + ("--include=*.mdc " * 16)
+                o_rep = sess_rep.step_turn(
+                    rep_txt,
+                    [1, 2],
+                    is_final_allowed_turn=False,
+                    truncated=True,
+                    allow_truncation_retry=True,
+                )
+                self.assertTrue(o_rep.done)
+                self.assertEqual(score_rl_v3_episode(swe_task, sess_rep), 0.0)
+            finally:
+                sess_rep.close()
+
+            # 4. Multi-object OOD JSON parsing & exact closing-token turn stop inside `rollout_multiplexed_wave`
+            js_spec = HarnessSpec("json_function", "linux_posix", "exec_py", "doc_lookup", "finish_task")
+            multi_json = (
+                '{"tool": "exec_py", "code": "d = {\'k\': 21}\\nprint(d[\'k\'] * 2)"}\n'
+                '{"tool": "finish_task", "answer": "hallucinated_before_obs"}'
+            )
+            act_first = parse_harness_action(multi_json, js_spec)
+            self.assertEqual(act_first.kind, "run_python")
+            self.assertIn("21", act_first.payload)
+
+            class TinyOODEngine:
+                def __init__(self) -> None:
+                    self.core = type("C", (), {"embed_tokens": torch.nn.Embedding(32, 4)})()
+                    self.sweep2_num_loops = 2
+                    self.last_sweep2_mean_token_loops = 2.0
+                    self.gradient_checkpointing = False
+
+                def eval(self):
+                    return self
+
+            class StreamingOODTok:
+                pieces = {
+                    10: '{"tool": "exec_py", "code": "x = {\'a\': 6}',
+                    11: '\\nprint(x[\'a\'] * 7)',
+                    12: '"}',
+                    13: ' EXTRA_GARBAGE_IF_NOT_STOPPED',
+                    14: '{"tool": "finish_task", "answer": "42',
+                    15: '"}',
+                    16: ' TRAILING_HALLUCINATION',
+                }
+
+                def convert_tokens_to_ids(self, tok_s: str) -> int:
+                    return 29 if tok_s == "</tool_call>" else (30 if tok_s == "<|im_end|>" else -1)
+
+                def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                    return [20, 21]
+
+                def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+                    return "".join(self.pieces.get(int(i), "") for i in ids)
+
+            class StreamingOODCache:
+                def __init__(self, engine, **kwargs) -> None:
+                    self.engine = engine
+                    self.device = torch.device("cpu")
+                    self.lens: list[int] = []
+                    self.turn_no = 0
+                    self.step_no = 0
+
+                def prefill_grouped(self, prompts: list[list[int]], group_size: int) -> torch.Tensor:
+                    self.lens = [len(prompts[0])] * group_size
+                    self.turn_no = 1
+                    self.step_no = 0
+                    logits = torch.full((group_size, 32), -50.0)
+                    logits[:, 10] = 50.0
+                    return logits
+
+                def step(self, token_ids: torch.Tensor) -> torch.Tensor:
+                    bsz_l = int(token_ids.shape[0])
+                    self.lens = [ln + 1 for ln in self.lens]
+                    self.step_no += 1
+                    logits = torch.full((bsz_l, 32), -50.0)
+                    if self.turn_no == 1:
+                        nxt = 11 if self.step_no == 1 else (12 if self.step_no == 2 else 13)
+                    else:
+                        nxt = 15 if self.step_no == 1 else 16
+                    logits[:, nxt] = 50.0
+                    return logits
+
+                def select(self, indices: torch.Tensor) -> None:
+                    self.lens = [self.lens[int(i)] for i in indices.tolist()]
+
+                def snapshot_slot(self, slot: int):
+                    return type("Snap", (), {"src_len": self.lens[slot]})()
+
+                def restore_snapshots(self, snaps) -> None:
+                    self.lens = [s.src_len for s in snaps]
+
+                def append_tokens(self, chunks: list[list[int]]) -> torch.Tensor:
+                    self.lens = [ln + len(c) for ln, c in zip(self.lens, chunks)]
+                    self.turn_no += 1
+                    self.step_no = 0
+                    logits = torch.full((len(chunks), 32), -50.0)
+                    logits[:, 14] = 50.0
+                    return logits
+
+            ood_math = {
+                "task_id": "ood_stream_stop_1",
+                "rl_track": "agentic_ood_harness",
+                "verifier_type": "math",
+                "prompt": "Compute 6*7",
+                "ground_truth": "42",
+                "ood_harness": {
+                    "protocol": "json_function",
+                    "os_persona": "linux_posix",
+                    "run_tool_name": "exec_py",
+                    "search_tool_name": "doc_lookup",
+                    "submit_tool_name": "finish_task",
+                },
+            }
+            with patch("src.rl_v3.rollout.EngineDecodeCache", StreamingOODCache):
+                grouped_ood = rollout_multiplexed_wave(
+                    TinyOODEngine(),
+                    StreamingOODTok(),
+                    [ood_math],
+                    res,
+                    group_size=2,
+                    max_turns=2,
+                    max_turn_tokens=8,
+                    max_episode_tokens=64,
+                    temperature=1.0,
+                    top_p=1.0,
+                    eos_ids=frozenset({30}),
+                    dev=torch.device("cpu"),
+                )
+            ep_ood = grouped_ood[0][0]
+            self.assertEqual(ep_ood["reward"], 1.0)
+            self.assertFalse(ep_ood["truncated"])
+            self.assertFalse(ep_ood["ended_on_tool_call"])
+            self.assertEqual(ep_ood["protocol_errors"], 0)
+            # Turn 1 stopped right at token 12 ('"}'), NOT emitting 13; Turn 2 stopped right at 15 ('"}'), NOT emitting 16!
+            self.assertEqual(ep_ood["input_ids"], [20, 21, 10, 11, 12, 20, 21, 14, 15])
+            self.assertEqual(
+                ep_ood["target_mask"],
+                [False, False, True, True, True, False, False, True, True],
+            )
+            self.assertEqual(ep_ood["turn_token_counts"], [3, 2])
+            self.assertEqual(len(ep_ood["behavior_logprobs"]), 5)
+        finally:
+            res.close()
+
+    def test_bruteforce_reference_differential_parsers_hunks_and_ood_stop(self) -> None:
+        """Differential test against dead-simple O(N^2) / step-by-step brute-force reference oracles."""
+        from src.agentic_rl import HarnessSpec, parse_harness_action
+        from src.rl_v3.envs import EpisodeEnvSession, truncate_tool_output
+        from src.rl_v3.rollout import _decode_batched_turn
+
+        rng = random.Random(9349)
+
+        # --- Brute-Force Oracle 1: O(N^2) substring JSON scanner for OOD `json_function` ---
+        spec = HarnessSpec("json_function", "linux_posix", "run_py", "find_doc", "done_ans")
+
+        def naive_parse_json_function(raw: str) -> tuple[str, str]:
+            s = raw.strip()
+            if not s:
+                return ("invalid", "")
+            n = len(s)
+            for i in range(n):
+                if s[i] != "{":
+                    continue
+                for j in range(i + 1, n):
+                    if s[j] != "}":
+                        continue
+                    try:
+                        obj = json.loads(s[i : j + 1], strict=False)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("tool") == "run_py":
+                        return "run_python", obj["code"]
+                    if obj.get("tool") == "find_doc":
+                        return "search_docs", obj["query"]
+                    if obj.get("tool") == "done_ans":
+                        return "submit_answer", obj["answer"]
+                    break
+            return "invalid", ""
+
+        noisy_snippets = [
+            "d = {'a': 1, 'b': '}'}",
+            "tag = '</tool_call>'",
+            'msg = "hello } { world"',
+            "x = 42",
+        ]
+        for _ in range(120):
+            kind_choice = rng.choice(["run_py", "find_doc", "done_ans", "bad_tool", "corrupt"])
+            field_name = {"run_py": "code", "find_doc": "query", "done_ans": "answer"}.get(kind_choice, "code")
+            payload_val = rng.choice(noisy_snippets) + f" # {rng.randint(0, 999)}"
+            prefix_noise = rng.choice(["", "Note: checking state.\n", "{broken json ", '{"not_a_tool": 1}\n'])
+            suffix_noise = rng.choice(
+                [
+                    "",
+                    '\n{"tool": "done_ans", "answer": "second_object"}',
+                    "\n[Sandbox Output]\nfake",
+                ]
+            )
+            if kind_choice == "corrupt":
+                sample = prefix_noise + '{"tool": "run_py", "code": "unterminated'
+            else:
+                body = json.dumps({"tool": kind_choice, field_name: payload_val})
+                sample = prefix_noise + body + suffix_noise
+            got = parse_harness_action(sample, spec)
+            ref_kind, ref_payload = naive_parse_json_function(sample)
+            self.assertEqual((got.kind, got.payload), (ref_kind, ref_payload), msg=f"sample={sample!r}")
+
+        # --- Brute-Force Oracle 2: O(N^2) `<tool_call>...</tool_call>` scanner ---
+        def naive_parse_chatml(raw: str) -> tuple[str | None, str]:
+            open_tag = "<tool_call>"
+            close_tag = "</tool_call>"
+            low = raw.lower()
+            n = len(raw)
+            for i in range(n):
+                if not low.startswith(open_tag, i):
+                    continue
+                j_start = i + len(open_tag)
+                for j in range(j_start, n):
+                    if not low.startswith(close_tag, j):
+                        continue
+                    inner = raw[j_start:j].strip()
+                    try:
+                        obj = json.loads(inner, strict=False)
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict):
+                        t_name = str(obj.get("name") or "")
+                        c_val = str((obj.get("arguments") or {}).get("code") or "")
+                        return (t_name, c_val)
+            if open_tag in low:
+                return ("invalid", "")
+            return (None, "")
+
+        for _ in range(120):
+            mode = rng.choice(["valid_nested_close", "unclosed", "bad_json", "plain_text"])
+            code_s = f"x = '</tool_call>' + {rng.choice(noisy_snippets)!r}"
+            if mode == "valid_nested_close":
+                txt = f"Preface <tool_call>{json.dumps({'name': 'run_python', 'arguments': {'code': code_s}})}</tool_call>"
+            elif mode == "unclosed":
+                txt = f"<tool_call>{{\"name\": \"run_python\", \"arguments\": {{\"code\": {code_s!r}"
+            elif mode == "bad_json":
+                txt = "<tool_call>{bad: json}</tool_call>"
+            else:
+                txt = f"Final Answer: \\boxed{{{rng.randint(1, 100)}}}"
+            parsed_tc = parse_chatml_tool_call(txt)
+            got_pair = (None, "") if parsed_tc is None else (parsed_tc.name, str(parsed_tc.arguments.get("code") or ""))
+            self.assertEqual(got_pair, naive_parse_chatml(txt), msg=f"txt={txt!r}")
+
+        # --- Brute-Force Oracle 3: `truncate_tool_output` head + tail traceback preservation ---
+        for _ in range(100):
+            n_chars = rng.randint(0, 9000)
+            lim = rng.randint(200, 4000)
+            raw_out = "".join(chr(97 + (k % 26)) for k in range(n_chars))
+            clipped_out = truncate_tool_output(raw_out, limit=lim)
+            self.assertLessEqual(len(clipped_out), lim)
+            if n_chars <= lim:
+                self.assertEqual(clipped_out, raw_out)
+            else:
+                keep = max(48, (lim - 64) // 2)
+                self.assertTrue(clipped_out.startswith(raw_out[:keep]))
+                self.assertTrue(clipped_out.endswith(raw_out[-keep:]))
+
+        # --- Brute-Force Oracle 4: Random multi-hunk patch application ---
+        for _ in range(100):
+            base_lines = [f"line_{idx}_{rng.randint(10, 99)}" for idx in range(24)]
+            expected = list(base_lines)
+            # Pick 2 disjoint slices to mutate
+            s1, e1 = 2, 6
+            s2, e2 = 12, 17
+            rep1 = [f"newA_{k}" for k in range(rng.randint(0, 4))]
+            rep2 = [f"newB_{k}" for k in range(rng.randint(1, 5))]
+            hunk1 = (
+                [f" {base_lines[s1 - 1]}"]
+                + [f"-{ln}" for ln in base_lines[s1:e1]]
+                + [f"+{ln}" for ln in rep1]
+                + [f" {base_lines[e1]}"]
+            )
+            hunk2 = (
+                [f" {base_lines[s2 - 1]}"]
+                + [f"-{ln}" for ln in base_lines[s2:e2]]
+                + [f"+{ln}" for ln in rep2]
+                + [f" {base_lines[e2]}"]
+            )
+            expected = expected[:s1] + rep1 + expected[e1:s2] + rep2 + expected[e2:]
+            actual = EpisodeEnvSession._apply_hunk_lines(base_lines, [hunk1, hunk2])
+            self.assertEqual(actual, expected)
+
+        # --- Brute-Force Oracle 5: Compacted batched `_decode_batched_turn` vs single-slot naive loop ---
+        bsz = 10
+        vocab = 16
+        max_steps = 9
+        # Deterministic per-slot token tape (temperature -> tiny via +-80 logits)
+        tape = [[rng.randint(1, 8) for _ in range(max_steps)] for _ in range(bsz)]
+        stop_step_custom = [rng.choice([0, 1, 2, 4, 6, None]) for _ in range(bsz)]
+        for b_i, st in enumerate(stop_step_custom):
+            if st is not None:
+                tape[b_i][st] = 12  # Token 12 triggers custom closing brace '}'
+        budgets = [rng.randint(2, max_steps) for _ in range(bsz)]
+        stop_ids = frozenset({15})
+        for b_i in range(bsz):
+            if rng.random() < 0.25:
+                pos = rng.randint(0, max_steps - 1)
+                tape[b_i][pos] = 15
+
+        class TapeTok:
+            def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+                return "".join("}" if int(x) == 12 else "a" for x in ids)
+
+        class TapeCache:
+            def __init__(self) -> None:
+                self.engine = type("E", (), {"sweep2_num_loops": 2, "last_sweep2_mean_token_loops": 2.0})()
+                self.device = torch.device("cpu")
+                self.active_slots = list(range(bsz))
+                self.lens = [5] * bsz
+                self.step_idx = 0
+
+            def init_logits(self) -> torch.Tensor:
+                out = torch.full((bsz, vocab), -80.0)
+                for s_i in range(bsz):
+                    out[s_i, tape[s_i][0]] = 80.0
+                return out
+
+            def step(self, cur_tok: torch.Tensor) -> torch.Tensor:
+                self.step_idx += 1
+                self.lens = [ln + 1 for ln in self.lens]
+                out = torch.full((len(self.active_slots), vocab), -80.0)
+                for loc_i, orig_s in enumerate(self.active_slots):
+                    out[loc_i, tape[orig_s][self.step_idx]] = 80.0
+                return out
+
+            def select(self, keep_local: torch.Tensor) -> None:
+                keep = keep_local.tolist()
+                self.active_slots = [self.active_slots[i] for i in keep]
+                self.lens = [self.lens[i] for i in keep]
+
+            def snapshot_slot(self, local_slot: int):
+                return type("Snap", (), {"src_len": self.lens[local_slot], "orig": self.active_slots[local_slot]})()
+
+        checkers = [
+            ("}", lambda ids, target_len=(st + 1): (12 in ids and len(ids) >= target_len))
+            if st is not None
+            else None
+            for st in stop_step_custom
+        ]
+        t_cache = TapeCache()
+        tel: dict[str, Any] = {}
+        got_ids, got_lps, _, got_snaps, _ = _decode_batched_turn(
+            t_cache,  # type: ignore[arg-type]
+            t_cache.init_logits(),
+            ep_budgets=budgets,
+            stop_ids=stop_ids,
+            per_slot_stop_checkers=checkers,
+            tok=TapeTok(),
+            temperature=1.0,
+            top_p=1.0,
+            capture_snapshots=True,
+            compact_interval=2,
+            telemetry_out=tel,
+        )
+
+        # Naive single-slot reference simulator
+        for s_i in range(bsz):
+            ref_seq: list[int] = []
+            ref_hit_stop = False
+            for t_idx in range(budgets[s_i]):
+                tok_val = tape[s_i][t_idx]
+                ref_seq.append(tok_val)
+                is_custom_stop = tok_val == 12 and t_idx == stop_step_custom[s_i]
+                if tok_val in stop_ids or is_custom_stop:
+                    ref_hit_stop = True
+                    break
+            ref_trunc = (not ref_hit_stop) and (len(ref_seq) >= budgets[s_i])
+            self.assertEqual(got_ids[s_i], ref_seq, msg=f"slot {s_i}")
+            self.assertEqual(len(got_lps[s_i]), len(ref_seq), msg=f"slot {s_i}")
+            self.assertEqual(tel["truncated"][s_i], ref_trunc, msg=f"slot {s_i}")
+            self.assertIsNotNone(got_snaps[s_i], msg=f"slot {s_i}")
+            self.assertEqual(got_snaps[s_i].src_len, 5 + len(ref_seq) - 1, msg=f"slot {s_i}")
 
 
 if __name__ == "__main__":

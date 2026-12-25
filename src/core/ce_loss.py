@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 
@@ -29,6 +30,13 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 from torch.utils.checkpoint import checkpoint
+
+
+def token_weighted_micro_scales(target_counts: Sequence[int]) -> list[float]:
+    """Scale microbatch means to a single mean over all supervised tokens."""
+    counts = [max(0, int(n)) for n in target_counts]
+    total = sum(counts)
+    return [n / total if total else 0.0 for n in counts]
 
 
 @dataclass(frozen=True)

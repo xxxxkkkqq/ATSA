@@ -137,7 +137,7 @@ MOE_EXPERT_DIM = int(_value("moe_expert_dim", "MOE_EXPERT_DIM", 256))
 MOE_ROUTE_SCALE = float(_value("moe_route_scale", "MOE_ROUTE_SCALE", 1.0))
 MOE_BIAS_LR = float(_value("moe_bias_lr", "MOE_BIAS_LR", 1e-3))
 MATMUL_PRECISION = str(_value("matmul_precision", "MATMUL_PRECISION", "highest"))
-TF32 = str(_value("tf32", "TF32", "0")).lower() not in {"0", "false", "no"}
+TF32 = str(_value("tf32", "TF32", MATMUL_PRECISION in {"high", "medium"})).lower() not in {"0", "false", "no"}
 EXTENDED_TRITON = str(_value("extended_triton", "EXTENDED_TRITON", "1")).strip().lower() not in {
     "0",
     "false",
@@ -145,17 +145,20 @@ EXTENDED_TRITON = str(_value("extended_triton", "EXTENDED_TRITON", "1")).strip()
     "off",
 }
 RL_MAX_PACK_TOKENS = int(_value("rl_max_pack_tokens", "RL_MAX_PACK_TOKENS", 6144))
+RL_MAX_EPISODE_TOKENS = 12288
+RL_MAX_TURN_TOKENS = 2048
+RL_MAX_TURNS = 10
 
 
-def configure_torch(torch_module) -> None:
+def configure_torch(torch_module, *, tf32: bool = TF32) -> None:
     """Apply measured-safe global CUDA/CPU knobs."""
     if CPU_THREADS > 0:
         torch_module.set_num_threads(CPU_THREADS)
-    torch_module.set_float32_matmul_precision(MATMUL_PRECISION)
-    if hasattr(torch_module.backends, "cuda") and hasattr(torch_module.backends.cuda, "matmul"):
-        torch_module.backends.cuda.matmul.allow_tf32 = TF32
-    if hasattr(torch_module.backends, "cudnn"):
-        torch_module.backends.cudnn.allow_tf32 = TF32
+    precision = "tf32" if tf32 else "ieee"
+    torch_module.backends.cuda.matmul.fp32_precision = precision
+    torch_module.backends.cudnn.fp32_precision = precision
+    # Keep FP32 partial sums for the 248k-wide vocabulary gradient reduction.
+    torch_module.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     if hasattr(torch_module, "_dynamo") and hasattr(torch_module._dynamo, "config"):
         torch_module._dynamo.config.recompile_limit = max(
             int(getattr(torch_module._dynamo.config, "recompile_limit", 8)), 64

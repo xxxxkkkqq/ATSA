@@ -184,7 +184,6 @@ def run_live_checkpoint_eval(
     from src.sft_loss_mask import encode_assistant_only_episode
     from src.cpt_streams import (
         DEFAULT_EOS_ID,
-        ShardTokenStream,
         build_eos_isolated_pt_batch,
     )
     from tools.infer_omni_modal import _maybe_attach_checkpoint_moe
@@ -217,6 +216,7 @@ def run_live_checkpoint_eval(
     if (pt_shards_dir / "manifest.json").is_file():
         val_manifest = json.loads((pt_shards_dir / "manifest.json").read_text(encoding="utf-8"))
         val_mmap = np.memmap(pt_shards_dir / val_manifest["val_shard"]["file"], dtype=np.uint32, mode="r")
+        eos_id = int(val_manifest.get("eos_id", DEFAULT_EOS_ID))
         val_total = len(val_mmap)
         n_chunks, seq_len = 8, 8192
         stride = max(1, (val_total - seq_len - 1) // n_chunks)
@@ -243,7 +243,7 @@ def run_live_checkpoint_eval(
                 for arr in chunks:
                     inp = torch.from_numpy(arr[:-1]).to(dev, dtype=torch.long)
                     tgt = torch.from_numpy(arr[1:]).to(dev, dtype=torch.long)
-                    packed, pred_mask = build_eos_isolated_pt_batch(inp, DEFAULT_EOS_ID, dev)
+                    packed, pred_mask = build_eos_isolated_pt_batch(inp, eos_id, dev)
                     sched = build_sweep2_schedule(packed, pred_mask)
                     h = engine.forward_packed(packed, sched, input_ids=inp)
                     nll = -sharded_selected_logprobs(h[sched.loss_subindices], tgt[pred_mask], weight)
@@ -271,7 +271,7 @@ def run_live_checkpoint_eval(
             for arr in chunks:
                 inp = torch.from_numpy(arr[:-1]).to(dev, dtype=torch.long)
                 tgt = torch.from_numpy(arr[1:]).to(dev, dtype=torch.long)
-                packed, pred_mask = build_eos_isolated_pt_batch(inp, DEFAULT_EOS_ID, dev)
+                packed, pred_mask = build_eos_isolated_pt_batch(inp, eos_id, dev)
                 sched = build_sweep2_schedule(packed, pred_mask)
                 h = engine.forward_packed(packed, sched, input_ids=inp)
                 bypass_parts.append(

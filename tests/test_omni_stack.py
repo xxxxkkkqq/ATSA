@@ -455,9 +455,7 @@ class OmniCudaAcceptanceTest(unittest.TestCase):
         expected_weights = model.weight.detach().clone()
         cursor = {"updates": 1, "next_episode": 3}
         contract = {"parent": "tiny-cuda-fixture", "schema": "omni-checkpoint-v1"}
-        with tempfile.TemporaryDirectory(
-            prefix="omni-checkpoint-", dir=ROOT / ".scratch"
-        ) as folder:
+        with tempfile.TemporaryDirectory(prefix="omni-checkpoint-") as folder:
             checkpoint = Path(folder) / "step-000001"
             save_omni_checkpoint(checkpoint, model, optimizer, cursor, "phase-test", contract)
             expected_python_rng = random.random()
@@ -519,9 +517,7 @@ class OmniCudaAcceptanceTest(unittest.TestCase):
         optimizer = torch.optim.AdamW(model.parameters())
         with torch.no_grad():
             model.weight[0, 0] = float("nan")
-        with tempfile.TemporaryDirectory(
-            prefix="omni-nonfinite-", dir=ROOT / ".scratch"
-        ) as folder:
+        with tempfile.TemporaryDirectory(prefix="omni-nonfinite-") as folder:
             destination = Path(folder) / "invalid"
             with self.assertRaisesRegex(ValueError, "non-finite"):
                 save_omni_checkpoint(

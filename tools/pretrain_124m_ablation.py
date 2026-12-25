@@ -1425,9 +1425,8 @@ def main() -> int:
     torch.manual_seed(args.seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(args.seed)
-        torch.set_float32_matmul_precision("high")
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        torch.backends.cudnn.fp32_precision = "tf32"
 
     train_shards = sorted(args.data_dir.glob("train_*.bin"))
     val_shards = sorted(args.data_dir.glob("val_*.bin"))

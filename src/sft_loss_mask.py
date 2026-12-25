@@ -71,19 +71,19 @@ def format_tools_system_block(tools: Sequence[dict[str, Any]] | str | None) -> s
     return f"<tools>\n{body}\n</tools>"
 
 
-def encode_assistant_only_episode(
+@dataclass(frozen=True, slots=True)
+class _EncodedTurn:
+    role: str
+    ids: list[int]
+    target: tuple[int, int] | None
+
+
+def _encode_turns(
     tokenizer: Any,
     messages: Sequence[dict[str, Any] | tuple[str, str]],
-    *,
-    tools: Sequence[dict[str, Any]] | str | None = None,
-    forbid_explicit_cot: bool = True,
-    max_tokens: int | None = None,
-) -> MaskedSFTEpisode:
-    """Tokenize ChatML messages with STRICT assistant-only `target_mask`.
-
-    Optional `tools` definitions are injected into the `system` turn (strictly `target_mask=False`).
-    Any message dict with `"loss": False` is also strictly unmasked (`target_mask=False`).
-    """
+    tools: Sequence[dict[str, Any]] | str | None,
+    forbid_explicit_cot: bool,
+) -> list[_EncodedTurn]:
     normalized: list[tuple[str, str, bool]] = []
     for raw in messages:
         if isinstance(raw, dict):
@@ -112,15 +112,9 @@ def encode_assistant_only_episode(
     if not normalized:
         raise ValueError("cannot encode empty SFT conversation")
 
-    ids: list[int] = []
-    ranges: list[tuple[int, int]] = []
-    n_asst = 0
-    n_tool = 0
+    turns: list[_EncodedTurn] = []
     nl_toks = tokenizer.encode("\n", add_special_tokens=False)
     for role, content, supervise in normalized:
-        if role == "tool":
-            n_tool += 1
-        turn_start = len(ids)
         head_toks = tokenizer.encode(f"{IM_START}{role}\n", add_special_tokens=False)
         body_toks = tokenizer.encode(f"{IM_START}{role}\n{content}{IM_END}", add_special_tokens=False)
         # Guard against BPE merge crossing the `\n` boundary after `<|im_start|>role\n`
@@ -129,21 +123,28 @@ def encode_assistant_only_episode(
             body_toks = head_toks + content_toks
         # `<|im_end|>` is a special boundary token so appending `\n` never merges across it
         full_toks = body_toks + nl_toks
-        ids.extend(full_toks)
-        if supervise:
-            lo = turn_start + len(head_toks)
-            hi = turn_start + len(body_toks)
-            if hi > lo:
-                ranges.append((lo, hi))
-                n_asst += 1
+        if forbid_explicit_cot and (THINK_START_TOKEN_ID in full_toks or THINK_END_TOKEN_ID in full_toks):
+            raise ValueError("explicit Qwen3.5 <think>/<thought> control token forbidden in ATSA SFT")
+        target = (len(head_toks), len(body_toks)) if supervise and len(body_toks) > len(head_toks) else None
+        turns.append(_EncodedTurn(role, full_toks, target))
+    return turns
 
+
+def _assemble_episode(
+    turns: Sequence[_EncodedTurn], *, supervise_from: int = 0, max_tokens: int | None = None,
+) -> MaskedSFTEpisode:
+    ids: list[int] = []
+    ranges: list[tuple[int, int]] = []
+    for index, turn in enumerate(turns):
+        if index >= supervise_from and turn.target is not None:
+            lo, hi = turn.target
+            ranges.append((len(ids) + lo, len(ids) + hi))
+        ids.extend(turn.ids)
     seq_len = len(ids)
     if seq_len < 2 or not ranges:
         raise ValueError("SFT episode produced zero supervised assistant tokens")
     if max_tokens is not None and seq_len > max_tokens:
         raise ValueError(f"SFT episode length {seq_len} exceeds max_tokens {max_tokens}")
-    if forbid_explicit_cot and (THINK_START_TOKEN_ID in ids or THINK_END_TOKEN_ID in ids):
-        raise ValueError("explicit Qwen3.5 <think>/<thought> control token forbidden in ATSA SFT")
 
     mask = [False] * seq_len
     supervised_ranges: list[tuple[int, int]] = []
@@ -165,9 +166,26 @@ def encode_assistant_only_episode(
         input_ids=tuple(ids),
         target_mask=tuple(mask),
         supervised_ranges=tuple(supervised_ranges),
-        num_assistant_turns=n_asst,
-        num_tool_turns=n_tool,
+        num_assistant_turns=len(ranges),
+        num_tool_turns=sum(turn.role == "tool" for turn in turns),
     )
+
+
+def encode_assistant_only_episode(
+    tokenizer: Any,
+    messages: Sequence[dict[str, Any] | tuple[str, str]],
+    *,
+    tools: Sequence[dict[str, Any]] | str | None = None,
+    forbid_explicit_cot: bool = True,
+    max_tokens: int | None = None,
+) -> MaskedSFTEpisode:
+    """Tokenize ChatML messages with STRICT assistant-only `target_mask`.
+
+    Optional `tools` definitions are injected into the `system` turn (strictly `target_mask=False`).
+    Any message dict with `"loss": False` is also strictly unmasked (`target_mask=False`).
+    """
+    turns = _encode_turns(tokenizer, messages, tools, forbid_explicit_cot)
+    return _assemble_episode(turns, max_tokens=max_tokens)
 
 
 def audit_chatml_loss_mask(
@@ -293,167 +311,50 @@ def window_chatml_messages_on_turn_boundaries(
         raise ValueError("max_tokens must be >= 64 for turn-boundary windowing")
 
     try:
-        full_ep = encode_assistant_only_episode(
-            tokenizer,
-            messages,
-            tools=tools,
-            forbid_explicit_cot=forbid_explicit_cot,
-        )
-        if len(full_ep.input_ids) <= max_tok:
-            return [full_ep]
+        turns = _encode_turns(tokenizer, messages, tools, forbid_explicit_cot)
     except ValueError:
-        pass
-
-    norm_msgs: list[dict[str, Any]] = []
-    for raw in messages:
-        if not isinstance(raw, dict):
-            continue
-        raw_role = str(raw.get("role") or "").strip().lower()
-        role = CHATML_ROLE_NORMALIZATION.get(raw_role)
-        content = str(raw.get("content") or "")
-        if role is None or not content:
-            continue
-        allow_loss = (role == "assistant") and (raw.get("loss", True) is not False)
-        norm_msgs.append({"role": role, "content": content, "loss": allow_loss})
-
-    if not norm_msgs or not any(m["loss"] for m in norm_msgs):
         return []
-
-    def _turn_tok_est(m: dict[str, Any]) -> int:
-        return (
-            len(
-                tokenizer.encode(
-                    f"{IM_START}{m['role']}\n{m['content']}{IM_END}\n",
-                    add_special_tokens=False,
-                )
-            )
-            + 2
-        )
-
-    turn_lens = [_turn_tok_est(m) for m in norm_msgs]
+    if not any(t.target is not None for t in turns):
+        return []
+    if sum(len(t.ids) for t in turns) <= max_tok:
+        return [_assemble_episode(turns)]
 
     prefix_end = 0
-    prefix_budget_cap = int(max_tok * 0.45)
-    prefix_toks = 0
-    idx = 0
-    while idx < len(norm_msgs) and norm_msgs[idx]["role"] == "system":
-        if prefix_toks + turn_lens[idx] <= prefix_budget_cap:
-            prefix_toks += turn_lens[idx]
-            prefix_end = idx + 1
-            idx += 1
-        else:
-            break
-    if idx < len(norm_msgs) and norm_msgs[idx]["role"] == "user":
-        if prefix_toks + turn_lens[idx] <= prefix_budget_cap:
-            prefix_toks += turn_lens[idx]
-            prefix_end = idx + 1
-
-    anchor_prefix = [
-        {"role": m["role"], "content": m["content"], "loss": False}
-        for m in norm_msgs[:prefix_end]
-    ]
-    tools_toks = 0
-    if tools:
-        tools_str = tools if isinstance(tools, str) else json.dumps(list(tools), ensure_ascii=False)
-        tools_toks = len(tokenizer.encode(tools_str, add_special_tokens=False)) + 16
-        if prefix_toks + tools_toks > prefix_budget_cap:
-            tools = None
-            tools_toks = 0
-
-    base_prefix_toks = prefix_toks + tools_toks
+    while prefix_end < len(turns) and turns[prefix_end].role == "system":
+        prefix_end += 1
+    if prefix_end < len(turns) and turns[prefix_end].role == "user":
+        prefix_end += 1
+    # A large system prompt may not fit even though its tool definitions do.
+    schema = _encode_turns(tokenizer, [], tools, forbid_explicit_cot)[0] if format_tools_system_block(tools) else None
+    overlap = max(0, int(context_overlap_turns))
     windows: list[MaskedSFTEpisode] = []
-    cur = prefix_end
-    n_turns = len(norm_msgs)
-
-    while cur < n_turns:
-        if turn_lens[cur] + base_prefix_toks > max_tok - 16:
-            if norm_msgs[cur]["loss"] and turn_lens[cur] <= max_tok - 16:
-                ctx_single: list[dict[str, Any]] = []
-                if cur > 0 and turn_lens[cur - 1] + turn_lens[cur] <= max_tok - 16:
-                    ctx_single.append(
-                        {
-                            "role": norm_msgs[cur - 1]["role"],
-                            "content": norm_msgs[cur - 1]["content"],
-                            "loss": False,
-                        }
-                    )
-                ctx_single.append(dict(norm_msgs[cur]))
-                try:
-                    ep_s = encode_assistant_only_episode(
-                        tokenizer,
-                        ctx_single,
-                        forbid_explicit_cot=forbid_explicit_cot,
-                        max_tokens=max_tok,
-                    )
-                    windows.append(ep_s)
-                except ValueError:
-                    pass
-            cur += 1
+    cursor = prefix_end
+    for first, turn in enumerate(turns):
+        if first < cursor or turn.target is None or len(turn.ids) > max_tok:
             continue
-
-        overlap_msgs: list[dict[str, Any]] = []
-        overlap_toks = 0
-        if context_overlap_turns > 0 and cur > prefix_end:
-            ov_cap = max(0, int((max_tok - base_prefix_toks) * 0.25))
-            ov_start = max(prefix_end, cur - int(context_overlap_turns))
-            cand_ov = list(range(ov_start, cur))
-            for ov_i in reversed(cand_ov):
-                if overlap_toks + turn_lens[ov_i] <= ov_cap:
-                    overlap_msgs.insert(
-                        0,
-                        {
-                            "role": norm_msgs[ov_i]["role"],
-                            "content": norm_msgs[ov_i]["content"],
-                            "loss": False,
-                        },
-                    )
-                    overlap_toks += turn_lens[ov_i]
-                else:
-                    break
-
-        used_toks = base_prefix_toks + overlap_toks
-        body_msgs: list[dict[str, Any]] = []
-        end_cur = cur
-        while end_cur < n_turns:
-            t_len = turn_lens[end_cur]
-            if used_toks + t_len > max_tok - 8:
+        # Reserve a complete reply first. Optional context must never displace it.
+        remaining = max_tok - len(turn.ids)
+        prefix: list[_EncodedTurn] = []
+        for anchor in turns[:prefix_end]:
+            if len(anchor.ids) > remaining:
                 break
-            body_msgs.append(dict(norm_msgs[end_cur]))
-            used_toks += t_len
-            end_cur += 1
+            prefix.append(anchor)
+            remaining -= len(anchor.ids)
+        if not prefix and schema is not None and len(schema.ids) <= remaining:
+            prefix.append(schema)
+            remaining -= len(schema.ids)
 
-        if end_cur == cur:
-            cur += 1
-            continue
-
-        if any(m["loss"] for m in body_msgs):
-            cand_window = anchor_prefix + overlap_msgs + body_msgs
-            if cand_window and cand_window[0]["role"] == "assistant" and cur > 0:
-                prev_m = norm_msgs[cur - 1]
-                if used_toks + turn_lens[cur - 1] <= max_tok - 8:
-                    cand_window.insert(
-                        0, {"role": prev_m["role"], "content": prev_m["content"], "loss": False}
-                    )
-            while body_msgs:
-                try:
-                    ep_w = encode_assistant_only_episode(
-                        tokenizer,
-                        cand_window,
-                        tools=tools,
-                        forbid_explicit_cot=forbid_explicit_cot,
-                        max_tokens=max_tok,
-                    )
-                    windows.append(ep_w)
-                    break
-                except ValueError:
-                    if len(body_msgs) <= 1:
-                        break
-                    body_msgs.pop()
-                    end_cur -= 1
-                    if not any(m["loss"] for m in body_msgs):
-                        break
-                    cand_window = anchor_prefix + overlap_msgs + body_msgs
-
-        cur = max(cur + 1, end_cur)
-
+        start = first
+        while start > max(prefix_end, cursor - overlap) and len(turns[start - 1].ids) <= remaining:
+            start -= 1
+            remaining -= len(turns[start].ids)
+        end = first + 1
+        while end < len(turns) and len(turns[end].ids) <= remaining:
+            remaining -= len(turns[end].ids)
+            end += 1
+        # Leave trailing observations for the reply they condition.
+        while turns[end - 1].target is None:
+            end -= 1
+        windows.append(_assemble_episode(prefix + turns[start:end], supervise_from=len(prefix) + first - start))
+        cursor = end
     return windows

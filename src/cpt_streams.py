@@ -78,6 +78,7 @@ class ShardTokenStream:
             "seq_len": self.seq_len,
             "shard_i": int(self._shard_i),
             "offset": int(self._offset),
+            "shared_boundary": True,
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -89,14 +90,15 @@ class ShardTokenStream:
         if not 0 <= shard_i < len(self.paths) or not 0 <= offset <= self._shard_lens[shard_i]:
             raise ValueError("legacy CPT shard cursor is invalid")
         self._shard_i = shard_i
-        self._offset = offset
+        # Old cursors pointed just past the final target of a window.
+        self._offset = offset if state.get("shared_boundary") else max(0, offset - 1)
         self._mmap = np.memmap(self.paths[shard_i], dtype=np.uint32, mode="r")
 
     def fast_forward(self, skip_chunks: int) -> None:
         """O(1) arithmetic fast-forward across memory-mapped shards (zero array allocations)."""
         if skip_chunks <= 0:
             return
-        tok_skip = (int(skip_chunks) * (self.seq_len + 1)) % self._total_tokens
+        tok_skip = (int(skip_chunks) * self.seq_len) % self._total_tokens
         rem = tok_skip
         for idx, slen in enumerate(self._shard_lens):
             if rem < slen:
@@ -108,6 +110,8 @@ class ShardTokenStream:
 
     def next_chunk(self, seq_len: int | None = None) -> np.ndarray:
         need = int(seq_len or self.seq_len) + 1
+        if need < 2:
+            raise ValueError("seq_len must be positive")
         out = np.empty(need, dtype=np.int64)
         filled = 0
         while filled < need:
@@ -121,6 +125,8 @@ class ShardTokenStream:
                 self._shard_i = (self._shard_i + 1) % len(self.paths)
                 self._offset = 0
                 self._mmap = np.memmap(self.paths[self._shard_i], dtype=np.uint32, mode="r")
+        # The last target is the next window's first input, even at a shard boundary.
+        self._offset -= 1
         return out
 
 
@@ -148,7 +154,6 @@ class BucketedDocumentStream:
         self.seed = int(seed)
         self.skip_tokens = int(skip_tokens)
         self.num_curriculum_bands = int(num_curriculum_bands)
-        self.rng = random.Random(self.seed + 4242)
         self._mmaps = [np.memmap(p, dtype=np.uint32, mode="r") for p in self.paths]
         shard_lens = [int(mm.size) for mm in self._mmaps]
         self._shard_fingerprints = [
@@ -168,20 +173,36 @@ class BucketedDocumentStream:
         self.resume_shard = start_sh
         self.resume_offset = start_off
 
+        self._index_documents()
+
+    def _index_documents(self, *, legacy: bool = False) -> None:
+        start_sh, start_off = self.resume_shard, self.resume_offset
+        self._legacy_windows = legacy
+        self.rng = random.Random(self.seed + 4242)
         raw_buckets: dict[int, list[tuple[int, int, int]]] = {k: [] for k in self.BUCKET_KEYS}
         scan_order = list(range(start_sh, len(self.paths))) + list(range(0, start_sh))
-        self._scan_shards_into_buckets(scan_order, start_sh, start_off, raw_buckets)
-        if start_off > 0:
-            self._scan_shards_into_buckets(
-                [start_sh], start_sh, start_off, raw_buckets, end_off=start_off, prefix_before_start=True
-            )
-        if sum(len(v) for v in raw_buckets.values()) == 0:
-            self._scan_shards_into_buckets(list(range(len(self.paths))), 0, 0, raw_buckets)
+        prefix = np.empty(0, dtype=np.int64)
+        for sh_i in scan_order:
+            mm = self._mmaps[sh_i]
+            ends = np.flatnonzero(mm == self.eos_id) + 1
+            split = 0
+            # Start on the next intact document. Revisit the straddling one on wrap.
+            if sh_i == start_sh and start_off:
+                split = int(ends.searchsorted(start_off, side="left")) + 1
+                prefix_end = int(ends.searchsorted(start_off, side="right")) if legacy else split
+                prefix = ends[:prefix_end]
+            self._add_documents(raw_buckets, sh_i, ends, split, legacy)
+        if prefix.size:
+            self._add_documents(raw_buckets, start_sh, prefix, 0, legacy)
+        if legacy and not any(raw_buckets.values()):
+            for sh_i, mm in enumerate(self._mmaps):
+                self._add_documents(raw_buckets, sh_i, np.flatnonzero(mm == self.eos_id) + 1, 0, True)
 
         self.buckets: dict[int, list[tuple[int, int, int]]] = {}
         self.cursors: dict[int, int] = {}
+        self._used_ahead: dict[int, set[int]] = {key: set() for key in self.BUCKET_KEYS}
         for k in self.BUCKET_KEYS:
-            ordered = self._order_by_curriculum_bands(raw_buckets[k], num_curriculum_bands)
+            ordered = self._order_by_curriculum_bands(raw_buckets[k], self.num_curriculum_bands)
             self.buckets[k] = ordered
             self.cursors[k] = 0
         self.inventory = {
@@ -191,7 +212,7 @@ class BucketedDocumentStream:
             "num_curriculum_bands": self.num_curriculum_bands,
             "resume_shard": int(start_sh),
             "resume_offset": int(start_off),
-            "skip_tokens": int(skip_tokens),
+            "skip_tokens": self.skip_tokens,
             "bucket_sizes": {str(k): len(self.buckets[k]) for k in self.BUCKET_KEYS},
             "bucket_digest": {
                 str(k): hashlib.sha256(
@@ -201,52 +222,32 @@ class BucketedDocumentStream:
             },
         }
 
-    def _scan_shards_into_buckets(
+    def _add_documents(
         self,
-        shard_indices: list[int],
-        start_sh: int,
-        start_off: int,
         out_buckets: dict[int, list[tuple[int, int, int]]],
-        *,
-        end_off: int | None = None,
-        prefix_before_start: bool = False,
+        shard: int,
+        ends: np.ndarray,
+        first: int,
+        legacy: bool,
     ) -> None:
-        max_win = 65536
-        for sh_i in shard_indices:
-            mm = self._mmaps[sh_i]
-            base_off = 0 if sh_i == start_sh and prefix_before_start else (start_off if sh_i == start_sh else 0)
-            shard_end = end_off if sh_i == start_sh and end_off is not None else int(mm.size)
-            if shard_end < base_off:
+        if first >= len(ends):
+            return
+        max_win = self.BUCKET_KEYS[-1]
+        stride = max_win if legacy else max_win - 1
+        prev = int(ends[first - 1]) if first else 0
+        for stop in ends[first:]:
+            start, prev = prev, int(stop)
+            length = prev - start
+            if length < 2:
                 continue
-            sub = mm[base_off:shard_end]
-            eos_rel = np.flatnonzero(sub == self.eos_id)
-            prev = 0
-            starts_at_document_boundary = base_off == 0 or int(mm[base_off - 1]) == self.eos_id
-            if base_off > 0 and not starts_at_document_boundary and eos_rel.size > 0:
-                prev = int(eos_rel[0]) + 1
-                eos_rel = eos_rel[1:]
-            for rel_p in eos_rel:
-                end_rel = int(rel_p) + 1
-                ln = end_rel - prev
-                abs_start = base_off + prev
-                prev = end_rel
-                if ln < 2:
-                    continue
-                if ln <= 8192:
-                    out_buckets[8192].append((sh_i, abs_start, ln))
-                elif ln <= 16384:
-                    out_buckets[16384].append((sh_i, abs_start, ln))
-                elif ln <= 32768:
-                    out_buckets[32768].append((sh_i, abs_start, ln))
-                elif ln <= max_win:
-                    out_buckets[65536].append((sh_i, abs_start, ln))
-                else:
-                    pos = 0
-                    while pos + 2 <= ln:
-                        wlen = min(max_win, ln - pos)
-                        if wlen >= 256 or pos == 0:
-                            out_buckets[65536].append((sh_i, abs_start + pos, wlen))
-                        pos += max_win
+            if length <= max_win:
+                key = next(k for k in self.BUCKET_KEYS if length <= k)
+                out_buckets[key].append((shard, start, length))
+                continue
+            for offset in range(start, prev - 1, stride):
+                size = min(max_win, prev - offset)
+                if not legacy or size >= 256:
+                    out_buckets[max_win].append((shard, offset, size))
 
     def _order_by_curriculum_bands(
         self, items: list[tuple[int, int, int]], num_bands: int
@@ -270,10 +271,16 @@ class BucketedDocumentStream:
         return {
             "inventory": self.inventory,
             "cursors": {str(key): int(value) for key, value in self.cursors.items()},
+            "legacy_windows": self._legacy_windows,
+            "used_ahead": {str(key): sorted(indices) for key, indices in self._used_ahead.items()},
             "rng_state": self.rng.getstate(),
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        # A pre-overlap cursor is meaningful only in the original shuffled inventory.
+        legacy = state.get("legacy_windows", state.get("inventory") != self.inventory)
+        if legacy != self._legacy_windows:
+            self._index_documents(legacy=legacy)
         if state.get("inventory") != self.inventory:
             raise ValueError("CPT corpus, resume offset, or bucket inventory changed across resume")
         cursors = state.get("cursors")
@@ -283,6 +290,12 @@ class BucketedDocumentStream:
         restored = {int(key): int(value) for key, value in cursors.items()}
         if any(not 0 <= restored[key] < max(expected[str(key)], 1) for key in self.BUCKET_KEYS):
             raise ValueError("invalid CPT bucket cursor")
+        used = state.get("used_ahead", {})
+        for key, cursor in restored.items():
+            indices = set(used.get(str(key), []))
+            if any(not cursor < i < len(self.buckets[key]) for i in indices):
+                raise ValueError("invalid CPT bucket lookahead")
+            self._used_ahead[key] = indices
         self.cursors = restored
         if "rng_state" not in state:
             raise ValueError("CPT checkpoint is missing its RNG state")
@@ -301,11 +314,18 @@ class BucketedDocumentStream:
             return None
         n = len(arr_list)
         cur = self.cursors[bkey] % n
-        for off in range(min(lookahead, n)):
-            idx = (cur + off) % n
+        used = self._used_ahead[bkey]
+        for idx in range(cur, min(cur + lookahead, n)):
+            if idx in used:
+                continue
             sh_i, start, ln = arr_list[idx]
             if ln <= max_tokens:
-                self.cursors[bkey] = (idx + 1) % n
+                # Advance only over documents actually consumed in this pass.
+                used.add(idx)
+                while cur in used:
+                    used.remove(cur)
+                    cur += 1
+                self.cursors[bkey] = cur % n
                 return np.asarray(self._mmaps[sh_i][start : start + ln], dtype=np.int64)
         return None
 
@@ -377,7 +397,7 @@ class AnchorPaperStream:
         if prev + 2 <= int(self._mmap.size):
             self._papers.append((prev, int(self._mmap.size) - prev))
         if not self._papers:
-            self._papers.append((0, int(self._mmap.size)))
+            raise ValueError("anchor shard has no within-document targets")
         self._paper_inventory = tuple(sorted(self._papers))
         self.rng.shuffle(self._papers)
         self._paper_idx = 0
@@ -394,6 +414,7 @@ class AnchorPaperStream:
             "papers": list(self._papers),
             "paper_idx": int(self._paper_idx),
             "within_offset": int(self._within_off),
+            "shared_boundary": True,
             "rng_state": self.rng.getstate(),
         }
 
@@ -423,7 +444,8 @@ class AnchorPaperStream:
             raise ValueError("invalid anchor within-paper cursor")
         self._papers = papers
         self._paper_idx = idx
-        self._within_off = within
+        # Older checkpoints point one token beyond the last prediction target.
+        self._within_off = within if state.get("shared_boundary") else max(0, within - 1)
         if "rng_state" not in state:
             raise ValueError("anchor checkpoint is missing its RNG state")
         self.rng.setstate(state["rng_state"])
@@ -451,10 +473,7 @@ class AnchorPaperStream:
                 take = rem
                 docs.append(np.asarray(self._mmap[p_start + self._within_off : p_start + self._within_off + take], dtype=np.int64))
                 total += take
-                self._within_off += take
-                if p_len - self._within_off < 256:
-                    self._within_off = 0
-                    self._paper_idx = (self._paper_idx + 1) % len(self._papers)
+                self._within_off += take - 1
                 break
         if not docs:
             raise RuntimeError("AnchorPaperStream produced an empty batch")
@@ -749,7 +768,15 @@ class SFTv3ReplayStream:
             }
             for name, (_fh, _size, fingerprint) in self._handles.items()
         }
-        return {"inventory": inventory, "seed": self.seed, "rng_state": self.rng.getstate()}
+        return {
+            "inventory": inventory,
+            "seed": self.seed,
+            "rng_state": self.rng.getstate(),
+            "aux_rng_state": self._aux_rng.getstate(),
+            "control_order": list(self._control_order),
+            "control_cursor": self._control_cursor,
+            "enable_targeted_mix": self.enable_targeted_mix,
+        }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         inventory = {
@@ -765,7 +792,19 @@ class SFTv3ReplayStream:
             raise ValueError("SFT v3 replay seed changed across resume")
         if "rng_state" not in state:
             raise ValueError("SFT v3 replay checkpoint is missing its RNG state")
+        if state.get("enable_targeted_mix", self.enable_targeted_mix) != self.enable_targeted_mix:
+            raise ValueError("SFT v3 replay mixture changed across resume")
         self.rng.setstate(state["rng_state"])
+        if "aux_rng_state" in state:
+            order = list(state["control_order"])
+            cursor = int(state["control_cursor"])
+            if len(order) != 1024 or len(set(order)) != 1024 or not 0 <= cursor <= len(order):
+                raise ValueError("invalid SFT v3 control replay state")
+            self._aux_rng.setstate(state["aux_rng_state"])
+            self._control_cursor = cursor
+            self._control_order = order
+            return
+        # Older checkpoints saved only the ordinary JSONL sampler.
         derived_seed = int(self.rng.getstate()[1][0]) ^ (self.seed + 7919)
         self._aux_rng = random.Random(derived_seed)
         self._control_cursor = 0
@@ -788,7 +827,7 @@ class SFTv3ReplayStream:
 
         for _ in range(4):
             if self._control_cursor >= len(self._control_order):
-                base = self._control_order[0] + len(self._control_order)
+                base = max(self._control_order) + 1
                 self._control_order = list(range(base, base + 1024))
                 self._aux_rng.shuffle(self._control_order)
                 self._control_cursor = 0
@@ -988,7 +1027,4 @@ def build_eos_isolated_pt_batch(
     if not lengths:
         lengths = [seq_len]
     packed = build_packed_metadata(lengths, dev)
-    pred_mask = inp_1d != int(eos_id)
-    if not bool(pred_mask.any().item()):
-        pred_mask = torch.ones(seq_len, device=dev, dtype=torch.bool)
-    return packed, pred_mask
+    return packed, inp_1d != int(eos_id)

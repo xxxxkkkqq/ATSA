@@ -544,7 +544,7 @@ def train_phase3(args: argparse.Namespace) -> int:
             "(pass --thinker-checkpoint or resume from a Phase 3 checkpoint with recorded contract)"
         )
 
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
     import torch
     from src.omni_checkpoint import load_omni_checkpoint, save_omni_checkpoint
     from src.omni_data import OmniShardDataset

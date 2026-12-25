@@ -252,6 +252,12 @@ class SubstepSwiGLUBlockMoE(nn.Module):
             out = out_k.sum(dim=1)
             return out.reshape(orig_shape)
 
+        def combine_experts(outputs: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+            # Restore top-k slot order before reducing. Atomic BF16 index_add on
+            # repeated token indices can change logits and even Adaptive-K decisions.
+            by_slot = torch.empty_like(outputs).index_copy_(0, order, outputs)
+            return by_slot.reshape(m, self.top_k, self.hidden_dim).sum(dim=1)
+
         if (
             not self.training
             and not torch.is_grad_enabled()
@@ -269,9 +275,7 @@ class SubstepSwiGLUBlockMoE(nn.Module):
             )
             act = triton_swiglu_weighted(gu, w_perm)
             out_perm = triton_grouped_mm_decode(act, self.down_proj, starts, ends)
-            out_buf = torch.zeros((m, self.hidden_dim), device=x.device, dtype=x.dtype)
-            out_buf.index_add_(0, token_idx, out_perm)
-            return out_buf.reshape(orig_shape)
+            return combine_experts(out_perm, order).reshape(orig_shape)
 
         sort_keys = flat_idx.to(torch.uint8) if self.num_experts <= 256 else flat_idx
         order = torch.argsort(sort_keys, stable=False)
@@ -290,9 +294,7 @@ class SubstepSwiGLUBlockMoE(nn.Module):
             gu = _grouped_mm_safe(x_perm, gu_w, offs)
             act = triton_swiglu_weighted(gu, w_in)
             out_perm = _grouped_mm_safe(act, dn_w, offs)
-            out_buf = torch.zeros((m, self.hidden_dim), device=x_in.device, dtype=x_in.dtype)
-            out_buf.index_add_(0, token_idx, out_perm)
-            return out_buf
+            return combine_experts(out_perm, order)
 
         if self.training and torch.is_grad_enabled() and m > 4096 and not outer_checkpointed:
             out = _ckpt(_grouped_ffn, x, w_perm, self.gate_up_proj, self.down_proj, use_reentrant=False)

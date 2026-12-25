@@ -16,7 +16,7 @@ import sys
 import time
 from typing import Any
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import numpy as np
@@ -24,7 +24,7 @@ from safetensors.torch import load_file, save_file
 import torch
 from torchao.optim import AdamW8bit
 
-from src.core.ce_loss import build_sweep2_schedule, sharded_tied_ce_loss
+from src.core.ce_loss import build_sweep2_schedule, sharded_tied_ce_loss, token_weighted_micro_scales
 from src.cpt_streams import (
     AnchorPaperStream,
     BucketedDocumentStream,
@@ -78,6 +78,16 @@ def _load_cpt_language_state(
     return list(missing), list(unexpected), int(promoted_fp32)
 
 
+def _prepare_pt_chunk(arr: np.ndarray, eos_id: int, dev: torch.device):
+    """Identify valid next-token pairs on the host, before transferring to the GPU."""
+    if not np.any(arr[:-1] != eos_id):
+        return None
+    tokens = torch.as_tensor(arr, dtype=torch.long)
+    packed, mask = build_eos_isolated_pt_batch(tokens[:-1], eos_id, dev)
+    schedule = build_sweep2_schedule(packed, mask.to(dev), target_mask_cpu=mask.numpy())
+    return tokens[:-1].to(dev), packed, schedule, tokens[1:][mask].to(dev)
+
+
 @torch.no_grad()
 def evaluate_val_multi_k(
     engine: OmniLanguageEngine,
@@ -90,30 +100,39 @@ def evaluate_val_multi_k(
     """Evaluate fixed 8K validation chunks on the exact unchunked path for apples-to-apples comparison."""
     prev_long = engine.long_context_chunking
     prev_grp = engine.source_checkpoint_group
-    engine.configure_long_context_chunking(False, source_checkpoint_group=prev_grp)
-    engine.eval()
+    prev_loops = engine.sweep2_num_loops
+    prev_eps = engine.sweep2_early_stop_eps
+    was_training = engine.training
+    batches = []
+    for arr in fixed_val_chunks:
+        batch = _prepare_pt_chunk(arr, eos_id, dev)
+        if batch is not None:
+            batches.append(batch)
+    total_targets = sum(tgt.numel() for _, _, _, tgt in batches)
+    if not total_targets:
+        raise ValueError("CPT validation has no within-document targets")
     results: dict[str, float] = {}
     try:
+        engine.configure_long_context_chunking(False, source_checkpoint_group=prev_grp)
+        engine.eval()
         for k in ks:
             engine.sweep2_num_loops = k
             engine.sweep2_early_stop_eps = 0.0
-            losses = []
-            for arr in fixed_val_chunks:
-                inp = torch.from_numpy(arr[:-1]).to(dev, dtype=torch.long)
-                tgt = torch.from_numpy(arr[1:]).to(dev, dtype=torch.long)
-                packed, pred_mask = build_eos_isolated_pt_batch(inp, eos_id, dev)
-                schedule = build_sweep2_schedule(packed, pred_mask)
+            total_nll = 0.0
+            for inp, packed, schedule, tgt in batches:
                 h = engine.forward_packed(packed, schedule, input_ids=inp)
                 loss, _ = sharded_tied_ce_loss(
-                    h[schedule.loss_subindices], tgt[pred_mask], engine.core.embed_tokens.weight
+                    h[schedule.loss_subindices], tgt, engine.core.embed_tokens.weight
                 )
-                losses.append(float(loss.item()))
-            mean_loss = sum(losses) / max(len(losses), 1)
+                total_nll += float(loss.item()) * tgt.numel()
+            mean_loss = total_nll / total_targets
             results[f"val_loss_k{k}"] = round(mean_loss, 5)
             results[f"val_ppl_k{k}"] = round(math.exp(min(mean_loss, 20.0)), 3)
     finally:
+        engine.sweep2_num_loops = prev_loops
+        engine.sweep2_early_stop_eps = prev_eps
         engine.configure_long_context_chunking(prev_long, source_checkpoint_group=prev_grp)
-        engine.train()
+        engine.train(was_training)
     return results
 
 
@@ -222,17 +241,7 @@ def main() -> None:
     if args.resume_checkpoint is not None and args.weights_only_resume:
         parser.error("--resume-checkpoint is exact resume; omit it for an explicit weights-only reset")
 
-    torch.set_float32_matmul_precision("high")
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    if os.environ.get("ATSA_EXTENDED_TRITON") is None:
-        os.environ["ATSA_EXTENDED_TRITON"] = "1"
-    if os.environ.get("ATSA_EXTENDED_TRITON") == "1":
-        import src.core.blocks as _core_blocks
-        import src.omni_core as _omni_core
-
-        _core_blocks.USE_EXTENDED_TRITON_KERNELS = True
-        _omni_core.USE_EXTENDED_TRITON_KERNELS = True
+    runtime.configure_torch(torch, tf32=True)
     dev = torch.device("cuda:0")
     seed = int(args.seed)
     rng = random.Random(seed)
@@ -398,7 +407,7 @@ def main() -> None:
         args.start_step if args.stream_offset_steps < 0 else args.stream_offset_steps
     )
     skip_chunks = int(offset_steps * args.grad_accum * p_main) if offset_steps > 0 else 0
-    skip_tokens = skip_chunks * (args.seq_len + 1)
+    skip_tokens = skip_chunks * args.seq_len
 
     stream_states: dict[str, Any] | None = None
     if resume_blob is not None:
@@ -518,43 +527,42 @@ def main() -> None:
 
         optimizer.zero_grad(set_to_none=True)
         loss_accum = 0.0
-        k_step = 2
         step_tokens = 0
+        micros = []
 
         for _ in range(step_grad_accum):
             k_step = k_cycle[k_cursor % len(k_cycle)]
             k_cursor += 1
-            engine.sweep2_num_loops = k_step
             u = rng.random()
             if replay_stream is not None and u < p_old_sft:
-                inp_b, packed_b, schedule_b, tgt_b = replay_stream.next_batch(dev, seq_len=step_seq_len)
+                batch = replay_stream.next_batch(dev, seq_len=step_seq_len)
                 replay_micros += 1
             elif sft_v3_stream is not None and u < (p_old_sft + p_sft_v3):
-                inp_b, packed_b, schedule_b, tgt_b = sft_v3_stream.next_batch(dev, seq_len=step_seq_len)
+                batch = sft_v3_stream.next_batch(dev, seq_len=step_seq_len)
                 sft_v3_micros += 1
             elif old_pt_stream is not None and u < (p_old_sft + p_sft_v3 + p_old_pt):
                 arr = old_pt_stream.next_chunk(seq_len=step_seq_len)
-                t_gpu = torch.from_numpy(arr).pin_memory().to(dev, dtype=torch.long, non_blocking=True)
-                inp_b, tgt_all = t_gpu[:-1], t_gpu[1:]
-                packed_b, pred_mask_b = build_eos_isolated_pt_batch(inp_b, args.eos_id, dev)
-                schedule_b = build_sweep2_schedule(packed_b, pred_mask_b)
-                tgt_b = tgt_all[pred_mask_b]
+                batch = _prepare_pt_chunk(arr, args.eos_id, dev)
                 old_pt_micros += 1
             elif anchor_stream is not None and u < (p_old_sft + p_sft_v3 + p_old_pt + p_anchor):
-                inp_b, packed_b, schedule_b, tgt_b = anchor_stream.next_batch(dev, seq_len=step_seq_len)
+                batch = anchor_stream.next_batch(dev, seq_len=step_seq_len)
                 anchor_micros += 1
             elif bucket_stream is not None:
-                inp_b, packed_b, schedule_b, tgt_b = bucket_stream.next_batch(dev, seq_len=step_seq_len)
+                batch = bucket_stream.next_batch(dev, seq_len=step_seq_len)
             else:
                 assert legacy_stream is not None
                 arr = legacy_stream.next_chunk(seq_len=step_seq_len)
-                t_gpu = torch.from_numpy(arr).pin_memory().to(dev, dtype=torch.long, non_blocking=True)
-                inp_b, tgt_all = t_gpu[:-1], t_gpu[1:]
-                packed_b, pred_mask_b = build_eos_isolated_pt_batch(inp_b, args.eos_id, dev)
-                schedule_b = build_sweep2_schedule(packed_b, pred_mask_b)
-                tgt_b = tgt_all[pred_mask_b]
+                batch = _prepare_pt_chunk(arr, args.eos_id, dev)
 
             total_micros += 1
+            if batch is not None:
+                micros.append((*batch, k_step))
+
+        if not micros:
+            raise ValueError(f"CPT step {step} has no within-document targets")
+        micro_scales = token_weighted_micro_scales([tgt.numel() for _, _, _, tgt, _ in micros])
+        for (inp_b, packed_b, schedule_b, tgt_b, k_step), micro_scale in zip(micros, micro_scales, strict=True):
+            engine.sweep2_num_loops = k_step
             step_tokens += int(inp_b.numel())
             h = engine.forward_packed(packed_b, schedule_b, input_ids=inp_b)
             sup_h = h if schedule_b.loss_subindices.numel() == h.shape[0] else h[schedule_b.loss_subindices]
@@ -566,8 +574,8 @@ def main() -> None:
                 compute_accuracy=False,
                 validate_targets=False,
             )
-            if step_grad_accum != 1:
-                loss = loss / float(step_grad_accum)
+            if micro_scale != 1.0:
+                loss = loss * micro_scale
             del sup_h
             loss.backward()
             loss_accum += float(loss.item())
@@ -624,7 +632,7 @@ def main() -> None:
         if step % args.eval_every == 0:
             gc.collect()
             torch.cuda.empty_cache()
-            val_metrics = evaluate_val_multi_k(engine, fixed_val_chunks, dev)
+            val_metrics = evaluate_val_multi_k(engine, fixed_val_chunks, dev, eos_id=args.eos_id)
             print(f"[eval step={step}] {json.dumps(val_metrics)}", flush=True)
 
         if step % args.save_every == 0 or step == args.max_steps:

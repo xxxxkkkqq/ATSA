@@ -18,7 +18,7 @@ import sys
 import time
 from typing import Any, Sequence
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import numpy as np
@@ -28,7 +28,7 @@ from torchao.optim import AdamW8bit
 
 from src import runtime_config as runtime
 from src.core.blocks import build_packed_metadata
-from src.core.ce_loss import build_sweep2_schedule, sharded_tied_ce_loss
+from src.core.ce_loss import build_sweep2_schedule, sharded_tied_ce_loss, token_weighted_micro_scales
 from src.cpt_streams import (
     AnchorPaperStream,
     BucketedDocumentStream,
@@ -98,11 +98,6 @@ MAX_VALIDATION_SEQ_LEN = 262144
 def validation_chunk_group(seq_len: int) -> int:
     """Match validation's source checkpoint granularity to the training stage."""
     return 9 if int(seq_len) >= 65536 else 6
-
-
-def token_weighted_micro_scales(target_counts: Sequence[int]) -> list[float]:
-    total = sum(max(0, int(n)) for n in target_counts)
-    return [max(0, int(n)) / total if total else 0.0 for n in target_counts]
 
 
 def schedule_microbatch_loops(
@@ -795,7 +790,8 @@ def evaluate_sft_val_multi_k(
     prev_long = engine.long_context_chunking
     prev_grp = engine.source_checkpoint_group
     prev_early_stop_eps = engine.sweep2_early_stop_eps
-    engine.eval()
+    prev_loops = engine.sweep2_num_loops
+    was_training = engine.training
     results: dict[str, float] = {}
     k1_hard_idx: torch.Tensor | None = None
     eval_modes: list[tuple[str, int, float]] = [
@@ -813,10 +809,10 @@ def evaluate_sft_val_multi_k(
             results[f"mean_executed_loops_{tag}"] = 0.0
             results[f"max_executed_loops_{tag}"] = 0
         results["val_supervised_tokens"] = 0
-        engine.train()
         return results
 
     try:
+        engine.eval()
         all_nll: torch.Tensor | None = None
         engine.configure_long_context_chunking(
             True, source_checkpoint_group=validation_chunk_group(seq_len)
@@ -919,8 +915,9 @@ def evaluate_sft_val_multi_k(
         results["val_supervised_tokens"] = int(all_nll.numel()) if all_nll is not None and val_batches else 0
     finally:
         engine.sweep2_early_stop_eps = prev_early_stop_eps
+        engine.sweep2_num_loops = prev_loops
         engine.configure_long_context_chunking(prev_long, source_checkpoint_group=prev_grp)
-        engine.train()
+        engine.train(was_training)
     return results
 
 
@@ -1163,17 +1160,7 @@ def main() -> None:
     if not args.sft_bin_dir.is_dir():
         parser.error(f"SFT binary pack directory is missing: {args.sft_bin_dir}")
 
-    torch.set_float32_matmul_precision("high")
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    if os.environ.get("ATSA_EXTENDED_TRITON") is None:
-        os.environ["ATSA_EXTENDED_TRITON"] = "1"
-    if os.environ.get("ATSA_EXTENDED_TRITON") == "1":
-        import src.core.blocks as _core_blocks
-        import src.omni_core as _omni_core
-
-        _core_blocks.USE_EXTENDED_TRITON_KERNELS = True
-        _omni_core.USE_EXTENDED_TRITON_KERNELS = True
+    runtime.configure_torch(torch, tf32=True)
     dev = torch.device("cuda:0")
     rng = random.Random(args.seed + args.start_step)
     torch.manual_seed(args.seed + args.start_step)

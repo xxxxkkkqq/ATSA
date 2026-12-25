@@ -654,6 +654,8 @@ class SweepDecodeCache:
                     converged = converged | (rel_per_item < early_stop_eps)
                     if not capturing and bool(converged.all()):
                         break
+        # Graph replays update this device tensor without a per-token host synchronization.
+        self.step_token_loops = token_loop_counts
         if not capturing:
             engine.last_sweep2_loop_deltas = (
                 [float(x) for x in torch.stack(delta_tensors).tolist()] if delta_tensors else []

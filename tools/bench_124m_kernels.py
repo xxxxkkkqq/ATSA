@@ -258,8 +258,7 @@ def main() -> int:
     args = parser.parse_args()
 
     device = torch.device(args.device)
-    torch.set_float32_matmul_precision("high")
-    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cuda.matmul.fp32_precision = "tf32"
     verify_cuda_kernel_parity(device)
     for arch in ("transformer", "hybrid", "atsa"):
         benchmark_arch(

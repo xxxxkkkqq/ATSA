@@ -33,14 +33,18 @@ import torch.nn.functional as F
 from src import runtime_config as runtime
 from src.core.blocks import VOCAB, _use_extended_triton
 from src.omni_core import DEFAULT_ADAPTIVE_STOP_EPS, OmniLanguageEngine
+from src.omni_decode import capture_cached_step
 from src.omni_optimizer import bind_adamw8bit
 from src.omni_source_decode import SourceDecodeCache
 from src.omni_sweep_decode import SweepDecodeCache
 from src.omni_triton_kernels import triton_ce_logprobs
+from src.agentic_rl import HarnessSpec, parse_harness_action
 from src.rl_v3.envs import (
     EpisodeEnvSession,
     SharedRLToolResources,
     build_track_prompt_ids,
+    is_chatml_tool_close,
+    truncate_tool_output,
 )
 from src.rl_v3.objectives import score_rl_v3_episode
 
@@ -577,12 +581,15 @@ def _decode_batched_turn(
     ep_budgets: list[int],
     stop_ids: frozenset[int],
     per_slot_stop_ids: list[frozenset[int]] | None = None,
+    per_slot_stop_checkers: list[tuple[str, Any] | None] | None = None,
+    tok: Any | None = None,
     temperature: float,
     top_p: float,
     capture_snapshots: bool,
     top_k: int | None = 128,
     compute_logprobs: bool = True,
     compact_interval: int = 16,
+    use_cuda_graph: bool = True,
     telemetry_out: dict[str, Any] | None = None,
 ) -> tuple[list[list[int]], list[list[float]], list[list[float]], list[_EpisodeCacheSnapshot | None], float]:
     """Decode a turn into token IDs, log p, log q, continuation snapshots and mean loop count."""
@@ -592,6 +599,8 @@ def _decode_batched_turn(
             telemetry_out["entropies"] = []
             telemetry_out["truncated"] = []
         return [], [], [], [], float(getattr(cache.engine, "sweep2_num_loops", 1))
+    if per_slot_stop_checkers is not None and len(per_slot_stop_checkers) != bsz:
+        raise ValueError("per_slot_stop_checkers must have length equal to batch size")
     wave_budget = max(ep_budgets)
     if wave_budget < 1:
         if telemetry_out is not None:
@@ -599,104 +608,53 @@ def _decode_batched_turn(
             telemetry_out["truncated"] = [False] * bsz
         return [[] for _ in range(bsz)], [[] for _ in range(bsz)], [[] for _ in range(bsz)], [None] * bsz, 1.0
 
-    dev = cache.device
-    slot_stop_mask: torch.Tensor | None = None
-    all_stops = set(stop_ids)
-    if per_slot_stop_ids is not None:
-        if len(per_slot_stop_ids) != bsz:
-            raise ValueError("per_slot_stop_ids must have length equal to batch size")
-        for s_set in per_slot_stop_ids:
-            all_stops.update(s_set)
-    stop_t = (
-        torch.tensor(sorted(all_stops), dtype=torch.long, device=dev)
-        if all_stops
-        else torch.empty((0,), dtype=torch.long, device=dev)
-    )
-    if per_slot_stop_ids is not None and stop_t.numel() > 0:
-        stop_list = sorted(all_stops)
-        slot_stop_mask = torch.tensor(
-            [[tok_id in s_set for tok_id in stop_list] for s_set in per_slot_stop_ids],
-            dtype=torch.bool,
-            device=dev,
-        )
-
-    def _is_stop_token(toks: torch.Tensor, slot_mask: torch.Tensor | None) -> torch.Tensor:
-        if stop_t.numel() == 0:
-            return torch.zeros_like(toks, dtype=torch.bool)
-        if slot_mask is None:
-            return torch.isin(toks, stop_t)
-        return ((toks.unsqueeze(-1) == stop_t.unsqueeze(0)) & slot_mask).any(dim=-1)
-
-    budgets_t = torch.tensor(ep_budgets, dtype=torch.long, device=dev)
-    tok_buf = torch.zeros((bsz, wave_budget), dtype=torch.long, device=dev)
-    lp_buf = torch.zeros((bsz, wave_budget), dtype=torch.float32, device=dev)
-    ent_sum = torch.zeros((bsz,), dtype=torch.float32, device=dev)
-    hit_eos_any = torch.zeros((bsz,), dtype=torch.bool, device=dev)
-    gen_lens = torch.ones((bsz,), dtype=torch.long, device=dev)
+    if per_slot_stop_ids is not None and len(per_slot_stop_ids) != bsz:
+        raise ValueError("per_slot_stop_ids must have length equal to batch size")
+    stops = per_slot_stop_ids if per_slot_stop_ids is not None else [stop_ids] * bsz
+    checkers = per_slot_stop_checkers if tok is not None and per_slot_stop_checkers else [None] * bsz
+    pieces: dict[int, str] = {}
+    ids: list[list[int]] = [[] for _ in range(bsz)]
+    policy_lps: list[list[float]] = [[] for _ in range(bsz)]
+    sampling_lps: list[list[float]] = [[] for _ in range(bsz)]
+    entropies = [0.0] * bsz
+    loop_sums = [0.0] * bsz
+    done = [False] * bsz
+    truncated = [False] * bsz
     snapshots: list[_EpisodeCacheSnapshot | None] = [None] * bsz
+    active = list(range(bsz))
+    graph = None
+    sampled: torch.Tensor | None = None
+    logits = init_logits
+    max_k = int(getattr(cache.engine, "sweep2_num_loops", 1))
+    initial_k = float(getattr(cache.engine, "last_sweep2_mean_token_loops", 0.0) or max_k)
+    for step_idx in range(wave_budget):
+        if sampled is not None:
+            if compact_interval > 0 and step_idx % compact_interval == 0:
+                keep = [local for local, orig in enumerate(active) if not done[orig]]
+                if len(keep) <= len(active) // 2:
+                    graph = None  # select replaces the captured cache buffers.
+                    indices = torch.tensor(keep, dtype=torch.long, device=cache.device)
+                    cache.select(indices)
+                    sampled = sampled.index_select(0, indices)
+                    active = [active[local] for local in keep]
 
-    loop_sum = float(getattr(cache.engine, "last_sweep2_mean_token_loops", 0.0) or getattr(cache.engine, "sweep2_num_loops", 1))
-    loop_steps = 1
+            remaining = wave_budget - step_idx
+            if (
+                graph is None and use_cuda_graph and cache.device.type == "cuda"
+                and remaining >= 64 and cache.sweeps._maximum_length + remaining <= cache.sweeps.capacity
+            ):
+                # Only the model is captured. Sampling keeps the full configured support and exact log p/q.
+                graph_input = sampled.clone()
+                graph, graph_logits = capture_cached_step(cache, graph_input)
+            if graph is None:
+                logits = cache.step(sampled)
+            else:
+                graph_input.copy_(sampled)
+                graph.replay()
+                cache.sweeps._maximum_length += 1
+                logits = graph_logits
 
-    nxt_tok, nxt_lp, nxt_ent, nxt_sampling_lp = sample_tokens_with_logprobs(
-        init_logits,
-        temperature=temperature,
-        top_p=top_p,
-        top_k=top_k,
-        compute_logprobs=compute_logprobs,
-        return_entropy=True,
-        return_sampling_logprobs=True,
-    )
-    tok_buf[:, 0] = nxt_tok
-    lp_buf[:, 0] = nxt_lp
-    # Sampling settings stay fixed within a turn. On-policy draws share the log p buffer.
-    sampling_buf = None
-    if nxt_sampling_lp is not nxt_lp:
-        sampling_buf = torch.zeros_like(lp_buf)
-        sampling_buf[:, 0] = nxt_sampling_lp
-    ent_sum.add_(nxt_ent)
-    step0_stop = _is_stop_token(nxt_tok, slot_stop_mask)
-    hit_eos_any |= step0_stop
-    done_active = step0_stop | (budgets_t <= 1)
-
-    if bool(done_active.any().item()):
-        if capture_snapshots:
-            for slot in torch.nonzero(done_active, as_tuple=False).flatten().tolist():
-                s_i = int(slot)
-                snapshots[s_i] = cache.snapshot_slot(s_i)
-        if wave_budget == 1 or bool(done_active.all().item()):
-            wave_budget = 1
-
-    active_orig = torch.arange(bsz, dtype=torch.long, device=dev)
-    budgets_active = budgets_t.clone()
-    active_stop_mask = slot_stop_mask
-    cur_tok = nxt_tok
-
-    for step_idx in range(1, wave_budget):
-        if compact_interval > 0 and (step_idx % compact_interval == 0):
-            alive_mask = ~done_active
-            n_alive = int(alive_mask.sum().item())
-            if n_alive == 0:
-                break
-            if n_alive <= int(active_orig.numel()) // 2:
-                keep_local = torch.nonzero(alive_mask, as_tuple=False).squeeze(-1)
-                cache.select(keep_local)
-                active_orig = active_orig.index_select(0, keep_local)
-                budgets_active = budgets_active.index_select(0, keep_local)
-                if active_stop_mask is not None:
-                    active_stop_mask = active_stop_mask.index_select(0, keep_local)
-                cur_tok = cur_tok.index_select(0, keep_local)
-                done_active = torch.zeros((n_alive,), dtype=torch.bool, device=dev)
-
-        logits = cache.step(cur_tok)
-        step_loops = float(
-            getattr(cache.engine, "last_sweep2_mean_token_loops", 0.0)
-            or getattr(cache.engine, "sweep2_num_loops", 1)
-        )
-        loop_sum += step_loops
-        loop_steps += 1
-
-        sampled, sampled_lp, sampled_ent, sampling_lp = sample_tokens_with_logprobs(
+        sampled, policy_lp, entropy, sampling_lp = sample_tokens_with_logprobs(
             logits,
             temperature=temperature,
             top_p=top_p,
@@ -705,58 +663,47 @@ def _decode_batched_turn(
             return_entropy=True,
             return_sampling_logprobs=True,
         )
-        still_alive = ~done_active
-        cur_tok = torch.where(still_alive, sampled, cur_tok)
-        tok_buf[active_orig, step_idx] = torch.where(still_alive, sampled, 0)
-        lp_buf[active_orig, step_idx] = torch.where(still_alive, sampled_lp, 0.0)
-        if sampling_buf is not None:
-            sampling_buf[active_orig, step_idx] = sampling_lp
-        ent_sum[active_orig] += torch.where(still_alive, sampled_ent, 0.0)
-        gen_lens[active_orig] += still_alive.to(torch.long)
+        # The host needs stop decisions immediately for continuation snapshots. Transfer
+        # all slots once. All native token IDs fit exactly in a float32 mantissa.
+        columns = [sampled, policy_lp, entropy, sampling_lp]
+        counts = getattr(getattr(cache, "sweeps", None), "step_token_loops", None) if step_idx else None
+        if counts is not None:
+            columns.append(counts)
+        rows = torch.stack(columns, dim=1).tolist()
+        for local, orig in enumerate(active):
+            if done[orig]:
+                continue
+            row = rows[local]
+            token = int(row[0])
+            ids[orig].append(token)
+            policy_lps[orig].append(row[1])
+            entropies[orig] += row[2]
+            sampling_lps[orig].append(row[3])
+            loop_sums[orig] += row[4] if counts is not None else (max_k if step_idx else initial_k)
+            hit_stop = token in stops[orig]
+            if hit_stop and token not in stop_ids and tok is not None:
+                hit_stop = is_chatml_tool_close(tok.decode(ids[orig], skip_special_tokens=True))
+            checker = checkers[orig]
+            if not hit_stop and checker is not None:
+                trigger, check_fn = checker
+                if token not in pieces:
+                    pieces[token] = tok.decode([token], skip_special_tokens=True)
+                if not trigger or trigger in pieces[token]:
+                    hit_stop = check_fn(ids[orig])
+            if hit_stop or len(ids[orig]) >= ep_budgets[orig]:
+                done[orig] = True
+                truncated[orig] = not hit_stop
+                if capture_snapshots:
+                    snapshots[orig] = cache.snapshot_slot(local)
+        if all(done):
+            break
 
-        hit_stop = _is_stop_token(sampled, active_stop_mask)
-        hit_eos_any[active_orig] |= still_alive & hit_stop
-        step_stop = hit_stop | ((step_idx + 1) >= budgets_active)
-        if capture_snapshots:
-            newly_done = still_alive & step_stop
-            if bool(newly_done.any().item()):
-                done_active = done_active | step_stop
-                for local_slot in torch.nonzero(newly_done, as_tuple=False).flatten().tolist():
-                    l_i = int(local_slot)
-                    orig_i = int(active_orig[l_i].item())
-                    snapshots[orig_i] = cache.snapshot_slot(l_i)
-                if bool(done_active.all().item()):
-                    break
-        else:
-            done_active = done_active | step_stop
-            if compact_interval <= 0 or (step_idx % compact_interval == 0):
-                if bool(done_active.all().item()):
-                    break
-
-    max_taken = int(gen_lens.max().item())
-    tok_cpu = tok_buf[:, :max_taken].tolist()
-    lp_cpu = lp_buf[:, :max_taken].tolist()
-    lens_cpu = gen_lens.tolist()
-    policy_lps = [row[:length] for row, length in zip(lp_cpu, lens_cpu)]
-    sampling_lps = policy_lps
-    if sampling_buf is not None:
-        sampling_cpu = sampling_buf[:, :max_taken].tolist()
-        sampling_lps = [row[:length] for row, length in zip(sampling_cpu, lens_cpu)]
     if telemetry_out is not None:
-        mean_ents = (ent_sum / gen_lens.float().clamp_min(1.0)).tolist()
-        eos_cpu = hit_eos_any.tolist()
-        telemetry_out["entropies"] = [float(x) for x in mean_ents]
-        telemetry_out["truncated"] = [
-            (not bool(e)) and (int(ln) >= int(b))
-            for e, ln, b in zip(eos_cpu, lens_cpu, ep_budgets)
-        ]
-    return (
-        [tok_cpu[i][: lens_cpu[i]] for i in range(bsz)],
-        policy_lps,
-        sampling_lps,
-        snapshots,
-        loop_sum / float(max(1, loop_steps)),
-    )
+        telemetry_out["entropies"] = [total / len(seq) for total, seq in zip(entropies, ids, strict=True)]
+        telemetry_out["truncated"] = truncated
+        telemetry_out["loop_sums"] = loop_sums
+    mean_loops = sum(loop_sums) / sum(map(len, ids))
+    return ids, policy_lps, sampling_lps, snapshots, mean_loops
 
 
 def max_prompt_tokens(max_episode_tokens: int, max_turn_tokens: int) -> int:
@@ -764,6 +711,32 @@ def max_prompt_tokens(max_episode_tokens: int, max_turn_tokens: int) -> int:
     if max_turn_tokens < 1 or max_episode_tokens <= max_turn_tokens:
         raise ValueError("require max_episode_tokens > max_turn_tokens >= 1")
     return max_episode_tokens - max_turn_tokens
+
+
+def _build_ood_turn_stop_checker(
+    tok: Any,
+    harness: HarnessSpec | None,
+) -> tuple[str, Any] | None:
+    """Stop on a complete action in the active protocol, including on the last turn."""
+    if harness is None:
+        return None
+    if harness.protocol == "json_function":
+        trig = "}"
+    elif harness.protocol == "fenced_directive":
+        trig = "`"
+    elif harness.protocol == "xml_tag":
+        trig = ">"
+    else:
+        return None
+
+    def _check(token_ids: list[int]) -> bool:
+        txt = tok.decode(token_ids, skip_special_tokens=True).strip()
+        if not txt:
+            return False
+        act = parse_harness_action(txt, harness)
+        return act.kind != "invalid" or bool(act.raw_tool_name)
+
+    return trig, _check
 
 
 def rollout_multiplexed_wave(
@@ -826,9 +799,7 @@ def rollout_multiplexed_wave(
     sampling_lps: list[list[float]] = [[] for _ in range(total_eps)]
     turn_tok_counts: list[list[int]] = [[] for _ in range(total_eps)]
     ep_loop_sums: list[float] = [0.0 for _ in range(total_eps)]
-    ep_loop_turns: list[int] = [0 for _ in range(total_eps)]
     ep_ent_sums: list[float] = [0.0 for _ in range(total_eps)]
-    ep_ent_toks: list[int] = [0 for _ in range(total_eps)]
 
     prev_ckpt = bool(getattr(engine, "gradient_checkpointing", True))
     engine.gradient_checkpointing = False
@@ -849,7 +820,9 @@ def rollout_multiplexed_wave(
                 im_end_tok_id = None
         tool_stop_ids = eos_ids | ({tool_end_id} if tool_end_id is not None else set())
 
-        cache_extra = max_episode_tokens - min(len(prompt) for prompt in prompts)
+        # Prefill adds the longest prompt to this reservation. A completed row can
+        # keep stepping until the other rows finish the current batched turn.
+        cache_extra = max_episode_tokens + max_turn_tokens - max(map(len, prompts))
         cache = EngineDecodeCache(
             engine,
             max_new_tokens=cache_extra,
@@ -870,9 +843,19 @@ def rollout_multiplexed_wave(
                 for i in live_indices
             ]
             slot_stops = None
-            if tool_end_id is not None and not is_final_turn:
+            if tool_end_id is not None:
+                # An OOD payload can contain a literal closing tag inside code or JSON.
                 slot_stops = [
-                    eos_ids if bool(sessions[i].task.get("direct_answer")) else tool_stop_ids
+                    eos_ids if sessions[i].task.get("direct_answer") or sessions[i].track == "agentic_ood_harness"
+                    else tool_stop_ids
+                    for i in live_indices
+                ]
+            slot_checkers: list[tuple[str, Any] | None] | None = None
+            if any(sessions[i].track == "agentic_ood_harness" for i in live_indices):
+                slot_checkers = [
+                    _build_ood_turn_stop_checker(tok, sessions[i].harness)
+                    if sessions[i].track == "agentic_ood_harness"
+                    else None
                     for i in live_indices
                 ]
             turn_tel: dict[str, Any] = {}
@@ -882,6 +865,8 @@ def rollout_multiplexed_wave(
                 ep_budgets=ep_budgets,
                 stop_ids=eos_ids,
                 per_slot_stop_ids=slot_stops,
+                per_slot_stop_checkers=slot_checkers,
+                tok=tok,
                 temperature=temperature,
                 top_p=top_p,
                 capture_snapshots=not is_final_turn,
@@ -891,6 +876,7 @@ def rollout_multiplexed_wave(
             )
             turn_ents = list(turn_tel.get("entropies") or [])
             turn_truncs = list(turn_tel.get("truncated") or [])
+            turn_loops = turn_tel.get("loop_sums")
 
             futures: list[tuple[int, int, Future[Any]]] = []
             for local_i, ep_i in enumerate(live_indices):
@@ -901,18 +887,22 @@ def rollout_multiplexed_wave(
                 behavior_lps[ep_i].extend(g_lps)
                 sampling_lps[ep_i].extend(gen_sampling_lps[local_i])
                 turn_tok_counts[ep_i].append(len(g_ids))
-                ep_loop_sums[ep_i] += turn_mean_loops
-                ep_loop_turns[ep_i] += 1
+                ep_loop_sums[ep_i] += turn_loops[local_i] if turn_loops else turn_mean_loops * len(g_ids)
                 if local_i < len(turn_ents):
                     ep_ent_sums[ep_i] += float(turn_ents[local_i]) * float(len(g_ids))
-                    ep_ent_toks[ep_i] += len(g_ids)
                 turn_txt = tok.decode(g_ids, skip_special_tokens=True).strip()
+                can_retry_trunc = (
+                    (not is_final_turn)
+                    and (not bool(sessions[ep_i].task.get("direct_answer")))
+                    and (len(seqs[ep_i]) + 256 < int(max_episode_tokens))
+                )
                 fut = resources.executor.submit(
                     sessions[ep_i].step_turn,
                     turn_txt,
                     g_ids,
                     is_final_allowed_turn=is_final_turn,
                     truncated=turn_truncs[local_i],
+                    allow_truncation_retry=can_retry_trunc,
                 )
                 futures.append((local_i, ep_i, fut))
 
@@ -934,7 +924,7 @@ def rollout_multiplexed_wave(
                 snap = snaps[local_i]
                 if snap is None:
                     continue
-                obs_text = (outcome.observation_text or "").strip()[:3600]
+                obs_text = truncate_tool_output((outcome.observation_text or "").strip(), 3600)
                 last_gen_id = seqs[ep_i][-1] if seqs[ep_i] else -1
                 close_asst = "" if (im_end_tok_id is not None and last_gen_id == im_end_tok_id) else "<|im_end|>"
                 obs_block = f"{close_asst}\n<|im_start|>tool\n{obs_text}<|im_end|>\n<|im_start|>assistant\n"
@@ -975,6 +965,7 @@ def rollout_multiplexed_wave(
                     bool(sess.cot_leaked),
                     bool(sess.ended_on_tool_call),
                     bool(sess.truncated),
+                    bool(sess.had_repetition_collapse),
                 )
             if dedup_key is not None and dedup_key in dedup_key_to_fut:
                 score_futs.append(dedup_key_to_fut[dedup_key])
@@ -983,7 +974,7 @@ def rollout_multiplexed_wave(
                 score_rl_v3_episode,
                 tasks[t_idx],
                 sess,
-                mean_loops=(ep_loop_sums[i] / float(max(1, ep_loop_turns[i]))),
+                mean_loops=(ep_loop_sums[i] / float(max(1, len(behavior_lps[i])))),
                 max_loops=max_k,
                 partial_test_scale=partial_test_scale,
                 loop_efficiency_bonus=loop_efficiency_bonus,
@@ -997,8 +988,8 @@ def rollout_multiplexed_wave(
         grouped_out: list[list[dict[str, Any]]] = [[] for _ in range(n_tasks)]
         for i in range(total_eps):
             sess = sessions[i]
-            mean_k = ep_loop_sums[i] / float(max(1, ep_loop_turns[i]))
-            mean_ent = ep_ent_sums[i] / float(max(1, ep_ent_toks[i]))
+            mean_k = ep_loop_sums[i] / float(max(1, len(behavior_lps[i])))
+            mean_ent = ep_ent_sums[i] / float(max(1, len(behavior_lps[i])))
             rew_val = float(score_futs[i].result())
             if rew_val not in (0.0, 1.0):
                 raise RuntimeError(f"non-binary RL v3 episode reward emitted: {rew_val!r}")

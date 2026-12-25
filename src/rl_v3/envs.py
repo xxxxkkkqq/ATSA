@@ -857,6 +857,36 @@ def render_user_prompt_for_task(task: dict[str, Any]) -> str:
     return base_prompt
 
 
+def validate_rl_tokenizer(tok: Any, directory: Path) -> None:
+    """Catch config-only tokenizers that load but silently drop ordinary text."""
+    from src.core.blocks import VOCAB
+    from src.sft_loss_mask import IM_END, IM_START
+
+    hint = (
+        f"Invalid RL tokenizer in {directory}. Point --tokenizer-dir or ATSA_DONOR_DIR "
+        "to the complete donor tokenizer including tokenizer.json."
+    )
+    # The runtime drops special tokens before parsing tool calls. A multi-token
+    # opening tag is fine as long as the complete call survives decoding.
+    for sample in ("Solve 2+3 = ? 计算\n", '<tool_call>{"name":"run_tests"}</tool_call>'):
+        ids = tok.encode(sample, add_special_tokens=False)
+        if (
+            not ids or any(type(i) is not int or not 0 <= i < VOCAB for i in ids)
+            or tok.decode(ids, skip_special_tokens=True) != sample
+        ):
+            raise ValueError(f"{hint} Text or tool call failed to round-trip.")
+    if not getattr(tok, "eos_token", None) or tok.eos_token_id != tok.convert_tokens_to_ids(tok.eos_token):
+        raise ValueError(f"{hint} Missing or inconsistent EOS.")
+    for marker in (tok.eos_token, IM_START, IM_END, "</tool_call>"):
+        token_id = tok.convert_tokens_to_ids(marker)
+        if (
+            type(token_id) is not int or not 0 <= token_id < VOCAB
+            or tok.encode(marker, add_special_tokens=False) != [token_id]
+            or tok.decode([token_id], skip_special_tokens=False) != marker
+        ):
+            raise ValueError(f"{hint} Invalid marker {marker!r}.")
+
+
 def build_track_prompt_ids(tok: Any, task: dict[str, Any]) -> list[int]:
     """Render ChatML system + user prefix token IDs tailored to `task`'s RL v3 track."""
     system = "" if task.get("direct_answer") else f"<|im_start|>system\n{system_prompt_for_task(task)}<|im_end|>\n"

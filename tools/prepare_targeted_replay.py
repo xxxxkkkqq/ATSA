@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src import runtime_config as runtime
 from src.rl_v3.envs import (
     MATH_STEM_SYSTEM_PROMPT, parse_chatml_tool_call, render_user_prompt_for_task, system_prompt_for_task,
+    validate_rl_tokenizer,
 )
 from src.rl_v3.targeted_replay import REPLAY_LIMIT, REPLAY_SCHEMA, TargetedReplay
 from src.rlvr_verifiers import _exact_final_value, extract_all_boxed
@@ -562,6 +563,7 @@ def _extended_pools(args, tok, rng, stream):
 
 def prepare(args: argparse.Namespace, out: Path) -> dict:
     tok = AutoTokenizer.from_pretrained(str(args.tokenizer_dir), trust_remote_code=True, local_files_only=True)
+    validate_rl_tokenizer(tok, args.tokenizer_dir)
     rng = random.Random(args.seed)
     with (out / "tokens.bin").open("xb") as stream:
         build = _extended_pools if args.extend_dir else _base_pools

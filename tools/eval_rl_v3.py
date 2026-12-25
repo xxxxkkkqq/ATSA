@@ -23,7 +23,7 @@ import torch
 from transformers import AutoTokenizer
 
 from src import runtime_config as runtime
-from src.rl_v3.envs import SharedRLToolResources
+from src.rl_v3.envs import SharedRLToolResources, validate_rl_tokenizer
 from src.rl_v3.evaluation import FixedRLEvaluator
 from src.rlvr_verifiers import close_all_lean_lsp_workers
 
@@ -52,6 +52,7 @@ def main() -> None:
     tok = AutoTokenizer.from_pretrained(
         str(args.tokenizer_dir), local_files_only=True, trust_remote_code=True,
     )
+    validate_rl_tokenizer(tok, args.tokenizer_dir)
     evaluator = FixedRLEvaluator(
         data_dir=args.data_dir, out_dir=args.out_dir, tok=tok,
         per_track=args.per_track, knowledge_db=args.knowledge_db,

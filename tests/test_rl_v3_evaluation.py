@@ -16,7 +16,7 @@ import torch
 
 from src.omni_checkpoint import CHECKPOINT_SCHEMA
 from src.rl_v3 import evaluation, rollout
-from src.rl_v3.envs import EpisodeEnvSession, SharedRLToolResources, parse_chatml_tool_call
+from src.rl_v3.envs import EpisodeEnvSession, SharedRLToolResources, parse_chatml_tool_call, validate_rl_tokenizer
 from src.rl_v3.tasks import RL_V3_TRACKS
 from tests.test_rl_v3_curriculum import _release, _task
 
@@ -173,13 +173,46 @@ def test_fixed_subsets_are_deterministic_balanced_template_prefixes():
 
 
 class _PromptTokenizer:
+    eos_token = "<|endoftext|>"
     eos_token_id = 300
+    markers = {eos_token: 300, "<|im_end|>": 301, "<|im_start|>": 302, "</tool_call>": 304}
 
     def convert_tokens_to_ids(self, token):
-        return 301 if token == "<|im_end|>" else None
+        return self.markers.get(token)
 
     def encode(self, text, add_special_tokens=False):
+        if text in self.markers:
+            return [self.markers[text]]
         return list(text.encode())
+
+    def decode(self, ids, skip_special_tokens=False):
+        for marker, token_id in self.markers.items():
+            if ids == [token_id]:
+                return marker
+        return bytes(ids).decode()
+
+
+def test_rl_tokenizer_rejects_config_only_or_broken_stops(tmp_path):
+    tok = _PromptTokenizer()
+    validate_rl_tokenizer(tok, tmp_path)
+    tok.encode = lambda text, **kw: [tok.markers[text]] if text in tok.markers else []
+    with pytest.raises(ValueError, match="--tokenizer-dir.*ATSA_DONOR_DIR.*round-trip"):
+        validate_rl_tokenizer(tok, tmp_path)
+    tok = _PromptTokenizer()
+    decode = tok.decode
+    tok.decode = lambda ids, **kw: decode(ids, **kw).replace("</tool_call>", "")
+    with pytest.raises(ValueError, match="round-trip"):
+        validate_rl_tokenizer(tok, tmp_path)
+    for marker in _PromptTokenizer.markers:
+        tok = _PromptTokenizer()
+        tok.markers = dict(tok.markers)
+        del tok.markers[marker]
+        with pytest.raises(ValueError, match="--tokenizer-dir.*ATSA_DONOR_DIR"):
+            validate_rl_tokenizer(tok, tmp_path)
+    tok = _PromptTokenizer()
+    tok.eos_token_id = None
+    with pytest.raises(ValueError, match="EOS"):
+        validate_rl_tokenizer(tok, tmp_path)
 
 
 def _checkpoint(path: Path, step: int):

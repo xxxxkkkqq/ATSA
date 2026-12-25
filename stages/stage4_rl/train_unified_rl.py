@@ -67,6 +67,7 @@ from src.rl_v3.envs import (
     SharedRLToolResources,
     build_track_prompt_ids,
     has_unverified_code_signature,
+    validate_rl_tokenizer,
 )
 from src.rl_v3.objectives import (
     DEFAULT_MIS_THRESHOLD,
@@ -1668,10 +1669,18 @@ def main() -> None:
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
+    sft_replay = (
+        SFTv3ReplayStream(args.sft_v3_dir, args.tokenizer_dir, seed=args.seed)
+        if args.sft_replay_weight > 0.0 and args.sft_v3_dir.is_dir()
+        else None
+    )
+    tok = sft_replay.tok if sft_replay is not None else AutoTokenizer.from_pretrained(
+        str(args.tokenizer_dir), trust_remote_code=True, local_files_only=True,
+    )
+    validate_rl_tokenizer(tok, args.tokenizer_dir)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = args.out_dir / "metrics.jsonl"
 
-    tok = AutoTokenizer.from_pretrained(str(args.tokenizer_dir), trust_remote_code=True, local_files_only=True)
     im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
     eos_ids = frozenset({int(x) for x in (tok.eos_token_id, im_end_id) if x is not None and int(x) >= 0})
     evaluator = None
@@ -1747,11 +1756,6 @@ def main() -> None:
             flush=True,
         )
 
-    sft_replay = (
-        SFTv3ReplayStream(args.sft_v3_dir, args.tokenizer_dir, seed=args.seed)
-        if args.sft_replay_weight > 0.0 and args.sft_v3_dir.is_dir()
-        else None
-    )
     cpt_replay = (
         ShardTokenStream(args.cpt_dir, split="train", seq_len=4096)
         if args.cpt_replay_weight > 0.0 and (args.cpt_dir / "manifest.json").is_file()

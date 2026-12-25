@@ -48,6 +48,10 @@ from src.rl_v3.envs import (
 )
 from src.rl_v3.objectives import score_rl_v3_episode
 
+# Multiple events can occur in one trajectory. A full turn (including an exact
+# tie) counts as a turn cut. Context cuts shorten a turn or prevent feedback.
+BUDGET_HIT_FIELDS = ("turn_token_limit_hit", "turn_count_limit_hit", "context_limit_hit")
+
 
 @dataclass(frozen=True)
 class KScheduleItem:
@@ -586,13 +590,17 @@ def _decode_batched_turn(
     temperature: float,
     top_p: float,
     capture_snapshots: bool,
+    snapshot_mask: list[bool] | None = None,
     top_k: int | None = 128,
     compute_logprobs: bool = True,
+    collect_sampling_stats: bool = True,
     compact_interval: int = 16,
     use_cuda_graph: bool = True,
     telemetry_out: dict[str, Any] | None = None,
 ) -> tuple[list[list[int]], list[list[float]], list[list[float]], list[_EpisodeCacheSnapshot | None], float]:
     """Decode a turn into token IDs, log p, log q, continuation snapshots and mean loop count."""
+    if compute_logprobs and not collect_sampling_stats:
+        raise ValueError("training rollouts require both policy and sampling logprobs")
     bsz = int(init_logits.shape[0])
     if bsz == 0 or not ep_budgets:
         if telemetry_out is not None:
@@ -601,6 +609,8 @@ def _decode_batched_turn(
         return [], [], [], [], float(getattr(cache.engine, "sweep2_num_loops", 1))
     if per_slot_stop_checkers is not None and len(per_slot_stop_checkers) != bsz:
         raise ValueError("per_slot_stop_checkers must have length equal to batch size")
+    if snapshot_mask is not None and len(snapshot_mask) != bsz:
+        raise ValueError("snapshot_mask must have length equal to batch size")
     wave_budget = max(ep_budgets)
     if wave_budget < 1:
         if telemetry_out is not None:
@@ -654,18 +664,21 @@ def _decode_batched_turn(
                 cache.sweeps._maximum_length += 1
                 logits = graph_logits
 
-        sampled, policy_lp, entropy, sampling_lp = sample_tokens_with_logprobs(
+        # Fixed evaluation consumes tokens and stopping events only. Skip the
+        # full-vocabulary entropy reduction and log q gather after the same draw.
+        sample = sample_tokens_with_logprobs(
             logits,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
             compute_logprobs=compute_logprobs,
-            return_entropy=True,
-            return_sampling_logprobs=True,
+            return_entropy=collect_sampling_stats,
+            return_sampling_logprobs=collect_sampling_stats,
         )
+        sampled = sample[0]
         # The host needs stop decisions immediately for continuation snapshots. Transfer
         # all slots once. All native token IDs fit exactly in a float32 mantissa.
-        columns = [sampled, policy_lp, entropy, sampling_lp]
+        columns = list(sample)
         counts = getattr(getattr(cache, "sweeps", None), "step_token_loops", None) if step_idx else None
         if counts is not None:
             columns.append(counts)
@@ -677,9 +690,12 @@ def _decode_batched_turn(
             token = int(row[0])
             ids[orig].append(token)
             policy_lps[orig].append(row[1])
-            entropies[orig] += row[2]
-            sampling_lps[orig].append(row[3])
-            loop_sums[orig] += row[4] if counts is not None else (max_k if step_idx else initial_k)
+            if collect_sampling_stats:
+                entropies[orig] += row[2]
+                sampling_lps[orig].append(row[3])
+            else:
+                sampling_lps[orig].append(0.0)
+            loop_sums[orig] += row[-1] if counts is not None else (max_k if step_idx else initial_k)
             hit_stop = token in stops[orig]
             if hit_stop and token not in stop_ids and tok is not None:
                 hit_stop = is_chatml_tool_close(tok.decode(ids[orig], skip_special_tokens=True))
@@ -693,7 +709,7 @@ def _decode_batched_turn(
             if hit_stop or len(ids[orig]) >= ep_budgets[orig]:
                 done[orig] = True
                 truncated[orig] = not hit_stop
-                if capture_snapshots:
+                if capture_snapshots and (snapshot_mask is None or snapshot_mask[orig]):
                     snapshots[orig] = cache.snapshot_slot(local)
         if all(done):
             break
@@ -755,6 +771,7 @@ def rollout_multiplexed_wave(
     dev: torch.device,
     top_k: int | None = 128,
     compute_decode_logprobs: bool = True,
+    collect_sampling_stats: bool = True,
     sandbox_timeout: float = 3.0,
     partial_test_scale: float = 0.0,
     loop_efficiency_bonus: float = 0.0,
@@ -798,6 +815,11 @@ def rollout_multiplexed_wave(
     behavior_lps: list[list[float]] = [[] for _ in range(total_eps)]
     sampling_lps: list[list[float]] = [[] for _ in range(total_eps)]
     turn_tok_counts: list[list[int]] = [[] for _ in range(total_eps)]
+    turn_tool_status: list[list[str]] = [[] for _ in range(total_eps)]
+    turn_truncated: list[list[bool]] = [[] for _ in range(total_eps)]
+    budget_exhausted = [False] * total_eps
+    # One episode may recover from a cut and later reach a different limit.
+    limit_hits = [dict.fromkeys(BUDGET_HIT_FIELDS, False) for _ in range(total_eps)]
     ep_loop_sums: list[float] = [0.0 for _ in range(total_eps)]
     ep_ent_sums: list[float] = [0.0 for _ in range(total_eps)]
 
@@ -808,16 +830,12 @@ def rollout_multiplexed_wave(
         tool_end_id: int | None = None
         im_end_tok_id: int | None = None
         if hasattr(tok, "convert_tokens_to_ids"):
-            try:
-                raw_te = tok.convert_tokens_to_ids("</tool_call>")
-                if isinstance(raw_te, int) and raw_te >= 0:
-                    tool_end_id = raw_te
-                raw_ie = tok.convert_tokens_to_ids("<|im_end|>")
-                if isinstance(raw_ie, int) and raw_ie >= 0:
-                    im_end_tok_id = raw_ie
-            except Exception:
-                tool_end_id = None
-                im_end_tok_id = None
+            raw_te = tok.convert_tokens_to_ids("</tool_call>")
+            if isinstance(raw_te, int) and raw_te >= 0:
+                tool_end_id = raw_te
+            raw_ie = tok.convert_tokens_to_ids("<|im_end|>")
+            if isinstance(raw_ie, int) and raw_ie >= 0:
+                im_end_tok_id = raw_ie
         tool_stop_ids = eos_ids | ({tool_end_id} if tool_end_id is not None else set())
 
         # Prefill adds the longest prompt to this reservation. A completed row can
@@ -870,15 +888,18 @@ def rollout_multiplexed_wave(
                 temperature=temperature,
                 top_p=top_p,
                 capture_snapshots=not is_final_turn,
+                # A direct answer ends the session even in a wave with tool-enabled peers.
+                snapshot_mask=[not sessions[i].task.get("direct_answer") for i in live_indices],
                 top_k=top_k,
                 compute_logprobs=compute_decode_logprobs,
+                collect_sampling_stats=collect_sampling_stats,
                 telemetry_out=turn_tel,
             )
             turn_ents = list(turn_tel.get("entropies") or [])
             turn_truncs = list(turn_tel.get("truncated") or [])
             turn_loops = turn_tel.get("loop_sums")
 
-            futures: list[tuple[int, int, Future[Any]]] = []
+            futures: list[tuple[int, int, int, Future[Any]]] = []
             for local_i, ep_i in enumerate(live_indices):
                 g_ids = gen_ids_list[local_i]
                 g_lps = gen_lps_list[local_i]
@@ -887,6 +908,12 @@ def rollout_multiplexed_wave(
                 behavior_lps[ep_i].extend(g_lps)
                 sampling_lps[ep_i].extend(gen_sampling_lps[local_i])
                 turn_tok_counts[ep_i].append(len(g_ids))
+                turn_truncated[ep_i].append(bool(turn_truncs[local_i]))
+                if turn_truncs[local_i]:
+                    if ep_budgets[local_i] < max_turn_tokens:
+                        limit_hits[ep_i]["context_limit_hit"] = True
+                    else:
+                        limit_hits[ep_i]["turn_token_limit_hit"] = True
                 ep_loop_sums[ep_i] += turn_loops[local_i] if turn_loops else turn_mean_loops * len(g_ids)
                 if local_i < len(turn_ents):
                     ep_ent_sums[ep_i] += float(turn_ents[local_i]) * float(len(g_ids))
@@ -896,6 +923,7 @@ def rollout_multiplexed_wave(
                     and (not bool(sessions[ep_i].task.get("direct_answer")))
                     and (len(seqs[ep_i]) + 256 < int(max_episode_tokens))
                 )
+                calls_before = sessions[ep_i].tool_calls_count
                 fut = resources.executor.submit(
                     sessions[ep_i].step_turn,
                     turn_txt,
@@ -904,22 +932,27 @@ def rollout_multiplexed_wave(
                     truncated=turn_truncs[local_i],
                     allow_truncation_retry=can_retry_trunc,
                 )
-                futures.append((local_i, ep_i, fut))
+                futures.append((local_i, ep_i, calls_before, fut))
 
-            wait([f for _, _, f in futures])
-
-            if is_final_turn:
-                # Surface worker failures before an incomplete session is scored as a wrong answer.
-                for _, _, fut in futures:
-                    fut.result()
-                break
+            wait([f for _, _, _, f in futures])
 
             cont_snaps: list[_EpisodeCacheSnapshot] = []
             obs_chunks: list[list[int]] = []
             next_live: list[int] = []
-            for local_i, ep_i, fut in futures:
+            snap = None
+            for local_i, ep_i, calls_before, fut in futures:
                 outcome = fut.result()
-                if outcome.done:
+                # A truncation retry is a synthetic error observation, not a dispatched call.
+                status = "none"
+                if sessions[ep_i].tool_calls_count > calls_before:
+                    status = "error" if outcome.had_error else "ok"
+                elif outcome.is_tool_call and not turn_truncs[local_i]:
+                    status = "rejected"
+                    if turn_idx + 1 >= max_turns and not sessions[ep_i].task.get("direct_answer"):
+                        budget_exhausted[ep_i] = True
+                        limit_hits[ep_i]["turn_count_limit_hit"] = True
+                turn_tool_status[ep_i].append(status)
+                if is_final_turn or outcome.done:
                     continue
                 snap = snaps[local_i]
                 if snap is None:
@@ -931,6 +964,8 @@ def rollout_multiplexed_wave(
                 obs_ids = list(tok.encode(obs_block, add_special_tokens=False))
                 if not obs_ids or len(seqs[ep_i]) + len(obs_ids) + 16 >= max_episode_tokens:
                     sessions[ep_i].ended_on_tool_call = True
+                    budget_exhausted[ep_i] = bool(obs_ids)
+                    limit_hits[ep_i]["context_limit_hit"] = bool(obs_ids)
                     continue
                 seqs[ep_i].extend(obs_ids)
                 masks[ep_i].extend([False] * len(obs_ids))
@@ -941,9 +976,13 @@ def rollout_multiplexed_wave(
                 obs_chunks.append(delta_ids)
                 next_live.append(ep_i)
 
+            # Drop finished slots before stacking the continuing rows. The
+            # restored cache owns its tensors, so no snapshots need to survive.
+            del snaps, snap
             if not next_live:
                 break
             cache.restore_snapshots(cont_snaps)
+            del cont_snaps
             turn_init_logits = cache.append_tokens(obs_chunks)
             live_indices = next_live
 
@@ -1001,6 +1040,15 @@ def rollout_multiplexed_wave(
                     "sampling_logprobs": sampling_lps[i],
                     "has_rollout_logprobs": bool(compute_decode_logprobs),
                     "turn_token_counts": turn_tok_counts[i],
+                    "turn_tool_status": turn_tool_status[i],
+                    "turn_truncated": turn_truncated[i],
+                    "budget_exhausted": budget_exhausted[i],
+                    **limit_hits[i],
+                    "prompt_tokens": len(prompts[i // group_size]),
+                    "context_tokens": len(seqs[i]),
+                    "swe_actions": sess.swe_actions,
+                    "workspace_edited": sess.swe_edited,
+                    "tested_after_edit": sess.tested_after_edit,
                     "turn_had_error": list(sess.turn_had_error),
                     "reward": rew_val,
                     "turns": int(sess.turns_used),

@@ -410,6 +410,7 @@ class SourceDecodeCache:
         cu_i64: torch.Tensor,
         conv_seq_idx: torch.Tensor,
         conv_slice_indices: torch.Tensor,
+        conv_tail_indices: torch.Tensor,
     ) -> torch.Tensor:
         layer = block.linear_attn
         h = block.input_layernorm(x)
@@ -444,17 +445,10 @@ class SourceDecodeCache:
             cu_seqlens=cu_i64,
         )
         self.gdn_state[name] = state.float().contiguous()
-        new_conv = torch.zeros_like(self.gdn_conv[name])
-        total_lengths = self.lengths + torch.tensor(chunk_lengths, dtype=torch.long, device=self.device)
-        p_off = 0
-        for b, length in enumerate(chunk_lengths):
-            seg_end = p_off + 3 + length
-            valid_take = min(3, int(total_lengths[b].item()))
-            new_conv[b, :, 3 - valid_take :].copy_(
-                packed_raw[seg_end - valid_take : seg_end].transpose(0, 1)
-            )
-            p_off = seg_end
-        self.gdn_conv[name] = new_conv
+        # Each segment starts with its own zero-left-padded three-token history.
+        # The last three rows therefore also cover short prefixes after compaction.
+        tail = packed_raw.index_select(0, conv_tail_indices).view(self.batch_size, 3, -1)
+        self.gdn_conv[name] = tail.transpose(1, 2).contiguous()
         z = raw_z.reshape(1, n_new, 16, 128)
         y = layer.out_proj(layer.norm(out, z).reshape(n_new, 2048))
         u = x + y
@@ -536,6 +530,7 @@ class SourceDecodeCache:
         cu_list = [0]
         conv_seq_parts: list[torch.Tensor] = []
         conv_keep_parts: list[torch.Tensor] = []
+        conv_tail_rows: list[int] = []
         pos_parts: list[torch.Tensor] = []
         cur_lens = [int(v) for v in self.lengths.tolist()]
         p_off = 0
@@ -549,10 +544,12 @@ class SourceDecodeCache:
                 torch.arange(cur_lens[b], cur_lens[b] + length, dtype=torch.long, device=self.device)
             )
             p_off += 3 + length
+            conv_tail_rows.extend(range(p_off - 3, p_off))
         cu_i64 = torch.tensor(cu_list, dtype=torch.long, device=self.device)
         cu_i32 = cu_i64.to(torch.int32)
         conv_seq_idx = torch.cat(conv_seq_parts, dim=0).unsqueeze(0)
         conv_slice_indices = torch.cat(conv_keep_parts, dim=0)
+        conv_tail_indices = torch.tensor(conv_tail_rows, dtype=torch.long, device=self.device)
         new_positions = torch.cat(pos_parts, dim=0)
         max_q = max(chunk_lengths)
         x = self.engine.core.embed_tokens(ids)
@@ -561,7 +558,7 @@ class SourceDecodeCache:
                 x = self._append_stem(block, x, chunk_lengths, new_positions, cu_i32, max_q)
             else:
                 x = self._append_gdn(
-                    name, block, x, chunk_lengths, cu_i64, conv_seq_idx, conv_slice_indices
+                    name, block, x, chunk_lengths, cu_i64, conv_seq_idx, conv_slice_indices, conv_tail_indices
                 )
         self.lengths.add_(torch.tensor(chunk_lengths, dtype=torch.long, device=self.device))
         return x

@@ -1,0 +1,602 @@
+# Copyright 2026 Keqin Xie
+# SPDX-License-Identifier: Apache-2.0
+
+"""Prepare complete, verified 2026 H2 training examples for fixed-budget RL replay."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import csv
+from datetime import date, datetime
+from functools import partial
+import json
+from pathlib import Path
+import random
+import re
+import sys
+import tempfile
+
+import numpy as np
+import pyarrow.parquet as pq
+from transformers import AutoTokenizer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src import runtime_config as runtime
+from src.rl_v3.envs import (
+    MATH_STEM_SYSTEM_PROMPT, parse_chatml_tool_call, render_user_prompt_for_task, system_prompt_for_task,
+)
+from src.rl_v3.targeted_replay import REPLAY_LIMIT, REPLAY_SCHEMA, TargetedReplay
+from src.rlvr_verifiers import _exact_final_value, extract_all_boxed
+from src.sft_loss_mask import encode_assistant_only_episode
+from tools.build_verified_rl import _problem_keys
+from tools.phase2b_sources import format_tool_call_block
+
+
+MATH = {"arxivmath-0826": "2608", "arxivmath-0926": "2609", "arxivmath-1126": "2611"}
+HELD_OUT = ("arxivmath-0626", "arxivmath-1026", "arxivlean-0926")
+MATH_TEACHERS = {
+    "openai/gpt-6-astra": "GPT-6 Astra (max)",
+    "openai/gpt-6-astra-low": "GPT-6 Astra (low)",
+    "openai/gpt-6-sol": "GPT-6 Sol (max)",
+    "openai/gpt-61-sol": "GPT-6.1 Sol (max)",
+    "openai/gpt-62-sol": "GPT-6.2 Sol (max)",
+    "openai/gpt-62-astra": "GPT-6.2 Astra (max)",
+    "openai/gpt-63-astra": "GPT-6.3 Astra (max)",
+    "anthropic/opus_55_high": "Claude-Opus-5.5 (high)",
+    "anthropic/fable_51_low": "Claude-Fable-5.1 (low)",
+    "anthropic/fable_51_high": "Claude-Fable-5.1 (high)",
+    "anthropic/fable_52_max": "Claude-Fable-5.2 (max)",
+}
+RETRY = "pb-traj-astra_6_3_high"
+# Reviewed corrections in the December 12 Astra trajectories. The key includes mode
+# and repository revision. The turn indexes refer to whole ChatML messages in SFT.
+# In particular, exclude probes and edits that just change an expected answer.
+REVIEWED_RETRIES = {
+    "testgen:rs__jplot.2a54bcc": {55},  # integer pixel dimensions
+    "codegen:rs__jplot.2a54bcc": {27, 55},  # HTTP framing and missing initialization
+    "codegen:dundee__gdu.ede21d2": {67, 91, 99},  # path length, archive reader, mtime isolation
+    "codegen:jesseduffield__lazygit.1d0db51": {71},  # repository path flags
+    "codegen:burntsushi__xsv.f430466": {59},  # Rust range syntax
+    "codegen:kaushiksrini__parqeye.8072121": {49},  # missing binding in fixture
+    "codegen:luajit__luajit.a553b3d": {107},  # overloaded function pointer
+    "testgen:oppiliappan__eva.41ae245": {41},  # numerical cross-check of 156 cases
+    "testgen:foriequal0__git-trim.07c2f50": {35},  # orphan branch setup
+    "codegen:lfos__calcurse.49180d5": {39},  # terminal output and screen reads
+    "testgen:esubaalew__run.0fb9dec": {27, 53},  # stream encoding and invocation
+}
+SWE = {
+    "longtail-swe-opus55": "claude-opus-5-5",
+    "longtail-swe-gpt61sol": "gpt-6.1-sol",
+    "longtail-swe-gpt56sol": "gpt-5.6-sol",
+    "longtail-swe-gpt56luna": "gpt-5.6-luna",
+}
+_EXCLUDE = re.compile(
+    r"(?i)</?(?:think|thought|reasoning)\b|<\|(?:im_start|im_end|endoftext|image_pad|video_pad|audio_pad)\|>|"
+    r"truncated tool output|\b(?:malware|exploits?|pentest|ciphers?|decryption|encryption|cryptograph\w*|"
+    r"cryptanal\w*|credentials?|passwords?|payloads?|vulnerabilit\w*|keyloggers?|backdoor|phishing|ransomware|"
+    r"ssh|crypto|blake3|rsa|ed25519|blockchain|bitcoin|bioweapons?|pathogens?|virus\w*|genome\w*|"
+    r"discrete logarithms?|elliptic curves?|isogenies|isogeny|lattice-based|hash functions?|gene expression|"
+    r"DNA|RNA|plasmids?|bacteria\w*|CRISPR|genetic\w*|proteins?|antibod\w*)\b|"
+    r"\b(?:cryptomining|secrets?|sha\d+|md5|apt-get|shortest vector|hidden number problem)\b|"
+    r"\bCVE-\d|curl\s|wget\s|rm\s+-[rf]|sudo\s|https?://[^\s/]+@"
+)
+_EXCLUDED_PROJECTS = re.compile(
+    r"(?i)blake3|filosottile__age|masscan|ripsecrets|bedtools|gromacs|seqtk|dirble|rust-ethereum|pharmaverse|"
+    r"segmentio__chamber|genact|shellharden"
+)
+_EDIT = re.compile(r"apply_patch|write_text|sed -i |str_replace|(?:^|[;&\n])\s*patch -|cat >|\.write\(|writeFile|\btee ")
+_FAILED = re.compile(
+    r"(?im)^(?:Traceback \(|FAIL(?:ED)?\b|Error:|.*\b[1-9]\d* failed\b|Exit code [1-9])|"
+    r"command not found|No such file or directory|AssertionError|SyntaxError|permission denied"
+)
+_CODE = re.compile(r"<returncode>(-?\d+)</returncode>\s*<output>(.*?)</output>", re.DOTALL)
+_CALL_ID = re.compile(r"^\[id=([^\n]+)\]\n")
+_TEST_COMMAND = re.compile(
+    r"(?:^|[;&\n'\"|])\s*(?:time\s+)?(?:\./(?:compile\.sh|executable)\b|(?:pytest|cargo test|go test|make|rustc|gcc)\b|"
+    r"python3?\s+(?:-\w+\s+)*(?:unittest|pytest|[\w./-]*(?:test|check|verif)[\w.-]*\.py|-(?:\s|$)))"
+)
+_RETRY_FOCUS = re.compile(
+    r"[\w.-]+\.(?:py|go|cpp|hpp|c|rs|js|toml|json|sh|h|lua)\b|\./executable\b|"
+    r"\b(?:test_[a-zA-Z0-9_]+|unittest|pytest|make|cargo test|go test)\b"
+)
+_MISSING_CONTEXT = re.compile(
+    r"(?i)\\(?:includegraphics|ref|cite)\b|!\[.*?\]\(|<image>|(?:attached|provided) (?:image|figure|file)|"
+    r"(?:in|see|the) fig(?:ure)?[. ~]+\d|(?:diagram|figure|image|table) (?:shown |given )?(?:above|below)|"
+    r"previous (?:response|message)|earlier (?:computation|run)|that notification|timed? out|"
+    r"I (?:could not|couldn't|cannot|can't|am not sure|am unsure)|less firm|I (?:guess|suspect)|"
+    r"without (?:a )?(?:proof|justification)|<tool_call>|<tool_response>|"
+    r"\b(?:I (?:believe|expect|think|assume|predict|am assuming|have not|haven['’]t|lack|couldn['’]t|was unable)|"
+    r"I['’]m (?:assuming|not)|did not|didn['’]t|don['’]t have|do not have|no proof|not (?:a |fully |a complete )?"
+    r"(?:proof|prove\w*|establish\w*|justif\w*|certain|rigorous\w*|exact|sure|check\w*)|"
+    r"unprov\w*|heuristic\w*|conjectural\w*|incomplete|uncertain\w*|tentative\w*|my best|best guess|best judg\w*|"
+    r"not a (?:full|complete|certified) (?:proof|verification|derivation)|not ruled out|gap in rigou?r|what is missing|"
+    r"background task|wait loop|weaker spots?|only sketched|not been (?:checked|verified)|have not verified|"
+    r"rather than (?:on )?a written|not a written|not a hand proof|not a pen-and-paper proof|"
+    r"only numerical\w*|extrapolat\w*|from memory|not re-derived|assuming that holds)\b"
+)
+_CHECK = re.compile(r"(?i)\b(?:check(?:ed|ing)?|verif(?:y|ies|ied|ication)|substitut(?:e|ing|ion)|conversely)\b")
+
+
+def _rows(root: Path, source: str, columns: list[str]):
+    paths = sorted((root / source).rglob("*.parquet"))
+    if not paths:
+        raise FileNotFoundError(root / source)
+    for path in paths:
+        with pq.ParquetFile(path, pre_buffer=False) as parquet:
+            for batch in parquet.iter_batches(batch_size=8, columns=columns, use_threads=False):
+                yield from batch.to_pylist()
+
+
+def _paper_id(source: str) -> str:
+    paper = re.fullmatch(r"(\d{4}\.\d{5})(?:v\d+)?", source.strip())
+    if not paper:
+        raise ValueError(f"unrecognized arXiv source: {source}")
+    return paper[1]
+
+
+def _instance(sample_id: str) -> str:
+    if sample_id.startswith("longtail-swe-"):
+        return sample_id.split("__", 2)[-1]
+    if sample_id.startswith((RETRY, "pb-traj-")):
+        return sample_id.split(":", 1)[-1]
+    return sample_id
+
+
+def _held_out(sft: Path, evaluation: Path, root: Path) -> tuple[set, set, set]:
+    instances, questions, papers = set(), set(), set()
+    with evaluation.open() as stream:
+        for line in stream:
+            task = json.loads(line)
+            instances.add(task["task_id"])
+            questions.update(_problem_keys(task["prompt"]))
+    val_problems = defaultdict(set)
+    with (sft / "val.jsonl").open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            instances.add(_instance(row["sample_id"]))
+            source = row["source_dataset"]
+            if source.startswith(("arxivmath-", "arxivlean-", "brokenarxiv-")):
+                val_problems[source].add(row["sample_id"].split(":")[1])
+            # PB instructions are shared boilerplate. The revision identifies the task.
+            if not source.startswith((RETRY, "pb-traj-")):
+                for message in row["messages"]:
+                    if message["role"] == "user":
+                        questions.update(_problem_keys(message["content"]))
+    for source in HELD_OUT:
+        papers.update(_paper_id(row["source"]) for row in _rows(root, source, ["source"]))
+    for source, problems in val_problems.items():
+        found = set()
+        for row in _rows(root, source, ["source", "problem_idx"]):
+            key = str(row["problem_idx"])
+            if key in problems:
+                papers.add(_paper_id(row["source"]))
+                found.add(key)
+        if found != problems:
+            raise ValueError(f"unresolved validation paper in {source}: {problems - found}")
+    return instances, questions, papers
+
+
+def _formula(value: str) -> str:
+    """Compare notation only. Preserve signs, case, punctuation inside tuples and grouping."""
+    value = value.strip().strip("$").removeprefix(r"\(").removeprefix(r"\[").removesuffix(r"\)").removesuffix(r"\]")
+    value = re.sub(r"\\(?:(?:displaystyle|left|right|[bB]igg?[lr]?|quad|qquad)\b|[!,;: ])|\s+", "", value)
+    return value.replace("−", "-").replace(r"\dfrac", r"\frac").replace(r"\tfrac", r"\frac").rstrip(".")
+
+
+def _math_sources(root: Path, excluded: set, questions: set) -> dict:
+    columns = ["source", "model_config", "model_name", "problem_idx", "idx_answer", "problem", "answer",
+               "parsed_answer", "gold_answer", "correct"]
+    solutions = {}
+    for source, month in MATH.items():
+        for row in _rows(root, source, columns):
+            teacher = row["model_config"]
+            if row["correct"] != 1 or teacher not in MATH_TEACHERS or MATH_TEACHERS[teacher] != row["model_name"]:
+                continue
+            paper = _paper_id(row["source"])
+            if paper in excluded or not paper.startswith(month + "."):
+                continue
+            problem = (row["problem"] or "").strip()
+            answer = (row["answer"] or "").strip()
+            if not problem or len(answer) < 480 or answer != (row["parsed_answer"] or "").strip():
+                continue
+            text = f"{problem}\n{answer}"
+            if _EXCLUDE.search(text) or _MISSING_CONTEXT.search(text) or _problem_keys(problem) & questions:
+                continue
+            if answer.endswith(("...", "…", ":", ",")) or answer.count("```") % 2 or answer.count("=") < 2:
+                continue
+            boxes = extract_all_boxed(answer)
+            gold = _formula(row["gold_answer"] or "")
+            if not boxes or not gold or _formula(boxes[-1]) != gold:
+                continue
+            key = (source, str(row["problem_idx"]), teacher.replace("/", "_"), str(row["idx_answer"]))
+            if key in solutions:
+                raise ValueError(f"ambiguous math source identity {key}")
+            solutions[key] = {"paper_id": paper, "problem": problem, "answer": answer, "teacher": teacher,
+                              "final_box": len(boxes) == 1 and _exact_final_value(answer) == boxes[0]}
+    return solutions
+
+
+def _verified_repair(row: dict, teacher: str) -> dict | None:
+    if (row["task_month"] not in {"2026-07", "2026-08"} or row["resolved"] != 1 or not row["model_patch"]
+            or row["model"] != teacher or row["canonical_model"] != teacher.replace("5-5", "5.5")
+            or row["exit_status"] not in {None, "submit"} or not row["initial_statement_matches_release"]):
+        return None
+    trajectory = json.loads(row["trajectory"])
+    evaluation = trajectory.get("evaluation") or {}
+    evidence = evaluation.get("saved_execution_evidence") or {}
+    if not (
+        trajectory["instance_id"] == row["instance_id"] and trajectory["trajectory_id"] == row["trajectory_id"]
+        and trajectory["participant"]["model"] == teacher and evaluation.get("resolved") is True
+        and evaluation.get("evaluation_matches_selected") is True
+        and evidence.get("implementation_patch_applied") is True
+        and not evidence.get("implementation_patch_partial", False)
+        and evidence.get("test_execution_completed") is True
+        and evidence.get("test_execution_timed_out") is False and evidence.get("test_exit_code") == 0
+        and evidence.get("missing_graded_tests_count", 0) == 0 and evidence.get("failed_graded_tests_count", 0) == 0
+    ):
+        return None
+    return trajectory
+
+
+def _successful_edits(events: list[dict]) -> dict[str, str]:
+    """The final patch may pass even when intermediate shell commands failed."""
+    succeeded = {event["tool_call_id"] for event in events if event.get("tool_call_id")
+                 and event["type"] == "tool_result" and event.get("status") == "success"}
+    return {event["tool_call_id"]: event["input"]["command"] for event in events
+            if event["type"] == "tool_call" and event.get("tool_call_id") in succeeded
+            and event.get("tool") == "bash_terminal" and isinstance(event.get("input"), dict)
+            and "command" in event["input"]}
+
+
+def _successful_retries(messages: list[dict]) -> dict[str, str]:
+    succeeded = {m["tool_call_id"] for m in messages if m["role"] == "tool"
+                 and m["extra"]["status"] == "completed" and m["extra"]["returncode"] == 0}
+    return {call["id"]: json.loads(call["function"]["arguments"])["command"]
+            for m in messages for call in m.get("tool_calls") or []
+            if call["id"] in succeeded and call["function"]["name"] == "bash"}
+
+
+def _retry_date(trajectory: dict, instance: str) -> str | None:
+    info = trajectory["info"]
+    if (trajectory["instance_id"] != instance or info["model"] != "gpt-6.3-astra" or info["reasoning"] != "high"
+            or info["exit_status"] != "ok" or info["returncode"] != 0):
+        return None
+    started = datetime.fromisoformat(info["started_at"])
+    finished = datetime.fromisoformat(info["finished_at"])
+    if started <= finished and date(2026, 7, 1) <= started.date() <= finished.date() <= date(2026, 12, 25):
+        return started.date().isoformat()
+    return None
+
+
+def _agent_sources(root: Path, blocked: set) -> tuple[dict, dict]:
+    repairs = {}
+    columns = ["trajectory_id", "instance_id", "model", "canonical_model", "resolved", "model_patch",
+               "task_month", "trajectory", "exit_status", "initial_statement_matches_release"]
+    for source, teacher in SWE.items():
+        for row in _rows(root, source, columns):
+            instance = row["instance_id"]
+            if instance in blocked or _EXCLUDED_PROJECTS.search(instance):
+                continue
+            trajectory = _verified_repair(row, teacher)
+            if trajectory is None:
+                continue
+            project = trajectory["repository"].split("/")[-1]
+            repairs[f"{source}/{row['trajectory_id']}"] = (
+                instance, row["model_patch"], row["task_month"], project, _successful_edits(trajectory["events"]),
+            )
+
+    retries = {}
+    with (root / RETRY / "scores.csv").open() as stream:
+        for row in csv.DictReader(stream):
+            instance = row["instance_id"]
+            if instance in blocked or _EXCLUDED_PROJECTS.search(instance):
+                continue
+            if row["model"] != "gpt-6.3-astra" or row["reasoning"] != "high":
+                continue
+            for mode in ("codegen", "testgen"):
+                if f"{mode}:{instance}" not in REVIEWED_RETRIES:
+                    continue
+                if row[f"{mode}_evaluation_status"] != "complete":
+                    continue
+                if mode == "codegen" and float(row["codegen_score_pct"] or 0) < 90:
+                    continue
+                if mode == "testgen" and (float(row["testgen_validity_pct"] or 0) < 90
+                                          or float(row["testgen_mutation_score_pct"] or 0) < 50):
+                    continue
+                name = "traj.json" if mode == "codegen" else f"{instance}.traj.json"
+                path = root / RETRY / mode / instance / name
+                trajectory = json.loads(path.read_bytes())
+                day = _retry_date(trajectory, instance)
+                if day:
+                    retries[f"{RETRY}/{mode}:{instance}"] = (day, _successful_retries(trajectory["messages"]))
+    return repairs, retries
+
+
+def _bash_action(text: str, project: str) -> tuple[str, str] | None:
+    """Render only a single complete shell call. IDs are supplied by the environment."""
+    if text.count("<tool_call>") != 1 or not text.strip().endswith("</tool_call>"):
+        return None
+    call = parse_chatml_tool_call(text)
+    if not call or call.name != "run_shell" or set(call.arguments) != {"command"}:
+        return None
+    command = call.arguments["command"]
+    if not isinstance(command, str) or not command.strip():
+        return None
+    # Retain the command but bind the upstream checkout to the RL workspace.
+    rendered = command
+    if project:
+        rendered = re.sub(rf"(?<![\w./-])/{re.escape(project)}(?![\w.-])", "/workspace", command)
+    content = text.partition("<tool_call>")[0] + format_tool_call_block("bash", {"command": rendered})
+    normalized = parse_chatml_tool_call(content)
+    if not normalized or normalized.arguments != {"command": rendered}:
+        return None
+    return content, command
+
+
+def _trajectory_windows(messages: list, *, retry: bool, files: set[str], successes: dict, project: str):
+    """Expose the previous attempt and observation as context, supervise only the correction."""
+    user = next(m["content"] for m in messages if m["role"] == "user")
+    # Remove repository-independent advice from the old tool scaffold.
+    user = user.partition("\n# ADDITIONAL ADVICE")[0].strip()
+    if retry:
+        system = (
+            "Use one ChatML tool call per turn to run shell commands in /workspace:\n"
+            '<tool_call>{"name":"bash","arguments":{"command":"<shell command>"}}</tool_call>\n'
+            "Check the result, correct any errors and verify the change."
+        )
+    else:
+        task = {"rl_track": "swe_workspace", "verifier_payload": {"starter_files": dict.fromkeys(files)}}
+        system = system_prompt_for_task(task).replace("Inspect `solution.py`", "Inspect the repository")
+    prefix = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    for i in range(3, len(messages) - 1):
+        before, observation, action, result = messages[i - 2 : i + 2]
+        if [m["role"] for m in (before, observation, action, result)] != ["assistant", "tool"] * 2:
+            continue
+        if any(len(m["content"]) > 13000 for m in (before, observation, action)):
+            continue
+        call_id = _CALL_ID.match(result["content"])
+        if not call_id or call_id[1] not in successes:
+            continue
+        feedback = _CALL_ID.sub("", observation["content"])
+        if retry:
+            previous = _CODE.fullmatch(feedback.strip())
+            current = _CODE.fullmatch(_CALL_ID.sub("", result["content"]).strip())
+            if not previous or int(previous[1]) == 0 or not current or int(current[1]) != 0:
+                continue
+            feedback = f"[exit code {previous[1]}]\n{previous[2].strip()}".strip()
+        if not feedback or _FAILED.search(result["content"]):
+            continue
+        prior = _bash_action(before["content"], project)
+        correction = _bash_action(action["content"], project)
+        if not prior or not correction or prior[1] == correction[1]:
+            continue
+        content, command = correction
+        if successes[call_id[1]] != command:
+            continue
+        if not retry and not (_EDIT.search(command) and any(name in command for name in files)):
+            continue
+        if retry:
+            # Avoid rewarding a no-op or an unrelated successful command following an error.
+            focus = set(_RETRY_FOCUS.findall(prior[1] + "\n" + feedback))
+            if not focus.intersection(_RETRY_FOCUS.findall(command)):
+                continue
+            if not _EDIT.search(command) and not re.search(r"\b(?:assert|pytest|unittest|make|cargo test|go test)\b", command):
+                continue
+            if not _TEST_COMMAND.search(command) and not re.search(r"\bpython3?\b.*?\.py\b", command):
+                continue
+            if re.search(r"\|\|\s*(?:true|:)|\bexit\s+0\b|--version\b|\b(?:echo|printf)[^\n;]*\$\?", command):
+                continue
+        if _EXCLUDE.search("\n".join(m["content"] for m in (before, observation, action, result))):
+            continue
+        yield i, [*prefix, {"role": "assistant", "content": prior[0], "loss": False},
+                  {"role": "tool", "content": feedback}, {"role": "assistant", "content": content}]
+
+
+def _math_episode(tokenizer, item: dict, *, direct: bool):
+    task = {"rl_track": "math_tir", "prompt": item["problem"], "direct_answer": direct}
+    messages = [{"role": "user", "content": render_user_prompt_for_task(task)},
+                {"role": "assistant", "content": item["answer"]}]
+    if not direct:
+        messages.insert(0, {"role": "system", "content": MATH_STEM_SYSTEM_PROMPT})
+    return encode_assistant_only_episode(tokenizer, messages)
+
+
+def _write_math(tokenizer, solutions: dict, rng: random.Random, write) -> None:
+    """Keep whole papers on one side of replay. Prefer independently checked derivations."""
+    papers = sorted(solutions)
+    rng.shuffle(papers)
+    sft_papers = sft_examples = 0
+    for paper in papers:
+        options = sorted(solutions[paper], key=lambda row: not _CHECK.search(row["answer"]))
+        short = []
+        for item in options:
+            if not item["final_box"]:
+                continue
+            episode = _math_episode(tokenizer, item, direct=False)
+            if len(episode.input_ids) <= REPLAY_LIMIT and sum(episode.target_mask) <= runtime.RL_MAX_TURN_TOKENS:
+                short.append(item)
+        # Longer proofs fit CPT only. Also reserve a quarter of the short papers for CPT.
+        if short:
+            sft_papers += 1
+        use_sft = bool(short) and sft_papers % 4 != 0
+        teachers, answers = set(), set()
+        for item in short if use_sft else options:
+            teacher = item["teacher"]
+            model = MATH_TEACHERS[teacher].partition(" (")[0]
+            answer = item["answer"]
+            fingerprint = "".join(answer.split())
+            if model in teachers or fingerprint in answers:
+                continue
+            source, sid = item["source"], item["sample_id"]
+            if use_sft:
+                direct = bool(sft_examples % 2)
+                episode = _math_episode(tokenizer, item, direct=direct)
+                write("sft_math", source, sid, episode.input_ids, teacher=teacher, paper_id=paper,
+                      direct_answer=direct, supervised_ranges=episode.supervised_ranges)
+                sft_examples += 1
+            else:
+                doc = f"Problem\n{item['problem']}\n\nSolution\n{answer}"
+                ids = tokenizer.encode(doc, add_special_tokens=False) + [tokenizer.eos_token_id]
+                if len(ids) > REPLAY_LIMIT:
+                    continue
+                write("cpt_math", source, sid, ids, teacher=teacher, paper_id=paper)
+            teachers.add(model)
+            answers.add(fingerprint)
+            if len(teachers) == 4:
+                break
+
+
+def _write_record(stream, pools, pool, source, sample_id, ids, **metadata):
+    record = {"source": source, "sample_id": sample_id, "offset": stream.tell() // 4,
+              "tokens": len(ids), **metadata}
+    stream.write(np.asarray(ids, dtype=np.uint32).tobytes())
+    pools[pool].append(record)
+
+
+def _base_pools(args, tok, rng, stream):
+    sft = args.corpus_dir / "sft"
+    blocked, questions, papers = _held_out(sft, args.eval_jsonl, args.sources_dir)
+    math = _math_sources(args.sources_dir, papers, questions)
+    repairs, retries = _agent_sources(args.sources_dir, blocked)
+    print(f"Verified sources before joining training rows: math={len(math)} repairs={len(repairs)} "
+          f"retry_trajectories={len(retries)}", flush=True)
+    pools = defaultdict(list)
+    solutions = defaultdict(list)
+    patches = set()
+    actions = set()
+    domain_counts = Counter()
+    write = partial(_write_record, stream, pools)
+    for path in sorted(sft.glob("train_b_*.jsonl")):
+        with path.open("rb") as rows:
+            for raw in rows:
+                row = json.loads(raw)
+                sid, source = row["sample_id"], row["source_dataset"]
+                if source not in MATH and sid not in repairs and sid not in retries:
+                    continue
+                if not sid.startswith(source + "/"):
+                    raise ValueError(f"source identity mismatch: {sid}")
+                messages = row["messages"]
+                user = next(m["content"] for m in messages if m["role"] == "user")
+                if source in MATH:
+                    _, problem, teacher, attempt, _ = sid.split(":")
+                    item = math.get((source, problem, teacher, attempt))
+                    if not item or item["problem"] not in user or messages[-1]["role"] != "assistant":
+                        continue
+                    if item["answer"] not in messages[-1]["content"]:
+                        continue
+                    solutions[item["paper_id"]].append({**item, "sample_id": sid, "source": source})
+                    continue
+                if _EXCLUDE.search(sid) or _EXCLUDE.search(user) or _problem_keys(user) & questions:
+                    continue
+                files = set()
+                if sid in repairs:
+                    instance, patch, month, project, successes = repairs[sid]
+                    if _EXCLUDE.search(patch) or "@@" not in patch:
+                        continue
+                    files = {Path(name).name for name in re.findall(r"(?m)^\+\+\+ b/(.+)$", patch)
+                             if Path(name).suffix.lower() not in (".md", ".rst", ".txt")}
+                    if not files:
+                        continue
+                    evidence = {"teacher": SWE[source], "task_month": month, "instance": instance}
+                    if patch not in patches and len(patch) <= 20000 and domain_counts["cpt_patch", instance] < 4:
+                        tokens = tok.encode(patch, add_special_tokens=False) + [tok.eos_token_id]
+                        if len(tokens) <= REPLAY_LIMIT:
+                            write("cpt_patch", source, sid, tokens, **evidence)
+                            domain_counts["cpt_patch", instance] += 1
+                            patches.add(patch)
+                else:
+                    instance = _instance(sid)
+                    project = ""
+                    day, successes = retries[sid]
+                    evidence = {"teacher": "gpt-6.3-astra", "run_date": day, "instance": instance}
+                retry = sid in retries
+                pool = "sft_retry" if retry else "sft_edit"
+                for position, window in _trajectory_windows(
+                    messages, retry=retry, files=files, successes=successes, project=project,
+                ):
+                    if retry and position not in REVIEWED_RETRIES[sid.split("/", 1)[1]]:
+                        continue
+                    if domain_counts[pool, instance] >= 4:
+                        break
+                    action = window[-1]["content"]
+                    if action in actions:
+                        continue
+                    episode = encode_assistant_only_episode(tok, window)
+                    if len(episode.input_ids) > REPLAY_LIMIT or sum(episode.target_mask) > runtime.RL_MAX_TURN_TOKENS:
+                        continue
+                    write(pool, source, sid, episode.input_ids, **evidence,
+                          turn=position, supervised_ranges=episode.supervised_ranges)
+                    domain_counts[pool, instance] += 1
+                    actions.add(action)
+                    if not retry:
+                        break
+        print(path.name, {k: len(v) for k, v in pools.items()}, flush=True)
+    _write_math(tok, solutions, rng, write)
+    if args.verified_demos:
+        from tools.verified_rl_demos import write_verified_demos
+
+        write_verified_demos(args.verified_demos, args.eval_jsonl.parent, tok, write)
+    for rows in pools.values():
+        rng.shuffle(rows)
+    return pools
+
+
+def _extended_pools(args, tok, rng, stream):
+    from tools.verified_rl_demos import write_transfer_demos
+
+    base = TargetedReplay(args.extend_dir, tok.eos_token_id)
+    original = json.loads((args.extend_dir / "manifest.json").read_bytes())
+    if base.has_transfer or Path(original["eval_jsonl"]).read_bytes() != args.eval_jsonl.read_bytes():
+        raise ValueError("extend a base replay release with the same fixed evaluation")
+    stream.write(base.tokens.tobytes())
+    previous_ids = {r["sample_id"] for rows in base.pools.values() for r in rows}
+    additions = defaultdict(list)
+    write = partial(_write_record, stream, additions)
+    write_transfer_demos(args.eval_jsonl.parent, tok, rng, previous_ids, write)
+    for rows in additions.values():
+        rng.shuffle(rows)
+    return {**base.pools, **additions}
+
+
+def prepare(args: argparse.Namespace, out: Path) -> dict:
+    tok = AutoTokenizer.from_pretrained(str(args.tokenizer_dir), trust_remote_code=True, local_files_only=True)
+    rng = random.Random(args.seed)
+    with (out / "tokens.bin").open("xb") as stream:
+        build = _extended_pools if args.extend_dir else _base_pools
+        pools = build(args, tok, rng, stream)
+    counts = {k: {"examples": len(rows), "tokens": sum(r["tokens"] for r in rows),
+                  "distinct_tasks": len({r.get("paper_id") or r["instance"] for r in rows})}
+              for k, rows in pools.items()}
+    manifest = {"schema": REPLAY_SCHEMA, "eos_id": tok.eos_token_id, "seed": args.seed,
+                "eval_jsonl": str(args.eval_jsonl.resolve()), "counts": counts, "pools": pools}
+    (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False) + "\n")
+    TargetedReplay(out, tok.eos_token_id)
+    return counts
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--corpus-dir", type=Path, default=runtime.DATA_ROOT / "master-corpus-v1")
+    parser.add_argument("--sources-dir", type=Path, default=runtime.SOURCES_DIR)
+    parser.add_argument("--tokenizer-dir", type=Path, default=runtime.DONOR_DIR)
+    parser.add_argument("--eval-jsonl", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verified-demos", type=Path,
+                      help="Optional local H2 teacher answers and repairs to execute on the admitted training split.")
+    mode.add_argument("--extend-dir", type=Path,
+                      help="Append worked transfer tasks to an existing replay release without reordering its pools.")
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--seed", type=int, default=20261225)
+    args = parser.parse_args()
+    if args.out_dir.exists() or args.out_dir.is_symlink():
+        parser.error("use a new output directory")
+    with tempfile.TemporaryDirectory(dir=args.out_dir.parent, prefix=args.out_dir.name + ".tmp-") as tmp:
+        result = prepare(args, Path(tmp))
+        Path(tmp).rename(args.out_dir)
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

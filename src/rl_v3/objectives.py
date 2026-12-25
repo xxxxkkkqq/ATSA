@@ -79,7 +79,9 @@ def has_repetition_collapse(text: str, *, min_block: int = 24, min_repeats: int 
     if not s:
         return False
     tail = s[-2048:]
-    if _SHORT_STUCK_RE.search(tail):
+    # The two- to four-character patterns also match aligned code indentation.
+    # Keep checking subsequent matches so whitespace cannot hide a real loop.
+    if any(match[0].strip() for match in _SHORT_STUCK_RE.finditer(tail)):
         return True
     # Detect repeated identical CLI flags or arguments within a local window (e.g. `--include=*.mdc`)
     long_toks = [tok for tok in tail.split() if len(tok) >= 8 and any(c.isalnum() for c in tok)]
@@ -227,6 +229,7 @@ def score_rl_v3_episode(
 
     track = session.track or classify_rl_task_track(task)
     vt = str(task.get("verifier_type") or task.get("verifier") or "math").strip().lower()
+    payload = task.get("verifier_payload") or {}
     eval_task = {**task, "continuous_shaping": False} if task.get("continuous_shaping") else task
 
     if track == "agentic_ood_harness":
@@ -239,6 +242,8 @@ def score_rl_v3_episode(
             or has_repetition_collapse(raw_ans)
         ):
             return 0.0
+        if payload.get("tool_job"):
+            return float(session.check_tool_job(raw_ans))
         if vt == "code_test":
             fenced = raw_ans if "```" in raw_ans else f"```python\n{raw_ans}\n```"
             term = float(score_verifiable_task(eval_task, fenced, session.final_answer_token_ids))
@@ -251,6 +256,8 @@ def score_rl_v3_episode(
         return 0.0
 
     if track == "swe_workspace":
+        if "starter_files" in payload:
+            return float(session.check_workspace_modules())
         has_fenced = bool(_CODE_BLOCK_RE.search(final_txt))
         ws_sol = session.read_workspace_solution().strip()
         if has_fenced:

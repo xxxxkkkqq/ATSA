@@ -12,14 +12,17 @@ of raw rows) by partitioning verifiable tasks into 6 specialized tracks:
   5. ``agentic_ood_harness``: Multi-protocol (JSON/XML/Fenced) & dual-OS (Linux/Windows) tool-use episodes.
   6. ``stem_logic_long``: TPTP first-order logic, ``graphwalks_set`` long-context graphs, & frontier STEM QA.
 
-Within each track, tier priorities follow an EMA of within-prompt reward variance.
-Differences in success rate between prompts contribute no group-relative signal.
+Global difficulty quotas follow empirical pass rates. Within a band we balance
+tracks, then use within-prompt reward variance to select a task family.
 """
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import copy
+import hashlib
 import json
+import math
 from pathlib import Path
 import random
 from typing import Any
@@ -53,6 +56,54 @@ DEFAULT_TRACK_WEIGHTS: dict[str, float] = {
     "agentic_ood_harness": 0.10,
     "stem_logic_long": 0.08,
 }
+
+SUCCESS_BAND_EDGES = (0.05, 0.20, 0.60, 0.90)
+SUCCESS_BAND_WEIGHTS = (0.10, 0.25, 0.45, 0.15, 0.05)
+
+
+def success_band(pass_rate: float) -> int:
+    """Left-inclusive success bands, with 100% included in the last band."""
+    if not 0.0 <= pass_rate <= 1.0:
+        raise ValueError(f"invalid success rate: {pass_rate!r}")
+    return bisect_right(SUCCESS_BAND_EDGES, pass_rate)
+
+
+def load_admitted_manifest(data_dir: Path) -> dict[str, Any]:
+    """Validate the complete train/eval release before using either split."""
+    data_dir = Path(data_dir)
+    manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("schema") != "atsa-verified-rl-v1":
+        raise ValueError(f"unsupported verified RL schema under {data_dir}")
+    files = manifest["files"]
+    expected = {f"train/{name}": tier for tier, name in TIER_FILES.items()}
+    expected["eval.jsonl"] = 0
+    seen_ids: set[str] = set()
+    for name, tier in expected.items():
+        if name not in files:
+            raise ValueError(f"missing file in verified RL manifest: {name}")
+        split = "train" if tier else "eval"
+        digest = hashlib.sha256()
+        rows = 0
+        with (data_dir / name).open("rb") as stream:
+            for rows, line in enumerate(stream, start=1):
+                digest.update(line)
+                rec = json.loads(line)
+                task_id = rec.get("task_id")
+                if not task_id or task_id in seen_ids:
+                    raise ValueError(f"missing or duplicate task_id in {name} at row {rows}")
+                seen_ids.add(task_id)
+                if (
+                    rec.get("split") != split
+                    or rec.get("rl_track") not in RL_V3_TRACKS
+                    or not rec.get("template_id")
+                    or (tier and rec.get("difficulty_tier") != tier)
+                ):
+                    raise ValueError(f"invalid split, track, template or tier in {name} at row {rows}")
+        if digest.hexdigest() != files[name]["sha256"] or rows != files[name]["rows"]:
+            raise ValueError(f"verified RL file does not match its manifest: {name}")
+        if not tier and not rows:
+            raise ValueError("empty fixed RL evaluation set")
+    return manifest
 
 
 def classify_rl_task_track(rec: dict[str, Any]) -> str:
@@ -195,6 +246,8 @@ class _ShuffleBucket:
         self.epoch = int(state["epoch"])
         self.cursor = int(state["cursor"])
         raw_order = state.get("order")
+        if self.epoch < 0:
+            raise ValueError("bucket checkpoint epoch out of range")
         if raw_order is None:
             self._reshuffle(self.epoch)
         else:
@@ -218,8 +271,11 @@ class StratifiedCompetenceRLSampler:
         when available, and converts multi-test ``code_test`` problems into SWE workspace repairs
         even when ``phase-4b-agentic`` is omitted.
       - Injects anti-memorization ``ParametricVariantGenerator`` symbolic variants into ``math_tir``.
-      - Prioritizes tiers by four times the sample variance within each prompt group,
-        with a minimum exploration weight and a separate pass-rate EMA for reporting.
+      - Samples global success bands by quota and tracks by configured share.
+        Prioritizes families within a track and band by four times the sample
+        variance within each prompt group, with a minimum exploration weight.
+      - An admitted release is self-contained. Its fixed evaluation split and
+        unvalidated external generators never enter the training buckets.
     """
 
     def __init__(
@@ -234,9 +290,21 @@ class StratifiedCompetenceRLSampler:
         ema_alpha: float = 0.08,
         min_tier_weight: float = 0.12,
         seed: int = 20261215,
+        admitted: bool = False,
     ) -> None:
-        self.rl_dir = Path(rl_dir)
+        self.admitted = bool(admitted)
+        self.rl_dir = Path(rl_dir) / "train" if admitted else Path(rl_dir)
+        self._eval_identity = None
+        corpus_digest = hashlib.sha256()
+        if admitted:
+            manifest = load_admitted_manifest(rl_dir)
+            self._eval_identity = manifest["files"]["eval.jsonl"]
+            corpus_digest.update(json.dumps(manifest["files"], sort_keys=True).encode())
+            agentic_tasks_path = None
+            parametric_math_prob = 0.0
         self.tiers = tuple(sorted({int(t) for t in tiers}))
+        if not self.tiers or not set(self.tiers).issubset(TIER_FILES):
+            raise ValueError(f"invalid RL tiers: {tiers}")
         self.seed = int(seed)
         self.parametric_math_prob = float(max(0.0, min(0.5, parametric_math_prob)))
         self.ema_alpha = float(max(0.001, min(0.5, ema_alpha)))
@@ -245,14 +313,9 @@ class StratifiedCompetenceRLSampler:
         self._param_gen = ParametricVariantGenerator()
         self._param_counter = 0
         self._step_counter = 0
-
-        raw_weights = dict(DEFAULT_TRACK_WEIGHTS if track_weights is None else track_weights)
-        for k in raw_weights:
-            if k not in RL_V3_TRACKS:
-                raise ValueError(f"unknown RL v3 track {k!r}; expected subset of {RL_V3_TRACKS}")
-        self.requested_track_weights = {
-            t: float(max(0.0, raw_weights.get(t, 0.0))) for t in RL_V3_TRACKS
-        }
+        self.band_draws = [0] * len(SUCCESS_BAND_WEIGHTS)
+        self.band_credit = [0.0] * len(SUCCESS_BAND_WEIGHTS)
+        self.migration: dict[str, Any] | None = None
 
         self.tasks: list[dict[str, Any]] = []
         bucket_lists: dict[tuple[str, int], list[int]] = {}
@@ -267,8 +330,11 @@ class StratifiedCompetenceRLSampler:
             p = self.rl_dir / fname
             if not p.is_file():
                 continue
-            with p.open("r", encoding="utf-8") as f:
+            corpus_digest.update(fname.encode())
+            file_digest = hashlib.sha256()
+            with p.open("rb") as f:
                 for line in f:
+                    file_digest.update(line)
                     line = line.strip()
                     if not line:
                         continue
@@ -287,12 +353,17 @@ class StratifiedCompetenceRLSampler:
                         ood_candidates_by_tier.setdefault(tier_clamped, []).append(idx)
                     if vt == "code_test":
                         swe_fallback_by_tier.setdefault(tier_clamped, []).append(idx)
+            if admitted and file_digest.hexdigest() != manifest["files"][f"train/{fname}"]["sha256"]:
+                raise ValueError(f"verified RL data changed while loading: {fname}")
+            corpus_digest.update(file_digest.digest())
 
         # 2. Load local stateful SWE / agentic tasks (`phase-4b-agentic/tasks.jsonl`) when present
         if agentic_tasks_path is not None and Path(agentic_tasks_path).is_file():
             allowed_tiers = set(self.tiers)
-            with Path(agentic_tasks_path).open("r", encoding="utf-8") as f:
+            corpus_digest.update(b"agentic")
+            with Path(agentic_tasks_path).open("rb") as f:
                 for line in f:
+                    corpus_digest.update(line)
                     line = line.strip()
                     if not line:
                         continue
@@ -320,53 +391,93 @@ class StratifiedCompetenceRLSampler:
 
         if not self.tasks:
             raise FileNotFoundError(f"No RL tasks loaded from {self.rl_dir} for tiers={self.tiers}")
+        self.data_sha256 = corpus_digest.hexdigest()
 
         # 3. Ensure `swe_workspace` and `agentic_ood_harness` have coverage even on minimal test dirs
         has_swe = any(bucket_lists.get(("swe_workspace", t)) for t in range(1, 5))
-        if not has_swe:
+        if not admitted and not has_swe:
             for t_key, idxs in swe_fallback_by_tier.items():
                 if idxs:
                     bucket_lists[("swe_workspace", t_key)] = list(idxs)
 
         has_ood = any(bucket_lists.get(("agentic_ood_harness", t)) for t in range(1, 5))
-        if not has_ood:
+        if not admitted and not has_ood:
             for t_key, idxs in ood_candidates_by_tier.items():
                 if idxs:
                     bucket_lists[("agentic_ood_harness", t_key)] = list(idxs)
 
-        self._buckets: dict[str, dict[int, _ShuffleBucket]] = {}
+        self._buckets: dict[str, dict[str, _ShuffleBucket]] = {}
         self.pass_rate_ema: dict[str, float] = {}
         self.scaled_variance_ema: dict[str, float] = {}
         self.bucket_counts: dict[str, int] = {}
         for t_idx, track in enumerate(RL_V3_TRACKS):
-            t_map: dict[int, _ShuffleBucket] = {}
+            t_map: dict[str, _ShuffleBucket] = {}
             for tier in range(1, 5):
                 b_indices = bucket_lists.get((track, tier), [])
-                if b_indices:
-                    b_seed = self.seed + (t_idx + 1) * 1009 + tier * 9173
-                    t_map[tier] = _ShuffleBucket(b_indices, b_seed)
-                    key = f"{track}:tier{tier}"
-                    init_p = {1: 0.55, 2: 0.48, 3: 0.38, 4: 0.30}.get(tier, 0.45)
-                    self.pass_rate_ema[key] = init_p
+                if not b_indices:
+                    continue
+                tier_key = f"{track}:tier{tier}"
+                self.pass_rate_ema[tier_key] = {1: 0.55, 2: 0.48, 3: 0.38, 4: 0.30}[tier]
+                self.scaled_variance_ema[tier_key] = 1.0
+                families: dict[str, list[int]] = {}
+                for index in b_indices:
+                    family = str(self.tasks[index].get("template_id") or "")
+                    label = f"{tier}:{family}" if family else str(tier)
+                    families.setdefault(label, []).append(index)
+                # Rows without a template keep the original tier label and seed,
+                # including the exact index permutation from pre-curriculum runs.
+                seed_base = self.seed + (t_idx + 1) * 1009 + tier * 9173
+                for ordinal, (label, indices) in enumerate(sorted(families.items())):
+                    t_map[label] = _ShuffleBucket(indices, seed_base + ordinal * 65537)
+                    key = f"{track}:tier{label}"
+                    self.pass_rate_ema[key] = self.pass_rate_ema[tier_key]
                     self.scaled_variance_ema[key] = 1.0
-                    self.bucket_counts[key] = len(b_indices)
+                    self.bucket_counts[key] = len(indices)
             if t_map:
                 self._buckets[track] = t_map
+        self.observations = dict.fromkeys(self.pass_rate_ema, 0)
+        self.requested_track_weights, self.active_track_weights = self._track_weights(
+            DEFAULT_TRACK_WEIGHTS if track_weights is None else track_weights
+        )
 
-        active_tracks = [
-            t for t in RL_V3_TRACKS if t in self._buckets and self.requested_track_weights.get(t, 0.0) > 0.0
-        ]
-        if not active_tracks:
-            active_tracks = list(self._buckets.keys())
-            self.active_track_weights = {t: 1.0 / len(active_tracks) for t in active_tracks}
-        else:
-            w_sum = sum(self.requested_track_weights[t] for t in active_tracks)
-            self.active_track_weights = {
-                t: self.requested_track_weights[t] / w_sum for t in active_tracks
-            }
+    def _track_weights(self, raw: dict[str, float]) -> tuple[dict[str, float], dict[str, float]]:
+        for track, weight in raw.items():
+            if track not in RL_V3_TRACKS:
+                raise ValueError(f"unknown RL v3 track {track!r}; expected subset of {RL_V3_TRACKS}")
+            if not math.isfinite(weight) or weight < 0.0:
+                raise ValueError(f"invalid track weight: {track}={weight}")
+        requested = {t: float(raw.get(t, 0.0)) for t in RL_V3_TRACKS}
+        active = {t: requested[t] for t in self._buckets if requested[t] > 0.0}
+        if not active:
+            active = dict.fromkeys(self._buckets, 1.0)
+        total = sum(active.values())
+        return requested, {track: weight / total for track, weight in active.items()}
 
-    def _tier_competence_weight(self, track: str, tier: int) -> float:
+    def _tier_competence_weight(self, track: str, tier: int | str) -> float:
         return max(self.min_tier_weight, self.scaled_variance_ema[f"{track}:tier{tier}"])
+
+    def _band_candidates(self, force_track: str | None = None) -> list[dict[str, list[str]]]:
+        # Work is proportional to the number of template families, independent
+        # of how many tasks each family contains. Track order is deterministic.
+        bands: list[dict[str, list[str]]] = [{} for _ in SUCCESS_BAND_WEIGHTS]
+        tracks = [force_track] if force_track in self._buckets else self.active_track_weights
+        for track in tracks:
+            for label in self._buckets[track]:
+                band = success_band(self.pass_rate_ema[f"{track}:tier{label}"])
+                bands[band].setdefault(track, []).append(label)
+        return bands
+
+    def _choose_band(self, candidates: list[dict[str, list[str]]]) -> int:
+        # Smooth weighted round robin. Missing bands accrue no debt. Their
+        # budget is shared proportionally across the currently feasible bands.
+        available = [b for b, choices in enumerate(candidates) if choices]
+        total = sum(SUCCESS_BAND_WEIGHTS[b] for b in available)
+        for b in available:
+            self.band_credit[b] += SUCCESS_BAND_WEIGHTS[b] / total
+        band = max(available, key=self.band_credit.__getitem__)
+        self.band_credit[band] -= 1.0
+        self.band_draws[band] += 1
+        return band
 
     def _sample_parametric_math_task(self, tier: int) -> dict[str, Any]:
         diff = 1 if tier <= 1 else (2 if tier == 2 else 3)
@@ -386,25 +497,25 @@ class StratifiedCompetenceRLSampler:
     def next_task(self, *, force_track: str | None = None) -> dict[str, Any]:
         """Draw the next stratified competence-weighted RL task descriptor."""
         self._step_counter += 1
-        if force_track is not None and force_track in self._buckets:
-            chosen_track = force_track
+        candidates = self._band_candidates(force_track)
+        band = self._choose_band(candidates)
+        by_track = candidates[band]
+        tracks = list(by_track)
+        weights = [self.active_track_weights.get(t, 1.0) for t in tracks]
+        chosen_track = self._rng.choices(tracks, weights=weights, k=1)[0]
+        labels = by_track[chosen_track]
+        priorities = [self._tier_competence_weight(chosen_track, label) for label in labels]
+        chosen = self._rng.choices(labels, weights=priorities, k=1)[0]
+        chosen_tier = int(chosen.partition(":")[0])
+        if chosen_track == "math_tir" and ":" not in chosen and self._rng.random() < self.parametric_math_prob:
+            task = self._sample_parametric_math_task(chosen_tier)
         else:
-            tracks = list(self.active_track_weights.keys())
-            weights = [self.active_track_weights[t] for t in tracks]
-            chosen_track = self._rng.choices(tracks, weights=weights, k=1)[0]
-
-        tier_map = self._buckets[chosen_track]
-        tiers = sorted(tier_map.keys())
-        t_weights = [self._tier_competence_weight(chosen_track, t) for t in tiers]
-        chosen_tier = self._rng.choices(tiers, weights=t_weights, k=1)[0]
-
-        if chosen_track == "math_tir" and self._rng.random() < self.parametric_math_prob:
-            return self._sample_parametric_math_task(chosen_tier)
-
-        raw_idx = tier_map[chosen_tier].pop_next()
-        task = copy.copy(self.tasks[raw_idx])
-        task["rl_track"] = chosen_track
-        task["difficulty_tier"] = int(chosen_tier)
+            raw_idx = self._buckets[chosen_track][chosen].pop_next()
+            task = copy.copy(self.tasks[raw_idx])
+            task["rl_track"] = chosen_track
+            task["difficulty_tier"] = chosen_tier
+        task["curriculum_band"] = band
+        task["curriculum_pass_rate"] = self.pass_rate_ema[f"{chosen_track}:tier{chosen}"]
 
         if chosen_track == "agentic_ood_harness":
             harness = sample_harness_spec(self._rng, curriculum="uniform")
@@ -423,23 +534,44 @@ class StratifiedCompetenceRLSampler:
             return
         track = str(task.get("rl_track") or classify_rl_task_track(task))
         tier = max(1, min(4, int(task.get("difficulty_tier") or 1)))
-        key = f"{track}:tier{tier}"
-        if key not in self.pass_rate_ema:
+        tier_key = f"{track}:tier{tier}"
+        if tier_key not in self.pass_rate_ema:
             return
         group_size = len(rewards)
-        successes = sum(float(r) >= 0.95 for r in rewards)
+        if any(r not in (0.0, 1.0) for r in rewards):
+            raise ValueError("RL curriculum requires binary rewards")
+        successes = sum(rewards)
         pass_frac = successes / group_size
-        prev = self.pass_rate_ema[key]
-        self.pass_rate_ema[key] = (1.0 - self.ema_alpha) * prev + self.ema_alpha * pass_frac
-        if group_size >= 2:
-            # Unbiased for 4*p_x*(1-p_x) under independent draws. A finite sample can exceed 1.
-            scaled_variance = 4 * successes * (group_size - successes) / (group_size * (group_size - 1))
-            prev = self.scaled_variance_ema[key]
-            self.scaled_variance_ema[key] = (1.0 - self.ema_alpha) * prev + self.ema_alpha * scaled_variance
+        keys = [tier_key]
+        family_key = f"{tier_key}:{task.get('template_id')}"
+        if family_key in self.pass_rate_ema:
+            keys.append(family_key)
+        for key in keys:
+            self.observations[key] += 1
+            alpha = self.ema_alpha
+            if key != tier_key:
+                # A tier prior allocates cold starts. New families use actual
+                # group means until there are enough observations for the EMA.
+                alpha = max(alpha, 1.0 / self.observations[key])
+            prev = self.pass_rate_ema[key]
+            self.pass_rate_ema[key] = (1.0 - alpha) * prev + alpha * pass_frac
+            if group_size >= 2:
+                # Four times unbiased within-prompt sample variance can exceed 1.
+                variance = 4 * successes * (group_size - successes) / (group_size * (group_size - 1))
+                prev = self.scaled_variance_ema[key]
+                self.scaled_variance_ema[key] = (1.0 - alpha) * prev + alpha * variance
+
+    def band_counts(self) -> list[int]:
+        return [sum(map(len, tracks.values())) for tracks in self._band_candidates()]
 
     def track_summary(self) -> dict[str, Any]:
         return {
             "active_track_weights": dict(self.active_track_weights),
+            "data_sha256": self.data_sha256,
+            "migration": self.migration,
+            "band_weights": list(SUCCESS_BAND_WEIGHTS),
+            "band_counts": self.band_counts(),
+            "band_draws": list(self.band_draws),
             "bucket_counts": dict(self.bucket_counts),
             "pass_rate_ema": {k: round(v, 4) for k, v in sorted(self.pass_rate_ema.items())},
             "scaled_variance_ema": {k: round(v, 4) for k, v in sorted(self.scaled_variance_ema.items())},
@@ -448,46 +580,174 @@ class StratifiedCompetenceRLSampler:
     def state_dict(self) -> dict[str, Any]:
         return {
             "sampler_type": "StratifiedCompetenceRLSampler",
+            "curriculum_version": 1,
+            "data_sha256": self.data_sha256,
+            "migration": self.migration,
+            "config": {
+                "admitted": self.admitted,
+                "tiers": list(self.tiers),
+                "track_weights": dict(self.requested_track_weights),
+                "ema_alpha": self.ema_alpha,
+                "min_tier_weight": self.min_tier_weight,
+                "parametric_math_prob": self.parametric_math_prob,
+                "band_edges": list(SUCCESS_BAND_EDGES),
+                "band_weights": list(SUCCESS_BAND_WEIGHTS),
+            },
             "seed": self.seed,
             "param_counter": self._param_counter,
             "step_counter": self._step_counter,
+            "band_draws": list(self.band_draws),
+            "band_credit": list(self.band_credit),
             "rng_state": self._rng.getstate(),
             "pass_rate_ema": dict(self.pass_rate_ema),
             "scaled_variance_ema": dict(self.scaled_variance_ema),
+            "observations": dict(self.observations),
             "buckets": {
-                track: {str(tier): b.state_dict() for tier, b in t_map.items()}
+                track: {label: b.state_dict() for label, b in t_map.items()}
                 for track, t_map in self._buckets.items()
             },
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Validate all identities and cursors before changing the active stream."""
         if state.get("sampler_type") not in (None, "StratifiedCompetenceRLSampler"):
             raise ValueError(f"incompatible sampler_type: {state.get('sampler_type')!r}")
-        self.seed = int(state["seed"])
-        self._param_counter = int(state.get("param_counter", 0))
-        self._step_counter = int(state.get("step_counter", 0))
-        rng_state = state.get("rng_state")
-        if rng_state is not None:
-            # JSON serialization converts tuples to lists; restore nested tuples recursively
-            self._rng.setstate(_restore_rng_tuple(rng_state))
-        saved_ema = state.get("pass_rate_ema") or {}
-        for k, v in saved_ema.items():
-            if k in self.pass_rate_ema:
-                self.pass_rate_ema[k] = float(v)
-        # Older checkpoints contain only tier means. Start those tiers with equal priority.
+        version = state.get("curriculum_version")
+        if version is None and self.admitted:
+            raise ValueError("an old checkpoint needs an explicit curriculum migration to verified data")
+        if version not in (None, 1):
+            raise ValueError(f"unsupported curriculum version: {version}")
+        seed = int(state["seed"])
+        rng = random.Random(seed)
+        if state.get("rng_state") is not None:
+            rng.setstate(_restore_rng_tuple(state["rng_state"]))
+        param_counter = int(state.get("param_counter", 0))
+        step_counter = int(state.get("step_counter", 0))
+        band_draws = [0] * len(SUCCESS_BAND_WEIGHTS)
+        credit = [0.0] * len(SUCCESS_BAND_WEIGHTS)
+        observations = dict.fromkeys(self.pass_rate_ema, 0)
+        requested, active = self.requested_track_weights, self.active_track_weights
+        alpha, floor, param_prob = self.ema_alpha, self.min_tier_weight, self.parametric_math_prob
+        if version == 1:
+            config = state["config"]
+            if (
+                state["data_sha256"] != self.data_sha256
+                or config["admitted"] != self.admitted
+                or tuple(config["tiers"]) != self.tiers
+            ):
+                raise ValueError("curriculum checkpoint does not match this task set")
+            if (
+                tuple(config["band_edges"]) != SUCCESS_BAND_EDGES
+                or tuple(config["band_weights"]) != SUCCESS_BAND_WEIGHTS
+            ):
+                raise ValueError("incompatible curriculum success bands")
+            requested, active = self._track_weights(config["track_weights"])
+            alpha = float(config["ema_alpha"])
+            floor = float(config["min_tier_weight"])
+            param_prob = float(config["parametric_math_prob"])
+            if not (0.001 <= alpha <= 0.5 and 0.02 <= floor <= 0.5 and 0.0 <= param_prob <= 0.5):
+                raise ValueError("invalid curriculum configuration")
+            if self.admitted and param_prob:
+                raise ValueError("unverified parametric tasks are disabled for admitted releases")
+            band_draws = [int(v) for v in state["band_draws"]]
+            credit = [float(v) for v in state["band_credit"]]
+            observations = {key: int(value) for key, value in state["observations"].items()}
+            if (
+                len(band_draws) != len(SUCCESS_BAND_WEIGHTS)
+                or len(credit) != len(band_draws)
+                or not all(math.isfinite(v) for v in credit)
+                or min(band_draws) < 0
+                or observations.keys() != self.pass_rate_ema.keys()
+                or min(observations.values()) < 0
+                or min(param_counter, step_counter) < 0
+                or state.get("rng_state") is None
+            ):
+                raise ValueError("invalid curriculum counters or RNG state")
+
+        saved_ema = state["pass_rate_ema"]
         saved_variance = state.get("scaled_variance_ema") or {}
-        for key in self.scaled_variance_ema:
-            self.scaled_variance_ema[key] = float(saved_variance.get(key, 1.0))
-        saved_buckets = state.get("buckets") or {}
+        if saved_ema.keys() != self.pass_rate_ema.keys():
+            raise ValueError("incompatible pass rate EMA keys")
+        if (saved_variance or self.admitted) and saved_variance.keys() != saved_ema.keys():
+            raise ValueError("incompatible reward variance EMA keys")
+        means = {key: float(v) for key, v in saved_ema.items()}
+        variances = {key: float(saved_variance.get(key, 1.0)) for key in means}
+        if not all(0.0 <= v <= 1.0 for v in means.values()) or not all(0.0 <= v <= 2.0 for v in variances.values()):
+            raise ValueError("invalid curriculum EMA values")
+        saved_buckets = state["buckets"]
+        if saved_buckets.keys() != self._buckets.keys():
+            raise ValueError("incompatible sampler checkpoint tracks")
+        restored: dict[str, dict[str, _ShuffleBucket]] = {}
         for track, t_map in self._buckets.items():
-            sb_track = saved_buckets.get(track)
-            if not isinstance(sb_track, dict):
-                raise ValueError(f"missing track {track!r} in sampler checkpoint")
-            for tier, bucket in t_map.items():
-                sb_tier = sb_track.get(str(tier))
-                if not isinstance(sb_tier, dict):
-                    raise ValueError(f"missing bucket {track}:tier{tier} in sampler checkpoint")
-                bucket.load_state_dict(sb_tier)
+            if saved_buckets[track].keys() != t_map.keys():
+                raise ValueError(f"incompatible sampler checkpoint buckets for {track}")
+            restored[track] = {}
+            for label, bucket in t_map.items():
+                candidate = copy.copy(bucket)
+                candidate.load_state_dict(saved_buckets[track][label])
+                restored[track][label] = candidate
+        self.seed, self._rng = seed, rng
+        self._param_counter, self._step_counter = param_counter, step_counter
+        self.requested_track_weights, self.active_track_weights = requested, active
+        self.ema_alpha, self.min_tier_weight, self.parametric_math_prob = alpha, floor, param_prob
+        self.pass_rate_ema, self.scaled_variance_ema = means, variances
+        self.observations, self.band_draws, self.band_credit = observations, band_draws, credit
+        self.migration = state.get("migration")
+        self._buckets = restored
+
+    def _extend_verified_buckets(self, previous: StratifiedCompetenceRLSampler) -> None:
+        """Remap saved permutations by task identity when a release adds training rows."""
+        if self.tiers != previous.tiers or self._eval_identity != previous._eval_identity:
+            raise ValueError("a verified extension must preserve tiers and the fixed evaluation split")
+        new_index = {task["task_id"]: i for i, task in enumerate(self.tasks)}
+        remap = []
+        for task in previous.tasks:
+            idx = new_index.get(task["task_id"])
+            if idx is None or self.tasks[idx] != task:
+                raise ValueError(f"existing training task changed or disappeared: {task['task_id']}")
+            remap.append(idx)
+
+        for track, buckets in previous._buckets.items():
+            for label, old in buckets.items():
+                current = self._buckets[track][label]
+                # Preserve consumed and pending draws in order, then expose new rows.
+                order = [remap[index] for index in old.order]
+                if len(order) < len(current.order):
+                    existing = set(order)
+                    order.extend(index for index in current.order if index not in existing)
+                current.load_state_dict({**old.state_dict(), "order": order})
+        self.band_draws = previous.band_draws.copy()
+        self.band_credit = previous.band_credit.copy()
+        self.requested_track_weights, self.active_track_weights = self._track_weights(
+            previous.requested_track_weights,
+        )
+
+    def migrate_curriculum(self, previous: StratifiedCompetenceRLSampler) -> None:
+        """Transfer tier priors from legacy data or extend a verified population in place."""
+        if not self.admitted or previous.data_sha256 == self.data_sha256 or self._step_counter:
+            raise ValueError("migration requires a fresh, distinct verified RL release")
+        if self.seed != previous.seed:
+            raise ValueError("curriculum migration must preserve the training seed")
+        if previous.admitted:
+            self._extend_verified_buckets(previous)
+        self._rng.setstate(previous._rng.getstate())
+        self._param_counter = previous._param_counter
+        self._step_counter = previous._step_counter
+        self.ema_alpha = previous.ema_alpha
+        self.min_tier_weight = previous.min_tier_weight
+        for key in self.pass_rate_ema:
+            tier_key = ":".join(key.split(":", 2)[:2])
+            prior = key if previous.admitted and key in previous.pass_rate_ema else tier_key
+            if prior in previous.pass_rate_ema:
+                self.pass_rate_ema[key] = previous.pass_rate_ema[prior]
+                self.scaled_variance_ema[key] = previous.scaled_variance_ema[prior]
+                if key == prior:
+                    self.observations[key] = previous.observations[prior]
+        self.migration = {
+            "from_data_sha256": previous.data_sha256,
+            "from_task_count": len(previous.tasks),
+            "at_draw": self._step_counter,
+        }
 
 
 def _restore_rng_tuple(obj: Any) -> Any:

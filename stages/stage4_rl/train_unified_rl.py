@@ -8,7 +8,7 @@ post-training framework backed by ``src/rl_v3/``:
   1. **Stratified 6-Track Competence-Edge Curriculum** (``StratifiedCompetenceRLSampler``):
      Balances ``math_tir``, ``code_algo``, ``swe_workspace``, ``lean4_formal``,
      ``agentic_ood_harness``, and ``stem_logic_long`` with online estimates of
-     within-prompt reward variance and dynamic parametric math variants.
+     pass rate and within-prompt reward variance across five success bands.
   2. **Stateful Multi-Tool `/dev/shm` `bwrap` Sandboxes** (``EpisodeEnvSession``):
      Persistent per-episode `/workspace` with ``run_python``, ``search_knowledge`` (FTS5),
      ``check_lean4`` (interactive Lean 4 + Mathlib LSP compiler diagnostics + kernel axiom audit),
@@ -82,16 +82,19 @@ from src.rl_v3.objectives import (
     sharded_turn_gspo_kl_loss,
 )
 from src.rl_v3.rollout import (
+    BUDGET_HIT_FIELDS,
     configure_rl_v3_optimizer,
     load_and_configure_rl_v3_engine,
     max_prompt_tokens,
     parse_k_schedule,
     rollout_multiplexed_wave,
 )
+from src.rl_v3.targeted_replay import TargetedReplay
 from src.rl_v3.tasks import (
     DEFAULT_AGENTIC_TASKS_PATH,
     DEFAULT_TRACK_WEIGHTS,
     RL_V3_TRACKS,
+    SUCCESS_BAND_WEIGHTS,
     StratifiedCompetenceRLSampler,
     TieredRLTaskSampler,
     classify_rl_task_track,
@@ -128,17 +131,31 @@ _LEAN_WATERFALL_RE = re.compile(
 )
 
 
+def _truncation_flags(episode: dict[str, Any]) -> tuple[bool, bool]:
+    token_cut = bool(episode.get("truncated") or any(episode.get("turn_truncated", ())))
+    return token_cut, bool(episode.get("budget_exhausted"))
+
+
+def _episode_was_truncated(episode: dict[str, Any]) -> bool:
+    """Include recovered turn cuts and exhausted tool budgets, as in fixed evaluation."""
+    return any(_truncation_flags(episode))
+
+
 def _compute_wave_diversity_and_drift_metrics(episodes: list[dict[str, Any]]) -> dict[str, float]:
     """Compute RAGEN-2 cross-prompt response diversity, truncation rate, and Lean waterfall rate."""
     if not episodes:
         return {
             "unique_resp_ratio": 1.0,
             "trunc_rate": 0.0,
+            "token_trunc_rate": 0.0,
+            "budget_exhausted_rate": 0.0,
             "rollout_entropy": 0.0,
             "lean_waterfall_rate": 0.0,
         }
     norm_resps: list[str] = []
     n_trunc = 0
+    n_token_trunc = 0
+    n_exhausted = 0
     ent_sum = 0.0
     lean_total = 0
     lean_wf = 0
@@ -146,8 +163,10 @@ def _compute_wave_diversity_and_drift_metrics(episodes: list[dict[str, Any]]) ->
         txt = str(ep.get("final_answer_text") or "").strip()
         if txt:
             norm_resps.append(re.sub(r"\s+", " ", txt[:160]))
-        if ep.get("truncated"):
-            n_trunc += 1
+        token_cut, exhausted = _truncation_flags(ep)
+        n_trunc += token_cut or exhausted
+        n_token_trunc += token_cut
+        n_exhausted += exhausted
         ent_sum += float(ep.get("rollout_entropy", 0.0))
         if ep.get("track") == "lean4_formal":
             lean_total += 1
@@ -161,6 +180,8 @@ def _compute_wave_diversity_and_drift_metrics(episodes: list[dict[str, Any]]) ->
     return {
         "unique_resp_ratio": uniq_ratio,
         "trunc_rate": float(n_trunc) / float(len(episodes)),
+        "token_trunc_rate": n_token_trunc / len(episodes),
+        "budget_exhausted_rate": n_exhausted / len(episodes),
         "rollout_entropy": ent_sum / float(len(episodes)),
         "lean_waterfall_rate": float(lean_wf) / float(lean_total) if lean_total > 0 else 0.0,
     }
@@ -212,16 +233,20 @@ def _pack_episode_entries(
     lengths: list[int] = []
 
     for ep, ep_turn_advs in entries:
-        ids = torch.tensor(ep["input_ids"], device=dev, dtype=torch.long)
-        mask = torch.tensor(ep["target_mask"], device=dev, dtype=torch.bool)
-        if ids.numel() < 2 or not bool(mask[1:].any().item()):
-            continue
+        # Rollouts arrive as host lists. Align and compact them here before
+        # transferring the packed tensors, avoiding per-episode CUDA syncs.
+        ids = torch.as_tensor(ep["input_ids"], device="cpu", dtype=torch.long)
+        mask = torch.as_tensor(ep["target_mask"], device="cpu", dtype=torch.bool)
+        if ids.ndim != 1 or ids.shape != mask.shape:
+            raise ValueError("input tokens and target mask must be aligned vectors")
         pm = mask[1:]
         n_sup = int(pm.sum().item())
+        if not n_sup:
+            continue
         has_roll = bool(ep.get("has_rollout_logprobs", False))
         raw_beh = ep.get("behavior_logprobs")
         if require_behavior_logprobs or has_roll:
-            behavior_lp = torch.as_tensor(raw_beh, device=dev, dtype=torch.float32)
+            behavior_lp = torch.as_tensor(raw_beh, device="cpu", dtype=torch.float32)
             aligned_lp = _align_behavior_logprobs(mask, behavior_lp)
             if require_behavior_logprobs:
                 old_lp_parts.append(aligned_lp)
@@ -229,7 +254,7 @@ def _pack_episode_entries(
                 roll_lp_parts.append(aligned_lp)
                 sampled = ep.get("sampling_logprobs")
                 sampling_lp = aligned_lp if sampled is None else torch.as_tensor(
-                    sampled, device=dev, dtype=torch.float32
+                    sampled, device="cpu", dtype=torch.float32
                 )
                 if sampling_lp.shape != aligned_lp.shape:
                     raise ValueError("sampling logprobs must align with assistant targets")
@@ -254,21 +279,24 @@ def _pack_episode_entries(
     if not inp_parts:
         return None
 
-    inp = torch.cat(inp_parts, dim=0)
-    tgt = torch.cat(tgt_parts, dim=0)
     pred_mask = torch.cat(pm_parts, dim=0)
     packed = build_packed_metadata(lengths, dev)
-    schedule = build_sweep2_schedule(packed, pred_mask)
+    if dev.type == "cuda":
+        schedule = build_sweep2_schedule(
+            packed, pred_mask.to(dev, non_blocking=True), target_mask_cpu=pred_mask.numpy()
+        )
+    else:
+        schedule = build_sweep2_schedule(packed, pred_mask)
     return {
-        "inp": inp,
-        "sup_tgt": tgt[pred_mask],
+        "inp": torch.cat(inp_parts).to(dev, non_blocking=True),
+        "sup_tgt": torch.cat(tgt_parts)[pred_mask].to(dev, non_blocking=True),
         "packed": packed,
         "schedule": schedule,
-        "old_logprobs": torch.cat(old_lp_parts, dim=0) if old_lp_parts else None,
+        "old_logprobs": torch.cat(old_lp_parts).to(dev, non_blocking=True) if old_lp_parts else None,
         "rollout_logprobs": (
-            torch.cat(roll_lp_parts, dim=0) if (all_have_roll_lp and roll_lp_parts) else None
+            torch.cat(roll_lp_parts).to(dev, non_blocking=True) if all_have_roll_lp else None
         ),
-        "sampling_logprobs": torch.cat(sampling_lp_parts) if all_have_roll_lp else None,
+        "sampling_logprobs": torch.cat(sampling_lp_parts).to(dev, non_blocking=True) if all_have_roll_lp else None,
         "anchor_logprobs": None,
         "sweep2_replay": None,
         "train_mean_loops": 0.0,
@@ -334,7 +362,11 @@ def _build_packed_microbatches(
 
 
 class VerifiedTrajectoryReplayBuffer:
-    """Bounded deduplicated ring buffer of strictly verified online RL trajectories."""
+    """Verified CE replay with FIFO removal and separate weighted sampling.
+
+    As in DeepMind Reverb's prioritized table with a FIFO remover, preference
+    at sampling time does not pin high-priority items in the buffer forever.
+    """
 
     def __init__(self, capacity: int = 128, max_episode_tokens: int = runtime.RL_MAX_EPISODE_TOKENS) -> None:
         self.capacity = max(1, int(capacity))
@@ -369,7 +401,7 @@ class VerifiedTrajectoryReplayBuffer:
             if float(ep.get("reward", 0.0)) != 1.0:
                 continue
             if (
-                bool(ep.get("truncated"))
+                _episode_was_truncated(ep)
                 or bool(ep.get("cot_leaked"))
                 or bool(ep.get("ended_on_tool_call"))
                 or int(ep.get("protocol_errors", 0)) > 0
@@ -400,8 +432,7 @@ class VerifiedTrajectoryReplayBuffer:
                 return True
             return False
         if len(self._entries) >= self.capacity:
-            evict_key = min(self._entries, key=lambda k: self._priority(self._entries[k]))
-            self._entries.pop(evict_key, None)
+            del self._entries[next(iter(self._entries))]
         self._entries[key] = best
         return True
 
@@ -411,31 +442,33 @@ class VerifiedTrajectoryReplayBuffer:
         dev: torch.device,
         *,
         seq_len: int | None = None,
+        exclude_answer_only: bool = False,
+        stats: dict[str, float] | None = None,
     ) -> tuple[torch.Tensor, Any, Any, torch.Tensor] | None:
-        if not self._entries:
-            return None
         if seq_len is None:
             seq_len = self.max_episode_tokens
+        remaining = seq_len
+        chosen: list[dict[str, Any]] = []
+        # A correct final value can accompany invalid reasoning. Transfer replay
+        # supplies checked math/STEM demonstrations separately. Keep the full FIFO.
         pool = list(self._entries.values())
-        weights = [
-            1.0
-            + (2.0 if int(e.get("tool_calls", 0)) > 0 else 0.0)
-            + (1.0 if int(e.get("prompt_style", 0)) in (1, 2) else 0.0)
-            for e in pool
-        ]
-        first = rng.choices(pool, weights=weights, k=1)[0]
-        if len(first["input_ids"]) > seq_len:
-            fit = [e for e in pool if len(e["input_ids"]) <= seq_len]
-            if not fit:
-                return None
-            first = rng.choice(fit)
-        chosen = [first]
-        total = len(first["input_ids"])
-        candidates = [e for e in pool if e["key"] != first["key"] and len(e["input_ids"]) <= seq_len - total]
-        if candidates and seq_len - total >= 256:
-            nxt = rng.choice(candidates)
-            chosen.append(nxt)
-            total += len(nxt["input_ids"])
+        if exclude_answer_only:
+            pool = [entry for entry in pool if entry["track"] not in {"math_tir", "stem_logic_long"}]
+        for draw in range(2):
+            pool = [entry for entry in pool if len(entry["input_ids"]) <= remaining]
+            if draw == 0 and stats is not None:
+                stats["online_candidates"] = len(pool)
+            if not pool:
+                break
+            weights = [1 + self._priority(entry)[0] for entry in pool]
+            index = rng.choices(range(len(pool)), weights=weights, k=1)[0]
+            selected = pool.pop(index)
+            chosen.append(selected)
+            remaining -= len(selected["input_ids"])
+        if stats is not None:
+            stats["online_sampled"] = len(chosen)
+        if not chosen:
+            return None
 
         ep_ids = [torch.tensor(e["input_ids"], dtype=torch.long) for e in chosen]
         ep_masks = [torch.tensor(e["target_mask"], dtype=torch.bool) for e in chosen]
@@ -460,9 +493,12 @@ class VerifiedTrajectoryReplayBuffer:
     def state_dict(self) -> list[dict[str, Any]]:
         return list(self._entries.values())
 
-    def load_state_dict(self, state: Any) -> None:
-        self._entries.clear()
+    def load_state_dict(self, state: Any, *, strict: bool = False) -> None:
+        restored: dict[str, dict[str, Any]] = {}
         if not isinstance(state, list):
+            if strict:
+                raise ValueError("missing verified replay checkpoint")
+            self._entries.clear()
             return
         for item in state[-self.capacity :]:
             if not isinstance(item, dict):
@@ -475,8 +511,9 @@ class VerifiedTrajectoryReplayBuffer:
                 and isinstance(ids, list)
                 and isinstance(mask, list)
                 and 4 <= len(ids) == len(mask) <= self.max_episode_tokens
+                and sum(bool(flag) for flag in mask[1:]) >= 2
             ):
-                self._entries[key] = {
+                restored[key] = {
                     "key": key,
                     "track": str(item.get("track") or "math_tir"),
                     "prompt_style": int(item.get("prompt_style") or 0),
@@ -484,6 +521,19 @@ class VerifiedTrajectoryReplayBuffer:
                     "input_ids": [int(x) for x in ids],
                     "target_mask": [bool(x) for x in mask],
                 }
+        if strict and len(restored) != len(state):
+            raise ValueError("verified replay would lose entries on resume; check capacity, budget and masks")
+        self._entries = restored
+
+    def check_eval_disjoint(self, eval_path: Path) -> None:
+        """Check legacy replay identities in addition to release-wide decontamination."""
+        replay_ids = {key.rsplit(":", 2)[0] for key in self._entries}
+        with eval_path.open(encoding="utf-8") as stream:
+            for line in stream:
+                task = json.loads(line)
+                for record in (task, {"prompt": task["prompt"]}):
+                    if self._task_key(record).rsplit(":", 2)[0] in replay_ids:
+                        raise ValueError(f"fixed evaluation task overlaps verified replay: {task['task_id']}")
 
 
 def _build_kl_probes(
@@ -614,6 +664,7 @@ def _run_wave_ppo_updates(
     sft_replay_weight: float,
     cpt_replay: ShardTokenStream | None,
     cpt_replay_weight: float,
+    targeted_replay: TargetedReplay | None = None,
     verified_replay: VerifiedTrajectoryReplayBuffer | None = None,
     verified_replay_weight: float = 0.0,
     replay_rng: random.Random | None = None,
@@ -639,10 +690,13 @@ def _run_wave_ppo_updates(
     max_pack_tokens: int = runtime.RL_MAX_PACK_TOKENS,
     enable_hmr: bool = True,
     replay_moe: bool = True,
+    policy_tokens_by_group: list[int] | None = None,
 ) -> tuple[float, float, float, bool, dict[str, float]]:
     """Run policy epochs with sampled-action k3 regularization and independent full-KL control probes."""
+    if policy_tokens_by_group is not None:
+        policy_tokens_by_group[:] = [0] * len(signal_groups)
     packed_groups: list[dict[str, Any]] = []
-    for eps, ep_advs, t_advs in signal_groups:
+    for group_index, (eps, ep_advs, t_advs) in enumerate(signal_groups):
         mbs = _build_packed_microbatches(
             eps,
             ep_advs,
@@ -651,7 +705,9 @@ def _run_wave_ppo_updates(
             require_behavior_logprobs=not use_packed_old_logprobs,
             max_pack_tokens=max_pack_tokens,
         )
-        packed_groups.extend(mbs)
+        for mb in mbs:
+            mb["group_index"] = group_index
+            packed_groups.append(mb)
 
     replay_enabled = (
         (sft_replay is not None and sft_replay_weight > 0.0)
@@ -692,8 +748,10 @@ def _run_wave_ppo_updates(
         total_policy_toks / (n_episodes * policy_reference_tokens)
         if packed_groups else 1.0
     )
-    replay_loss_val = 0.0
+    replay_ce: dict[str, float] = {}
     agg_metrics: dict[str, float] = {}
+    if packed_groups:
+        agg_metrics["policy_scale"] = policy_scale
     has_replay_ctx = hasattr(engine, "sweep2_replay_context")
 
     for ep_i in range(n_epochs):
@@ -711,6 +769,7 @@ def _run_wave_ppo_updates(
         epoch_tim_abs = 0.0
         epoch_tim_max = 0.0
         epoch_mis_drop = 0.0
+        kept_by_group = [0] * len(signal_groups)
         epoch_halt_flip = 0.0
         epoch_train_loops = 0.0
 
@@ -762,32 +821,47 @@ def _run_wave_ppo_updates(
                 epoch_kl_rt += float(m_g.get("kl_rollout_train", 0.0)) * mb_w
                 epoch_tim_abs += float(m_g.get("abs_tim_diff", 0.0)) * mb_w
                 epoch_tim_max = max(epoch_tim_max, float(m_g.get("max_tim_diff", 0.0)))
-                epoch_mis_drop += float(m_g.get("mis_drop_frac", 0.0)) * mb_w
+                mis_drop = float(m_g.get("mis_drop_frac", 0.0))
+                epoch_mis_drop += mis_drop * mb_w
+                # Turn weights are token counts. Recover integer keep counts
+                # and count each source prompt once across all its microbatches.
+                kept_tokens = round((1.0 - mis_drop) * mb_toks)
+                kept_by_group[pg["group_index"]] += kept_tokens
                 epoch_halt_flip += float(getattr(engine, "last_sweep2_halt_flip_rate", 0.0)) * mb_w
                 epoch_train_loops += float(pg.get("train_mean_loops", 0.0)) * mb_w
                 has_obj = True
 
         # A wave fully rejected by MIS must not consume replay data or an update.
-        if epoch_mis_drop >= 1.0 - 1e-7:
+        if packed_groups and not any(kept_by_group):
             optimizer.zero_grad(set_to_none=True)
-            return 0.0, 0.0, 0.0, False, {"mis_drop_frac": 1.0}
+            if did_any_update:
+                break
+            return 0.0, 0.0, 0.0, False, {"mis_drop_frac": 1.0, "effective_groups": 0.0}
 
         # Apply anti-forgetting SFT/CPT replay once per wave (on PPO epoch 0)
         if ep_i == 0:
+            # Replay only contributes CE. Skip unused vocabulary accuracy
+            # reductions and their host synchronizations in CUDA kernels.
+            ce_options = {"compute_accuracy": False} if dev.type == "cuda" else {}
+            # Resolve the mix after MIS rejection and once per wave. Ordinary
+            # stream cursors advance only when their batches are consumed.
+            pair = targeted_replay.next_pair(dev) if targeted_replay is not None else None
             if sft_replay is not None and sft_replay_weight > 0.0:
-                inp_r, packed_r, sched_r, tgt_r = sft_replay.next_batch(dev, seq_len=4096)
+                inp_r, packed_r, sched_r, tgt_r = (
+                    pair[0] if pair is not None else sft_replay.next_batch(dev, seq_len=4096)
+                )
                 if tgt_r.numel() > 0:
                     engine.configure_long_context_chunking(inp_r.numel() > runtime.DENSE_TOKEN_LIMIT)
                     h_r = engine.forward_packed(packed_r, sched_r, input_ids=inp_r)
                     rloss, _ = sharded_tied_ce_loss(
-                        h_r[sched_r.loss_subindices], tgt_r, engine.core.embed_tokens.weight
+                        h_r[sched_r.loss_subindices], tgt_r, engine.core.embed_tokens.weight, **ce_options
                     )
                     (rloss * sft_replay_weight).backward()
-                    replay_loss_val += float(rloss.item())
+                    replay_ce["sft_ce"] = float(rloss.item())
                     has_obj = True
 
             if cpt_replay is not None and cpt_replay_weight > 0.0:
-                arr = cpt_replay.next_chunk()
+                arr = pair[1] if pair is not None else cpt_replay.next_chunk()
                 arr_t = torch.from_numpy(arr).to(device=dev, dtype=torch.long)
                 inp_c, tgt_c = arr_t[:-1], arr_t[1:]
                 packed_c, pm_c = build_eos_isolated_pt_batch(inp_c, eos_id, dev)
@@ -796,10 +870,10 @@ def _run_wave_ppo_updates(
                     sched_c = build_sweep2_schedule(packed_c, pm_c)
                     h_c = engine.forward_packed(packed_c, sched_c, input_ids=inp_c)
                     closs, _ = sharded_tied_ce_loss(
-                        h_c[sched_c.loss_subindices], tgt_c[pm_c], engine.core.embed_tokens.weight
+                        h_c[sched_c.loss_subindices], tgt_c[pm_c], engine.core.embed_tokens.weight, **ce_options
                     )
                     (closs * cpt_replay_weight).backward()
-                    replay_loss_val += float(closs.item())
+                    replay_ce["cpt_ce"] = float(closs.item())
                     has_obj = True
 
             if (
@@ -807,9 +881,13 @@ def _run_wave_ppo_updates(
                 and len(verified_replay) > 0
                 and verified_replay_weight > 0.0
             ):
+                sample_options = {}
+                if getattr(targeted_replay, "has_transfer", False) is True:
+                    sample_options = {"exclude_answer_only": True, "stats": agg_metrics}
                 v_batch = verified_replay.sample_batch(
                     replay_rng or random.Random(kl_probe_seed),
                     dev,
+                    **sample_options,
                 )
                 if v_batch is not None:
                     inp_v, packed_v, sched_v, tgt_v = v_batch
@@ -817,10 +895,10 @@ def _run_wave_ppo_updates(
                         engine.configure_long_context_chunking(inp_v.numel() > runtime.DENSE_TOKEN_LIMIT)
                         h_v = engine.forward_packed(packed_v, sched_v, input_ids=inp_v)
                         vloss, _ = sharded_tied_ce_loss(
-                            h_v[sched_v.loss_subindices], tgt_v, engine.core.embed_tokens.weight
+                            h_v[sched_v.loss_subindices], tgt_v, engine.core.embed_tokens.weight, **ce_options
                         )
                         (vloss * verified_replay_weight).backward()
-                        replay_loss_val += float(vloss.item())
+                        replay_ce["online_ce"] = float(vloss.item())
                         has_obj = True
 
         if has_obj:
@@ -832,7 +910,14 @@ def _run_wave_ppo_updates(
                 engine.sweep2_moe.reset_step_stats()
             did_any_update = True
             last_pg_loss = epoch_pg
-            agg_metrics = {
+            # Match the aggregate metrics: count the last accepted epoch once,
+            # even when a prompt spans multiple microbatches or PPO epochs.
+            if policy_tokens_by_group is not None:
+                policy_tokens_by_group[:] = kept_by_group
+            grad_norm = float(gn.item()) if torch.is_tensor(gn) else float(gn)
+            if ep_i == 0:
+                agg_metrics["first_grad_norm"] = grad_norm
+            agg_metrics.update({
                 "kl_div": epoch_kl,
                 "clip_frac": epoch_clip,
                 "clip_low_frac": epoch_clip_low,
@@ -843,19 +928,28 @@ def _run_wave_ppo_updates(
                 "abs_tim_diff": epoch_tim_abs,
                 "max_tim_diff": epoch_tim_max,
                 "mis_drop_frac": epoch_mis_drop,
+                "effective_groups": float(sum(n > 0 for n in kept_by_group)),
+                "effective_tokens": float(sum(kept_by_group)),
                 "halt_flip_rate": epoch_halt_flip,
                 "train_mean_loops": epoch_train_loops,
                 "microbatches": float(len(packed_groups)),
-                "grad_norm": float(gn.item()) if torch.is_tensor(gn) else float(gn),
+                "grad_norm": grad_norm,
                 "ppo_epochs_run": float(ep_i + 1),
-            }
+            })
             if kl_probes:
                 control_kl = _measure_probe_kl(engine, kl_probes)
                 agg_metrics["control_kl"] = control_kl
                 if kl_target > 0.0 and control_kl > 3.0 * kl_target:
                     break
 
-    return last_pg_loss, total_policy_toks, replay_loss_val, did_any_update, agg_metrics
+    if replay_ce:
+        agg_metrics.update(replay_ce)
+        agg_metrics["weighted_replay_ce"] = (
+            sft_replay_weight * replay_ce.get("sft_ce", 0.0)
+            + cpt_replay_weight * replay_ce.get("cpt_ce", 0.0)
+            + verified_replay_weight * replay_ce.get("online_ce", 0.0)
+        )
+    return last_pg_loss, total_policy_toks, sum(replay_ce.values(), 0.0), did_any_update, agg_metrics
 
 
 def _prune_old_step_checkpoints(out_dir: Path, *, keep_last: int) -> None:
@@ -989,6 +1083,7 @@ def _save_rl_checkpoint(
     if ckpt_dir.exists():
         raise FileExistsError(f"RL checkpoint already exists: {ckpt_dir}")
 
+    sampler_bytes = json.dumps(sampler.state_dict(), separators=(",", ":")).encode("utf-8")
     train_state = {
         "step": int(step),
         "rollout_round": step if rollout_round is None else rollout_round,
@@ -1005,6 +1100,7 @@ def _save_rl_checkpoint(
             "task_count": len(sampler.tasks),
             "seed": sampler.seed,
             "sampler_type": type(sampler).__name__,
+            "sampler_state_sha256": hashlib.sha256(sampler_bytes).hexdigest(),
         },
     }
     with tempfile.TemporaryDirectory(prefix=f".{ckpt_dir.name}-", dir=out_dir) as temporary:
@@ -1014,11 +1110,9 @@ def _save_rl_checkpoint(
             staging,
             step=step,
             bridge_parent=bridge_parent,
-            extra_meta={"sampler": type(sampler).__name__},
+            extra_meta={"sampler": type(sampler).__name__, "rollout_round": train_state["rollout_round"]},
         )
-        (staging / "sampler_state.json").write_text(
-            json.dumps(sampler.state_dict(), indent=2), encoding="utf-8"
-        )
+        (staging / "sampler_state.json").write_bytes(sampler_bytes)
         if warp_anchor is not None:
             save_file(warp_anchor.state_dict_tensors(), str(staging / "warp_state.safetensors"))
         torch.save(train_state, staging / "train_state.pt")
@@ -1041,6 +1135,99 @@ def _parse_track_weights(raw: str | None) -> dict[str, float]:
         k, v = pair.split("=", 1)
         out[k.strip()] = float(v.strip())
     return out
+
+
+def _build_task_sampler(
+    args: argparse.Namespace,
+    resume_state: dict[str, Any] | None,
+) -> StratifiedCompetenceRLSampler | TieredRLTaskSampler:
+    """Resolve the curriculum and validate its lineage before allocating the model."""
+    tiers = tuple(int(x.strip()) for x in args.tiers.split(",") if x.strip())
+    admitted = args.admitted_rl_dir is not None
+    if args.sampler == "stratified":
+        sampler: StratifiedCompetenceRLSampler | TieredRLTaskSampler = StratifiedCompetenceRLSampler(
+            args.admitted_rl_dir if admitted else args.rl_dir,
+            admitted=admitted,
+            tiers=tiers,
+            agentic_tasks_path=args.agentic_tasks_path,
+            track_weights=_parse_track_weights(args.track_weights),
+            parametric_math_prob=args.parametric_math_prob,
+            seed=args.seed,
+        )
+    else:
+        sampler = TieredRLTaskSampler(args.rl_dir, tiers=tiers, seed=args.seed)
+    if resume_state is None:
+        return sampler
+
+    raw = (args.resume_checkpoint / "sampler_state.json").read_bytes()
+    metadata = resume_state.get("metadata", {})
+    expected_digest = metadata.get("sampler_state_sha256")
+    if expected_digest is not None and hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise ValueError("sampler state does not belong to this training checkpoint")
+    saved = json.loads(raw)
+    source = sampler
+    if args.migrate_curriculum:
+        # An admitted source already contains its workspace tasks. Opening it
+        # as a legacy corpus would add a second task stream and lose its cursors.
+        source = StratifiedCompetenceRLSampler(
+            args.rl_dir,
+            admitted=saved.get("config", {}).get("admitted", False),
+            tiers=tuple(metadata["tiers"]),
+            agentic_tasks_path=args.agentic_tasks_path,
+            seed=args.seed,
+        )
+    source.load_state_dict(saved)
+    if admitted:
+        if (
+            metadata["sampler_type"] != type(source).__name__
+            or metadata["task_count"] != len(source.tasks)
+            or metadata["seed"] != source.seed
+            or args.seed != source.seed
+            or tuple(metadata["tiers"]) != source.tiers
+        ):
+            raise ValueError("sampler source, seed or tiers differ from the training checkpoint")
+        if source.admitted and expected_digest is None:
+            raise ValueError("verified checkpoint is missing its sampler state digest")
+        if args.migrate_curriculum:
+            sampler.migrate_curriculum(source)
+    return sampler
+
+
+def _check_verified_resume(args: argparse.Namespace, state: dict[str, Any]) -> None:
+    """A weights-only or partial recovery would change the learning trajectory."""
+    required = ["step", "rollout_round", "optimizer", "kl_controller", "python_rng", "torch_rng", "metadata"]
+    if args.sft_replay_weight > 0.0:
+        required.append("sft_replay")
+    if args.cpt_replay_weight > 0.0:
+        required.append("cpt_replay")
+    missing = [key for key in required if state.get(key) is None]
+    round_state = state.get("round_state") or {}
+    for key in ("empty_rounds", "k_schedule_index", "kl_probe_episodes", "verified_replay", "verified_replay_rng"):
+        if round_state.get(key) is None:
+            missing.append(f"round_state.{key}")
+    if torch.cuda.is_available() and not state.get("cuda_rng"):
+        missing.append("cuda_rng")
+    if not args.no_warp_anchor and args.kl_beta > 0 and not (args.resume_checkpoint / "warp_state.safetensors").is_file():
+        missing.append("warp_state.safetensors")
+    if missing:
+        raise ValueError(f"incomplete RL resume state: {', '.join(missing)}")
+    manifest = json.loads((args.resume_checkpoint / "manifest.json").read_text(encoding="utf-8"))
+    metadata = manifest.get("metadata", {})
+    # Older checkpoints recorded the round in train_state.pt only.
+    if (
+        manifest.get("schema") != CHECKPOINT_SCHEMA
+        or manifest.get("model", {}).get("file") != "model.safetensors"
+        or manifest.get("step") != state["step"]
+        or metadata.get("sampler") != state["metadata"]["sampler_type"]
+        or metadata.get("rollout_round", state["rollout_round"]) != state["rollout_round"]
+    ):
+        raise ValueError("RL checkpoint manifest disagrees with the training state")
+    replay_config = round_state.get("verified_replay_config")
+    if replay_config and (
+        replay_config["capacity"] != args.verified_rl_buffer_size
+        or replay_config["max_episode_tokens"] != args.max_episode_tokens
+    ):
+        raise ValueError("verified replay capacity or episode budget changed on resume")
 
 
 def _sample_intact_prompts(
@@ -1170,6 +1357,27 @@ def main() -> None:
     )
     parser.add_argument("--rl-dir", type=Path, default=DEFAULT_RL_DIR)
     parser.add_argument(
+        "--admitted-rl-dir", type=Path,
+        help="Use only this verified release's train split, disabling external tasks and runtime variants.",
+    )
+    parser.add_argument(
+        "--migrate-curriculum", action="store_true",
+        help="Transfer the curriculum from --rl-dir to a verified release. Verified sources keep their family cursors.",
+    )
+    parser.add_argument(
+        "--fixed-eval-every", type=int,
+        help="Save and evaluate every N policy updates (0 disables, defaults to the saved setting or 0).",
+    )
+    parser.add_argument("--fixed-eval-out", type=Path, help="Defaults to <out-dir>/fixed-eval.")
+    parser.add_argument(
+        "--fixed-eval-on-resume", action="store_true",
+        help="Evaluate the incoming full checkpoint before the first rollout, even off the periodic schedule.",
+    )
+    parser.add_argument(
+        "--fixed-eval-per-track", type=int,
+        help="Fixed evaluation subset per track (0 runs all, defaults to the saved setting or 0).",
+    )
+    parser.add_argument(
         "--agentic-tasks-path",
         type=Path,
         default=DEFAULT_AGENTIC_TASKS_PATH,
@@ -1198,6 +1406,10 @@ def main() -> None:
     parser.add_argument("--sft-replay-weight", type=float, default=0.10)
     parser.add_argument("--cpt-dir", type=Path, default=DEFAULT_CPT_DIR)
     parser.add_argument("--cpt-replay-weight", type=float, default=0.05)
+    parser.add_argument(
+        "--targeted-replay-dir", type=Path,
+        help="Use prepared weak-domain examples in half of the existing SFT and CPT replay batches.",
+    )
     parser.add_argument(
         "--verified-rl-replay-weight",
         type=float,
@@ -1343,6 +1555,14 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=20261220)
     args = parser.parse_args()
 
+    if args.admitted_rl_dir is not None and args.sampler != "stratified":
+        parser.error("--admitted-rl-dir requires --sampler stratified")
+    if args.migrate_curriculum and (args.resume_checkpoint is None or args.admitted_rl_dir is None):
+        parser.error("--migrate-curriculum requires --resume-checkpoint and --admitted-rl-dir")
+    if (args.fixed_eval_every or 0) < 0 or (args.fixed_eval_per_track or 0) < 0:
+        parser.error("--fixed-eval-every and --fixed-eval-per-track must be nonnegative")
+    if args.fixed_eval_on_resume and args.resume_checkpoint is None:
+        parser.error("--fixed-eval-on-resume requires --resume-checkpoint")
     if (
         args.sft_replay_weight < 0.0
         or args.cpt_replay_weight < 0.0
@@ -1399,6 +1619,48 @@ def main() -> None:
             "use --init-checkpoint for a weights-only start"
         )
 
+    state = None
+    round_state: dict[str, Any] = {}
+    if args.resume_checkpoint is not None:
+        if not (args.resume_checkpoint / "sampler_state.json").is_file():
+            parser.error(f"sampler state is missing from {args.resume_checkpoint}")
+        if args.migrate_curriculum and args.out_dir.resolve() == args.resume_checkpoint.parent.resolve():
+            print("[migration] source checkpoint shares this run's retention policy", flush=True)
+        state = torch.load(args.resume_checkpoint / "train_state.pt", map_location="cpu", weights_only=False)
+        if args.admitted_rl_dir is not None:
+            _check_verified_resume(args, state)
+        round_state = state.get("round_state") or {}
+
+    targeted_replay = TargetedReplay.restore(
+        args.targeted_replay_dir, round_state.get("targeted_replay"), args.eos_id,
+        extend=args.migrate_curriculum,
+    )
+    if targeted_replay is not None:
+        if args.sft_replay_weight <= 0 or args.cpt_replay_weight <= 0:
+            parser.error("targeted replay requires positive SFT and CPT replay weights")
+        print(f"[targeted replay] {targeted_replay.directory} draws={targeted_replay.draws}", flush=True)
+
+    eval_state = round_state.get("fixed_eval") or {}
+    if args.fixed_eval_every is None:
+        args.fixed_eval_every = int(eval_state.get("every", 0))
+    if args.fixed_eval_per_track is None:
+        args.fixed_eval_per_track = int(eval_state.get("per_track", 0))
+    if args.fixed_eval_out is None:
+        args.fixed_eval_out = Path(eval_state.get("out_dir", args.out_dir / "fixed-eval"))
+    eval_enabled = args.fixed_eval_every > 0 or args.fixed_eval_on_resume
+    if eval_enabled and args.admitted_rl_dir is None:
+        parser.error("fixed evaluation requires --admitted-rl-dir")
+    sampler = _build_task_sampler(args, state)
+    verified_replay = VerifiedTrajectoryReplayBuffer(
+        capacity=args.verified_rl_buffer_size,
+        max_episode_tokens=args.max_episode_tokens,
+    )
+    verified_replay.load_state_dict(
+        round_state.get("verified_replay", []), strict=args.admitted_rl_dir is not None,
+    )
+    if args.admitted_rl_dir is not None and len(verified_replay):
+        verified_replay.check_eval_disjoint(args.admitted_rl_dir / "eval.jsonl")
+
     runtime.configure_torch(torch)
     bridge_parent = args.omni_bridge_parent or args.init_checkpoint
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -1412,6 +1674,17 @@ def main() -> None:
     tok = AutoTokenizer.from_pretrained(str(args.tokenizer_dir), trust_remote_code=True, local_files_only=True)
     im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
     eos_ids = frozenset({int(x) for x in (tok.eos_token_id, im_end_id) if x is not None and int(x) >= 0})
+    evaluator = None
+    if eval_enabled:
+        from src.rl_v3.evaluation import FixedRLEvaluator
+
+        evaluator = FixedRLEvaluator(
+            data_dir=args.admitted_rl_dir,
+            out_dir=args.fixed_eval_out,
+            tok=tok,
+            per_track=args.fixed_eval_per_track,
+            knowledge_db=args.knowledge_db,
+        )
 
     k_schedule = parse_k_schedule(
         args.pass2_loops,
@@ -1453,34 +1726,14 @@ def main() -> None:
             pin_memory=(dev.type == "cuda"),
         )
 
-    tiers = tuple(int(x.strip()) for x in args.tiers.split(",") if x.strip())
-    if args.sampler == "stratified":
-        sampler: StratifiedCompetenceRLSampler | TieredRLTaskSampler = StratifiedCompetenceRLSampler(
-            args.rl_dir,
-            tiers=tiers,
-            agentic_tasks_path=args.agentic_tasks_path if args.agentic_tasks_path.is_file() else None,
-            track_weights=_parse_track_weights(args.track_weights),
-            parametric_math_prob=args.parametric_math_prob,
-            seed=args.seed,
-        )
-    else:
-        sampler = TieredRLTaskSampler(args.rl_dir, tiers=tiers, seed=args.seed)
-
     start_step = 0
     rollout_round = 0
-    round_state: dict[str, Any] = {}
-    if args.resume_checkpoint is not None:
-        sampler_state_path = args.resume_checkpoint / "sampler_state.json"
-        if not sampler_state_path.is_file():
-            parser.error(f"sampler state is missing from resume checkpoint: {sampler_state_path}")
-        sampler.load_state_dict(json.loads(sampler_state_path.read_text(encoding="utf-8")))
-        state = torch.load(args.resume_checkpoint / "train_state.pt", map_location="cpu", weights_only=False)
+    if state is not None:
         optimizer.load_state_dict(state["optimizer"])
         if isinstance(state.get("kl_controller"), dict):
             kl_controller.load_state_dict(state["kl_controller"])
         start_step = int(state["step"])
         rollout_round = int(state.get("rollout_round", start_step))
-        round_state = state.get("round_state") or {}
         rng.setstate(state["python_rng"])
         torch.set_rng_state(state["torch_rng"])
         if state.get("cuda_rng") and torch.cuda.is_available():
@@ -1488,7 +1741,11 @@ def main() -> None:
         warp_path = args.resume_checkpoint / "warp_state.safetensors"
         if warp_anchor is not None and warp_path.is_file():
             warp_anchor.load_state_dict_tensors(load_file(str(warp_path), device="cpu"))
-        print(f"[resume] {args.resume_checkpoint} at step {start_step}, round {rollout_round} (kl_beta={kl_controller.beta:.4f})", flush=True)
+        print(
+            f"[resume] {args.resume_checkpoint} at step {start_step}, round {rollout_round} "
+            f"(kl_beta={kl_controller.beta:.4f}, verified_replay={len(verified_replay)})",
+            flush=True,
+        )
 
     sft_replay = (
         SFTv3ReplayStream(args.sft_v3_dir, args.tokenizer_dir, seed=args.seed)
@@ -1500,7 +1757,7 @@ def main() -> None:
         if args.cpt_replay_weight > 0.0 and (args.cpt_dir / "manifest.json").is_file()
         else None
     )
-    if args.resume_checkpoint is not None:
+    if state is not None:
         if sft_replay is not None and state.get("sft_replay") is not None:
             sft_replay.load_state_dict(state["sft_replay"])
         if cpt_replay is not None and state.get("cpt_replay") is not None:
@@ -1546,23 +1803,22 @@ def main() -> None:
     tasks_per_step = args.tasks_per_step
     use_kl_probes = args.kl_beta > 0.0 and args.kl_target > 0.0
     kl_probe_episodes: list[dict[str, Any]] = round_state.get("kl_probe_episodes", [])
-    verified_replay = VerifiedTrajectoryReplayBuffer(
-        capacity=args.verified_rl_buffer_size,
-        max_episode_tokens=args.max_episode_tokens,
-    )
-    verified_replay.load_state_dict(round_state.get("verified_replay", []))
     verified_replay_rng = random.Random(args.seed + 31337 + rollout_round)
     if "verified_replay_rng" in round_state:
         verified_replay_rng.setstate(round_state["verified_replay_rng"])
+    total_generated = int(round_state.get("total_generated", 0))
+    total_effective = int(round_state.get("total_effective", 0))
+    last_eval_step = int(eval_state.get("last_completed_step", -1))
+    del round_state
     stop_requested = False
 
     def request_stop(_signum: int, _frame: Any) -> None:
         nonlocal stop_requested
         stop_requested = True
 
-    def save_progress() -> None:
+    def save_progress() -> Path:
         nonlocal last_saved_round
-        _save_rl_checkpoint(
+        checkpoint = _save_rl_checkpoint(
             engine,
             optimizer,
             sampler,
@@ -1585,13 +1841,58 @@ def main() -> None:
                 ] if empty_rounds else [],
                 "verified_replay": verified_replay.state_dict(),
                 "verified_replay_rng": verified_replay_rng.getstate(),
+                "targeted_replay": targeted_replay.state_dict() if targeted_replay is not None else None,
+                "verified_replay_config": {
+                    "capacity": verified_replay.capacity,
+                    "max_episode_tokens": verified_replay.max_episode_tokens,
+                },
+                "total_generated": total_generated,
+                "total_effective": total_effective,
+                "fixed_eval": {
+                    "every": args.fixed_eval_every,
+                    "per_track": args.fixed_eval_per_track,
+                    "out_dir": str(args.fixed_eval_out.resolve()),
+                    "last_completed_step": last_eval_step,
+                },
             },
         )
         last_saved_round = rollout_round
+        return checkpoint
+
+    def evaluation_due() -> bool:
+        return (
+            args.fixed_eval_every > 0
+            and step > 0
+            and step % args.fixed_eval_every == 0
+            and step > last_eval_step
+            and empty_rounds == 0
+        )
+
+    def evaluate_checkpoint(checkpoint: Path) -> None:
+        nonlocal last_eval_step
+        if evaluator is None or stop_requested or time.monotonic() >= deadline:
+            return
+        result = evaluator.evaluate(
+            checkpoint=checkpoint,
+            engine=engine,
+            resources=resources,
+            dev=dev,
+            should_stop=lambda: stop_requested or time.monotonic() >= deadline,
+        )
+        if result is not None:
+            last_eval_step = step
+            print(f"[fixed-eval] step={step} {json.dumps(result['overall'])}", flush=True)
+        if dev.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(dev)
 
     previous_handler = signal.signal(signal.SIGTERM, request_stop)
     try:
+        # Evaluation is idempotent for a given checkpoint. A stop after the
+        # atomic save but before publication of its report resumes here.
+        if args.resume_checkpoint is not None and (args.fixed_eval_on_resume or evaluation_due()):
+            evaluate_checkpoint(args.resume_checkpoint)
         while step < args.max_steps and not stop_requested and time.monotonic() < deadline:
+            round_start = time.monotonic()
             rollout_round += 1
             lr_scale = cosine_warmup_lr_scale(
                 step + 1, args.max_steps, warmup_steps=args.warmup_steps, min_lr_ratio=args.min_lr_ratio
@@ -1607,6 +1908,10 @@ def main() -> None:
             all_wave_eps: list[dict[str, Any]] = []
             wave_tasks: list[dict[str, Any]] = []
             by_track: dict[str, dict[str, int]] = {}
+            by_source: dict[str, dict[str, int]] = {}
+            signal_stats = []
+            band_groups = [0] * len(SUCCESS_BAND_WEIGHTS)
+            band_mixed = [0] * len(SUCCESS_BAND_WEIGHTS)
             skipped_prompts = 0
             long_prompts = 0
             attempts = 0
@@ -1641,6 +1946,8 @@ def main() -> None:
                     all_wave_eps.extend(grp)
                     rew = [float(ep["reward"]) for ep in grp]
                     sampler.record_outcome(t_obj, rew)
+                    if targeted_replay is not None:
+                        targeted_replay.record_outcome(t_obj, rew)
                     verified_replay.consider_group(t_obj, grp)
                     ep_advs, turn_advs, sig = compute_turn_credit_advantages(
                         rew,
@@ -1648,22 +1955,40 @@ def main() -> None:
                         turn_credit_beta=args.turn_credit_beta,
                         ahpo_neg_scale_min=args.ahpo_neg_scale_min,
                     )
-                    if sig:
-                        signal_groups.append((grp, ep_advs, turn_advs))
+                    source = t_obj.get("source_dataset") or t_obj.get("source_id") or "unknown"
+                    source_counts = by_source.setdefault(source, {})
+                    if "curriculum_band" in t_obj:
+                        # Use the pre-outcome band; the EMA may have just moved.
+                        band = t_obj["curriculum_band"]
+                        band_groups[band] += 1
+                        band_mixed[band] += int(sig)
                     mode = "direct" if t_obj["direct_answer"] else "tools"
                     counts = by_track.setdefault(f"{t_obj['rl_track']}:{mode}", {
-                        "groups": 0, "mixed": 0, "episodes": 0, "correct": 0,
                         "truncated": 0, "truncated_tool": 0, "tokens": 0,
                         "ended_on_tool_call": 0, "protocol_errors": 0,
                     })
-                    counts["groups"] += 1
-                    counts["mixed"] += int(sig)
-                    counts["episodes"] += len(grp)
-                    counts["correct"] += int(sum(rew))
-                    counts["truncated"] += sum(ep["truncated"] for ep in grp)
-                    counts["truncated_tool"] += sum(ep["truncated"] and ep["ended_on_tool_call"] for ep in grp)
+                    if sig:
+                        signal_groups.append((grp, ep_advs, turn_advs))
+                        signal_stats.append((counts, source_counts))
+                    for summary in (counts, source_counts):
+                        summary["groups"] = summary.get("groups", 0) + 1
+                        summary["mixed"] = summary.get("mixed", 0) + int(sig)
+                        summary["all_wrong"] = summary.get("all_wrong", 0) + int(not any(rew))
+                        summary["episodes"] = summary.get("episodes", 0) + len(grp)
+                        summary["correct"] = summary.get("correct", 0) + int(sum(rew))
+                        summary.setdefault("effective_groups", 0)
+                        summary.setdefault("policy_tokens", 0)
+                    counts["truncated"] += sum(_episode_was_truncated(ep) for ep in grp)
+                    counts["truncated_tool"] += sum(
+                        (ep["truncated"] or ep["budget_exhausted"]) and ep["ended_on_tool_call"] for ep in grp
+                    )
                     counts["ended_on_tool_call"] += sum(ep["ended_on_tool_call"] for ep in grp)
                     counts["protocol_errors"] += sum(ep["protocol_errors"] for ep in grp)
+                    for key in (*BUDGET_HIT_FIELDS, "tool_calls"):
+                        counts[key] = counts.get(key, 0) + sum(ep[key] for ep in grp)
+                    if t_obj["rl_track"] == "swe_workspace":
+                        for key in ("workspace_edited", "tested_after_edit"):
+                            counts[key] = counts.get(key, 0) + sum(ep[key] for ep in grp)
                     counts["tokens"] += sum(sum(ep["turn_token_counts"]) for ep in grp)
                 if len(signal_groups) >= target_sig or stop_requested or time.monotonic() >= deadline:
                     break
@@ -1671,6 +1996,7 @@ def main() -> None:
             _set_optimizer_lr_scale(optimizer, base_lrs, lr_scale)
 
             cur_kl_beta = kl_controller.beta if args.kl_beta > 0.0 else 0.0
+            policy_tokens_by_group: list[int] = []
             pg_loss_val, policy_toks, rep_loss_val, did_update, step_metrics = _run_wave_ppo_updates(
                 engine,
                 optimizer,
@@ -1679,6 +2005,8 @@ def main() -> None:
                 sft_replay_weight=args.sft_replay_weight,
                 cpt_replay=cpt_replay,
                 cpt_replay_weight=args.cpt_replay_weight,
+                targeted_replay=targeted_replay,
+                policy_tokens_by_group=policy_tokens_by_group,
                 verified_replay=verified_replay,
                 verified_replay_weight=args.verified_rl_replay_weight,
                 replay_rng=verified_replay_rng,
@@ -1706,6 +2034,10 @@ def main() -> None:
                 replay_moe=replay_moe,
             )
 
+            for stats, tokens in zip(signal_stats, policy_tokens_by_group, strict=True):
+                for summary in stats:
+                    summary["effective_groups"] += int(tokens > 0)
+                    summary["policy_tokens"] += tokens
             policy_updated = did_update and policy_toks > 0.0
             if policy_updated:
                 step += 1
@@ -1741,6 +2073,10 @@ def main() -> None:
 
             wave_diag = _compute_wave_diversity_and_drift_metrics(all_wave_eps)
             generated_tokens = sum(bucket["tokens"] for bucket in by_track.values())
+            effective_groups = int(step_metrics.get("effective_groups", 0)) if policy_updated else 0
+            total_generated += generated_tokens
+            total_effective += effective_groups
+            round_s = time.monotonic() - round_start
             log_rec = {
                 "step": step,
                 "rollout_round": rollout_round,
@@ -1749,8 +2085,17 @@ def main() -> None:
                 "skipped_prompts": skipped_prompts,
                 "generated_tokens": generated_tokens,
                 "signal_groups_per_mtok": round(1e6 * len(signal_groups) / max(1, generated_tokens), 4),
+                "effective_groups": effective_groups,
+                "effective_groups_per_mtok": round(1e6 * effective_groups / max(1, generated_tokens), 4),
+                "effective_policy_tokens": int(step_metrics.get("effective_tokens", 0)),
+                "total_generated": total_generated,
+                "total_effective": total_effective,
+                "total_effective_groups_per_mtok": round(1e6 * total_effective / max(1, total_generated), 4),
+                "round_s": round(round_s, 3),
+                "generated_tokens_per_second": round(generated_tokens / max(round_s, 1e-6), 2),
                 "tracks": tracks_seen,
                 "by_track": by_track,
+                "by_source": by_source,
                 "sig_groups": len(signal_groups),
                 "total_groups": len(wave_tasks),
                 "k_spec": k_item.label,
@@ -1787,6 +2132,8 @@ def main() -> None:
                 "mc_entropy": round(step_metrics.get("mc_entropy", 0.0), 4),
                 "unique_resp_ratio": round(wave_diag["unique_resp_ratio"], 4),
                 "trunc_rate": round(wave_diag["trunc_rate"], 4),
+                "token_trunc_rate": round(wave_diag["token_trunc_rate"], 4),
+                "budget_exhausted_rate": round(wave_diag["budget_exhausted_rate"], 4),
                 "lean_waterfall_rate": round(wave_diag["lean_waterfall_rate"], 4),
                 "ppo_ep": int(step_metrics.get("ppo_epochs_run", 0)),
                 "lr_scale": round(lr_scale, 4),
@@ -1794,6 +2141,21 @@ def main() -> None:
                 "vram_gib": round(vram_gib, 2),
                 "elapsed_s": round(time.monotonic() - t0, 1),
             }
+            for name in ("policy_scale", "first_grad_norm", "sft_ce", "cpt_ce", "online_ce", "weighted_replay_ce"):
+                if name in step_metrics:
+                    log_rec[name] = round(step_metrics[name], 7)
+            if "online_candidates" in step_metrics:
+                log_rec["online_candidates"] = int(step_metrics["online_candidates"])
+                log_rec["online_sampled"] = int(step_metrics["online_sampled"])
+            if targeted_replay is not None and did_update:
+                log_rec["targeted_replay"] = targeted_replay.last_batch
+            if isinstance(sampler, StratifiedCompetenceRLSampler):
+                log_rec["curriculum"] = {
+                    "target": list(SUCCESS_BAND_WEIGHTS),
+                    "groups": band_groups,
+                    "mixed": band_mixed,
+                    "available_buckets": sampler.band_counts(),
+                }
             with metrics_path.open("a", encoding="utf-8") as mf:
                 mf.write(json.dumps(log_rec) + "\n")
 
@@ -1803,7 +2165,8 @@ def main() -> None:
                 control_kl_text = "n/a" if control_kl is None else f"{control_kl:.4f}"
                 print(
                     f"step={step}/{args.max_steps} round={rollout_round} updated={sig_pct:.0f}% "
-                    f"sig={len(signal_groups)}/{len(wave_tasks)} skipped={skipped_prompts} long={long_prompts} "
+                    f"sig={len(signal_groups)}/{len(wave_tasks)} effective={effective_groups} "
+                    f"skipped={skipped_prompts} long={long_prompts} "
                     f"{k_item.label} effK={mean_k:.2f} pass={pass_rate:.2f} r={mean_r:.3f} "
                     f"turns={mean_t:.2f} tools={mean_tools:.2f} leaks={cot_leaks} "
                     f"pg={pg_loss_val:.4f} kl={step_metrics.get('kl_div', 0.0):.4f}(b={kl_controller.beta:.3f}) "
@@ -1823,8 +2186,12 @@ def main() -> None:
                 )
             save_by_step = policy_updated and (step == 1 or step % args.save_every == 0)
             save_by_round = args.save_every_rounds > 0 and rollout_round - last_saved_round >= args.save_every_rounds
-            if save_by_step or save_by_round:
-                save_progress()
+            first_migrated_round = args.migrate_curriculum and rollout_round == start_round + 1
+            save_for_eval = policy_updated and evaluation_due()
+            if save_by_step or save_by_round or first_migrated_round or save_for_eval:
+                checkpoint = save_progress()
+                if save_for_eval:
+                    evaluate_checkpoint(checkpoint)
 
         if rollout_round > last_saved_round:
             save_progress()

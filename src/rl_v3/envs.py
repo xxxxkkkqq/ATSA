@@ -38,6 +38,7 @@ from src.agentic_rl import (
     DEFAULT_KNOWLEDGE_DB,
     HarnessSpec,
     OfflineKnowledgeSearch,
+    format_harness_action,
     format_search_serp,
     parse_harness_action,
     render_harness_system_prompt,
@@ -45,6 +46,9 @@ from src.agentic_rl import (
 )
 from src.rl_v3.sandbox import is_bwrap_available, run_sandboxed_python, run_sandboxed_shell
 from src.rl_v3.tasks import classify_rl_task_track
+from src.rl_v3.workspace_tasks import (
+    advance_tool_job, grade_modules, read_artifact, run_with_read_check, valid_modules,
+)
 from src.rlvr_verifiers import (
     DEFAULT_LEAN_BIN,
     FALLBACK_LEAN_BIN,
@@ -61,14 +65,13 @@ from src.rlvr_verifiers import (
 )
 
 _OPEN_TOOL_CALL_RE = re.compile(r"<tool_call>", re.IGNORECASE)
-_QWEN_XML_FN_RE = re.compile(
-    r"<tool_call>\s*<function=([^\s>]+)>\s*(.*?)\s*</function>\s*</tool_call>",
-    re.DOTALL | re.IGNORECASE,
-)
+_TOOL_PAYLOAD_RE = re.compile(r"<tool_call>\s*(?=\{|<function=)", re.IGNORECASE)
+_QWEN_XML_FN_RE = re.compile(r"<function=([^\s>]+)>\s*", re.IGNORECASE)
 _QWEN_XML_PARAM_RE = re.compile(
-    r"<parameter=([^\s>]+)>(.*?)</parameter>",
+    r"<parameter=([^\s>]+)>(.*?)</parameter>\s*",
     re.DOTALL | re.IGNORECASE,
 )
+_QWEN_XML_END_RE = re.compile(r"</function>\s*</tool_call>", re.IGNORECASE)
 _V4A_PATCH_BLOCK_RE = re.compile(
     r"(\*\*\*\s*Begin Patch\b.*?\*\*\*\s*End Patch)",
     re.DOTALL,
@@ -87,19 +90,37 @@ def truncate_tool_output(text: str, limit: int = 3600) -> str:
     return f"{text[:keep]}\n...[truncated {omitted} chars]...\n{text[-keep:]}"
 
 
-def is_chatml_tool_close(text: str) -> bool:
-    """A literal closing tag in a tool argument is part of the argument."""
-    opening = _OPEN_TOOL_CALL_RE.search(text)
+def _parse_qwen_xml_call(text: str, start: int) -> dict[str, Any] | None:
+    """Consume each parameter before looking for the outer closing tags."""
+    opening = _QWEN_XML_FN_RE.match(text, start)
     if opening is None:
-        return True
-    body = text[opening.end():].lstrip()
-    if body.lower().startswith("<function="):
-        return re.search(r"</function>\s*</tool_call>", body, re.IGNORECASE) is not None
-    if body.startswith("{"):
-        try:
-            json.JSONDecoder(strict=False).raw_decode(body)
-        except json.JSONDecodeError as exc:
-            return not exc.msg.startswith("Unterminated string")
+        return None
+    args = {}
+    pos = opening.end()
+    while param := _QWEN_XML_PARAM_RE.match(text, pos):
+        # A second action cannot supply a missing parameter terminator.
+        inner_close = _QWEN_XML_END_RE.search(text, pos, param.end())
+        if inner_close and _TOOL_PAYLOAD_RE.search(text, inner_close.end(), param.end()):
+            return None
+        args[param.group(1)] = re.sub(r"^\r?\n|\r?\n$", "", param.group(2))
+        pos = param.end()
+    closing = _QWEN_XML_END_RE.match(text, pos)
+    if not closing or _TOOL_PAYLOAD_RE.search(text, closing.end()):
+        return None
+    return {"name": opening.group(1), "arguments": args}
+
+
+def is_chatml_tool_close(text: str) -> bool:
+    """A closing tag in ordinary text or inside a tool argument is literal."""
+    opening = _TOOL_PAYLOAD_RE.search(text)
+    if opening is None:
+        return _OPEN_TOOL_CALL_RE.search(text) is not None
+    if text[opening.end()] == "<":
+        return _parse_qwen_xml_call(text, opening.end()) is not None
+    try:
+        json.JSONDecoder(strict=False).raw_decode(text, opening.end())
+    except json.JSONDecodeError as exc:
+        return not exc.msg.startswith("Unterminated string")
     return True
 
 
@@ -120,7 +141,7 @@ CODE_ALGO_SYSTEM_PROMPT = (
     "When verified, output the complete self-contained solution inside a single ```python ... ``` block without calling further tools."
 )
 
-SWE_WORKSPACE_SYSTEM_PROMPT = (
+_SWE_WORKSPACE_TOOLS = (
     "You are an autonomous software engineering agent operating in a stateful `/workspace` repository.\n"
     "Inspect `solution.py`, localize and repair defects, verify with tests, and finish cleanly.\n"
     "Available ChatML `<tool_call>` tools (emit at most one `<tool_call>` per turn):\n"
@@ -131,6 +152,8 @@ SWE_WORKSPACE_SYSTEM_PROMPT = (
     '- `<tool_call>{"name": "run_tests", "arguments": {}}</tool_call>`\n'
     '- `<tool_call>{"name": "run_python", "arguments": {"code": "<python snippet>"}}</tool_call>`\n'
     '- `<tool_call>{"name": "bash", "arguments": {"command": "<shell command in /workspace>"}}</tool_call>`\n'
+)
+SWE_WORKSPACE_SYSTEM_PROMPT = _SWE_WORKSPACE_TOOLS + (
     "Once `solution.py` passes your checks and handles edge cases, output your final ```python ... ``` solution (or final summary after updating `solution.py`) without any `<tool_call>`."
 )
 
@@ -158,24 +181,17 @@ def parse_chatml_tool_call(text: str) -> ParsedToolCall | None:
     """Parse a ChatML `<tool_call>{...}</tool_call>` into a canonical tool invocation."""
     obj: dict[str, Any] | None = None
     decoder = json.JSONDecoder(strict=False)
-    for tc_open in re.finditer(r"<tool_call>\s*(?=\{)", text, re.IGNORECASE):
+    for opening in _TOOL_PAYLOAD_RE.finditer(text):
+        if text[opening.end()] == "<":
+            obj = _parse_qwen_xml_call(text, opening.end())
+            break
         try:
-            cand_obj, end = decoder.raw_decode(text, tc_open.end())
+            cand_obj, end = decoder.raw_decode(text, opening.end())
         except json.JSONDecodeError:
             continue
         if isinstance(cand_obj, dict) and re.match(r"\s*</tool_call>", text[end:], re.IGNORECASE):
             obj = cand_obj
             break
-
-    if obj is None:
-        xml_m = _QWEN_XML_FN_RE.search(text)
-        if xml_m is not None:
-            xml_args: dict[str, Any] = {}
-            for pm in _QWEN_XML_PARAM_RE.finditer(xml_m.group(2)):
-                p_key = pm.group(1).strip()
-                p_val = re.sub(r"^\r?\n|\r?\n$", "", pm.group(2))
-                xml_args[p_key] = p_val
-            obj = {"name": xml_m.group(1).strip(), "arguments": xml_args}
 
     if obj is None:
         if not _OPEN_TOOL_CALL_RE.search(text):
@@ -654,6 +670,11 @@ def system_prompt_for_task(task: dict[str, Any]) -> str:
         )
         return render_harness_system_prompt(harness)
     if track == "swe_workspace":
+        if (task.get("verifier_payload") or {}).get("starter_files"):
+            return _SWE_WORKSPACE_TOOLS + (
+                "Repair the files in place. When ready, send a short final summary. "
+                "The submitted workspace is graded."
+            )
         return SWE_WORKSPACE_SYSTEM_PROMPT
     if track == "lean4_formal":
         return LEAN4_SYSTEM_PROMPT
@@ -748,6 +769,15 @@ def render_user_prompt_for_task(task: dict[str, Any]) -> str:
     base_prompt = str(task.get("prompt") or "").strip()
     track = classify_rl_task_track(task)
     direct = task.get("direct_answer")
+    payload = task.get("verifier_payload") or {}
+    if track == "agentic_ood_harness" and payload.get("tool_job"):
+        harness = resolve_task_harness(task)
+        if harness is not None:
+            read = format_harness_action("run_python", "print(open('input.json').read())", harness)
+            return f"{base_prompt}\nRead the file with one action, for example:\n{read}"
+    if track == "swe_workspace" and payload.get("starter_files"):
+        names = ", ".join(sorted(payload["starter_files"]))
+        return f"{base_prompt}\nFiles: {names}. Run run_tests, fix the files in place and rerun."
     if track == "code_algo":
         if direct:
             body, newline, footer = base_prompt.rpartition("\n")
@@ -863,6 +893,13 @@ class EpisodeEnvSession:
     initial_solution_hash: str = field(default="", init=False)
     initial_smoke_src: str = field(default="", init=False)
     workspace_edited: bool = field(default=False, init=False)
+    swe_actions: list[str] = field(default_factory=list, init=False)
+    swe_edited: bool = field(default=False, init=False)
+    # A test was dispatched after an edit, even if it failed or a later edit followed.
+    tested_after_edit: bool = field(default=False, init=False)
+    tool_input_read: bool = field(default=False, init=False)
+    tool_stage_ready: bool = field(default=False, init=False)
+    tool_report_ready: bool = field(default=False, init=False)
     turns_used: int = field(default=0, init=False)
     tool_calls_count: int = field(default=0, init=False)
     had_execution_error: bool = field(default=False, init=False)
@@ -897,8 +934,24 @@ class EpisodeEnvSession:
         if self.workspace_dir is not None and self.workspace_dir.is_dir():
             return self.workspace_dir
         self.workspace_dir = Path(tempfile.mkdtemp(dir=runtime.SHM_TMP_ROOT, prefix="atsa_rlv3_ws_"))
+        vp = self.task.get("verifier_payload") or {}
+        job = vp.get("tool_job")
+        if self.track == "agentic_ood_harness" and job:
+            (self.workspace_dir / "input.json").write_text(json.dumps(job["input"]), encoding="utf-8")
         if self.track == "swe_workspace":
-            vp = self.task.get("verifier_payload") or {}
+            modules = vp.get("starter_files")
+            if modules is not None:
+                if not valid_modules(modules):
+                    self.close()
+                    raise ValueError("Invalid workspace module names or contents")
+                for name, code in modules.items():
+                    (self.workspace_dir / name).write_text(code, encoding="utf-8")
+                self.initial_smoke_src = (
+                    "import os, sys\nsys.path.insert(0, os.getcwd())\nfrom solution import *\n"
+                    + vp["public_test_code"]
+                )
+                (self.workspace_dir / "smoke_check.py").write_text(self.initial_smoke_src, encoding="utf-8")
+                return self.workspace_dir
             buggy_explicit = str(self.task.get("buggy_code") or vp.get("buggy_code") or "").strip()
             ref_code = str(self.task.get("reference_solution") or vp.get("reference_solution") or "").strip()
             test_code = str(self.task.get("test_code") or vp.get("test_code") or "")
@@ -1234,6 +1287,35 @@ class EpisodeEnvSession:
             return ""
         return sol_p.read_text(encoding="utf-8", errors="replace")
 
+    def check_workspace_modules(self) -> bool:
+        """Score declared Python files only. Use the original tests even after shell edits."""
+        vp = self.task["verifier_payload"]
+        if self.workspace_dir is None:
+            return False
+        files = {}
+        for name in vp["starter_files"]:
+            content = read_artifact(self.workspace_dir, name)
+            if content is None:
+                return False
+            files[name] = content
+        if files == vp["starter_files"]:
+            return False
+        checks = vp["public_test_code"] + "\n" + vp["test_code"]
+        return grade_modules(files, checks, timeout=self.sandbox_timeout)
+
+    def check_tool_job(self, answer: str) -> bool:
+        """Check both the submitted value and the current artifacts after all retries."""
+        job = self.task["verifier_payload"]["tool_job"]
+        if not self.tool_report_ready or answer != self.task["ground_truth"]:
+            return False
+        if job["mode"] == "query":
+            return True
+        if self.workspace_dir is None or not self.tool_stage_ready:
+            return False
+        stage = read_artifact(self.workspace_dir, "stage.txt", 128)
+        report = read_artifact(self.workspace_dir, "report.txt", 128)
+        return (stage or "").strip() == job["stage"] and (report or "").strip() == answer
+
     def step_turn(
         self,
         turn_text: str,
@@ -1245,6 +1327,8 @@ class EpisodeEnvSession:
     ) -> TurnStepOutcome:
         """Process one assistant turn, executing any requested tool in `/dev/shm`."""
         self.turns_used += 1
+        if self.track == "swe_workspace":
+            self.swe_actions.append("truncated" if truncated else "blocked")
         is_direct = bool(self.task.get("direct_answer"))
         is_final_allowed_turn = is_final_allowed_turn or is_direct
         text = (turn_text or "").strip()
@@ -1316,6 +1400,9 @@ class EpisodeEnvSession:
             return self._step_ood_harness_turn(text, turn_token_ids, is_final_allowed_turn=is_final_allowed_turn)
 
         parsed = parse_chatml_tool_call(text)
+        if self.track == "swe_workspace":
+            # Only canonical parser labels, including "invalid" for unknown names.
+            self.swe_actions[-1] = parsed.name if parsed else "final"
         if parsed is None:
             self.final_answer_text = text
             self.final_answer_token_ids = list(turn_token_ids)
@@ -1325,14 +1412,16 @@ class EpisodeEnvSession:
 
         if parsed.name == "submit" and not is_direct:
             s_args = parsed.arguments if isinstance(parsed.arguments, dict) else {}
-            sub_ans = str(
-                s_args.get("answer")
-                or s_args.get("final_answer")
-                or s_args.get("solution")
-                or s_args.get("code")
-                or s_args.get("value")
-                or ""
-            ).strip()
+            sub_ans = ""
+            for key in ("answer", "final_answer", "solution", "code", "value"):
+                value = s_args.get(key)
+                if value is None or isinstance(value, bool):
+                    continue
+                if isinstance(value, (list, dict)) and not value:
+                    continue
+                sub_ans = str(value).strip()
+                if sub_ans:
+                    break
             if not sub_ans and self.track == "swe_workspace" and self.workspace_edited:
                 sub_ans = "Submitted updated solution.py."
             if sub_ans:
@@ -1384,10 +1473,26 @@ class EpisodeEnvSession:
             return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
 
         self.tool_calls_count += 1
+        if parsed.name == "run_tests" and self.swe_edited:
+            self.tested_after_edit = True
         try:
             obs, had_err = self._execute_chatml_tool(parsed)
         except (OSError, ValueError, TypeError) as exc:
             obs, had_err = f"ToolExecutionError: {type(exc).__name__}: {exc}", True
+        if self.track == "swe_workspace" and not self.swe_edited:
+            # A shell or Python action can change a secondary module. Keep this
+            # observation separate from workspace_edited, which affects scoring.
+            modules = (self.task.get("verifier_payload") or {}).get("starter_files")
+            if not modules:
+                self.swe_edited = self.workspace_edited
+            elif self.workspace_dir is not None and parsed.name in (
+                "run_shell", "run_python", "exec", "apply_patch", "edit_file"
+            ):
+                for name, initial in modules.items():
+                    current = read_artifact(self.workspace_dir, name)
+                    if current is not None and current != initial.replace("\r\n", "\n").replace("\r", "\n"):
+                        self.swe_edited = True
+                        break
         if self._repeat_tool_streak == 2 and had_err:
             obs = (
                 f"{obs}\n[Warning: Identical failing command repeated. "
@@ -1724,27 +1829,8 @@ class EpisodeEnvSession:
             self.turn_had_error.append(True)
             return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
 
-        if parsed.kind == "invalid":
-            err_sig = f"ood_invalid:{text[:160]}"
-            if err_sig == self._last_tool_sig:
-                self._repeat_tool_streak += 1
-            else:
-                self._last_tool_sig = err_sig
-                self._repeat_tool_streak = 1
-            if self._repeat_tool_streak >= 3:
-                self.ended_on_tool_call = True
-                self.turn_had_error.append(True)
-                return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
-            self.ended_on_tool_call = True
-            self.turn_had_error.append(True)
-            return TurnStepOutcome(
-                done=False,
-                is_tool_call=True,
-                observation_text=f"[Protocol Error]\n{parsed.error}",
-                had_error=True,
-            )
-
-        ood_sig = f"ood:{parsed.kind}:{parsed.payload[:256]}"
+        # A correction can be as small as a changed argument at the end of a long action.
+        ood_sig = f"ood_invalid:{text}" if parsed.kind == "invalid" else f"ood:{parsed.kind}:{parsed.payload}"
         if ood_sig == self._last_tool_sig:
             self._repeat_tool_streak += 1
         else:
@@ -1755,6 +1841,16 @@ class EpisodeEnvSession:
             self.had_execution_error = True
             self.turn_had_error.append(True)
             return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
+
+        if parsed.kind == "invalid":
+            self.ended_on_tool_call = True
+            self.turn_had_error.append(True)
+            return TurnStepOutcome(
+                done=False,
+                is_tool_call=True,
+                observation_text=f"[Protocol Error]\n{parsed.error}",
+                had_error=True,
+            )
 
         self.tool_calls_count += 1
         if parsed.kind == "search_docs":
@@ -1781,7 +1877,39 @@ class EpisodeEnvSession:
                 observation_text=f"[Sandbox Output]\n{os_err}",
                 had_error=True,
             )
-        out, had_err = self._run_python_in_workspace(mapped_code or "")
+        job = (self.task.get("verifier_payload") or {}).get("tool_job")
+        input_name = "update.json" if self.tool_stage_ready else "input.json"
+        if job and not self.tool_input_read:
+            out, had_err, self.tool_input_read = run_with_read_check(
+                ws / input_name, self._run_python_in_workspace, mapped_code or "",
+            )
+        else:
+            out, had_err = self._run_python_in_workspace(mapped_code or "")
+        if job and not had_err:
+            if not self.tool_input_read:
+                out += f"\nRead {input_name} before submitting a result."
+                had_err = True
+            elif job["mode"] == "query":
+                # Never reveal whether a printed integer is correct. The final
+                # submission is scored only after a read and a single output.
+                valid = {
+                    json.dumps(job["input"]), str(job["input"]),
+                    str(job["input"][job["key"]]),
+                }
+                if out in valid or re.fullmatch(r"[+-]?[0-9]+", out):
+                    self.tool_report_ready = True
+                elif not self.tool_report_ready:
+                    out += "\nPrint input.json, the requested field or the integer result on its own line."
+                    had_err = True
+            else:
+                had_stage = self.tool_stage_ready
+                self.tool_stage_ready, self.tool_report_ready, feedback, had_err = advance_tool_job(
+                    ws, job, stage_ready=self.tool_stage_ready, answer=self.task["ground_truth"]
+                )
+                if self.tool_stage_ready and not had_stage:
+                    self.tool_input_read = False  # The next stage has its own update.json.
+                if feedback:
+                    out += "\n" + feedback
         if had_err:
             self.had_execution_error = True
         self.ended_on_tool_call = True

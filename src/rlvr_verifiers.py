@@ -547,6 +547,48 @@ def _try_float(s: str) -> float | None:
     return None
 
 
+def _exact_final_value(response: str) -> str:
+    """Extract a single final answer without stripping commas, signs or units."""
+    text = response.strip().removesuffix(".").strip()
+    parts = re.split(r"\\(?:boxed|fbox)\s*\{", text, maxsplit=2)
+    if len(parts) > 1:
+        if len(parts) != 2:
+            return ""
+        match = re.fullmatch(r"(.*?)\}\s*(?:\${1,2}|\\[)\]])?", parts[1], re.DOTALL)
+        return match[1].strip() if match else ""
+    tail = text.rpartition("\n")[2].strip()
+    tail = re.sub(
+        r"^(?:the\s+)?(?:final\s+)?(?:answer|value|result)\s*(?:is\b|=|:)\s*",
+        "", tail, flags=re.IGNORECASE,
+    )
+    for start, end in (("$$", "$$"), ("$", "$"), (r"\(", r"\)"), (r"\[", r"\]")):
+        if tail.startswith(start) and tail.endswith(end):
+            return tail[len(start):-len(end)].strip()
+    return tail
+
+
+def _verify_exact_number(response: str, gold: str, *, integer: bool) -> float:
+    """Score integer literals or reduced p/q answers without float or symbolic fallback."""
+    value = _exact_final_value(response).replace("−", "-")
+    if not value or len(value) > 256:
+        return 0.0
+    if integer:
+        if not re.fullmatch(r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)", value):
+            return 0.0
+        if not re.fullmatch(r"[+-]?[0-9]{1,256}", gold):
+            return 0.0
+        return float(int(value.replace(",", "")) == int(gold))
+
+    # The verified arithmetic prompts explicitly ask for coprime p and q.
+    latex = re.fullmatch(r"([+-]?)\\[dt]?frac\s*\{\s*([+-]?[0-9]+)\s*\}\s*\{\s*([0-9]+)\s*\}", value)
+    if latex:
+        value = f"{latex[1]}{latex[2]}/{latex[3]}"
+    fraction = re.fullmatch(r"([+-]?[0-9]+)\s*/\s*([0-9]+)", value)
+    if not fraction or int(fraction[2]) == 0:
+        return 0.0
+    return float(f"{int(fraction[1])}/{int(fraction[2])}" == gold)
+
+
 def verify_math_answer(
     response: str,
     gold_answer: str,
@@ -1712,6 +1754,8 @@ def score_verifiable_task(
     gold = task.get("gold_answer") if "gold_answer" in task else task.get("ground_truth", "")
 
     if kind in ("math", "numeric"):
+        if vp.get("exact_integer") or vp.get("exact_fraction"):
+            return _verify_exact_number(response_text, str(gold), integer=bool(vp.get("exact_integer")))
         return verify_math_answer(response_text, str(gold or ""))
     if kind in ("mcq", "short_qa", "chartqa", "vqa"):
         return verify_short_qa_or_mcq(response_text, str(gold or ""))

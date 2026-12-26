@@ -1666,6 +1666,7 @@ class EpisodeEnvSession:
         if has_explicit_cot_leak(text, turn_token_ids):
             self.truncated = bool(truncated)
             self.cot_leaked = True
+            self.ended_on_tool_call = False
             self.final_answer_text = text
             self.final_answer_token_ids = list(turn_token_ids)
             self.turn_had_error.append(True)

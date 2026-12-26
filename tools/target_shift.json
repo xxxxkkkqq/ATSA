@@ -1,0 +1,158 @@
+[
+  {
+    "pair_id": "inspection-1",
+    "family": "inspection",
+    "scenario": "At a sound archive, the morning shift digitized 84 tapes and the evening shift digitized 125 tapes. Reviewers requested a second scan for 21 morning tapes and 34 evening tapes. One of the digitized tapes is drawn uniformly at random.",
+    "questions": [
+      "Given that a second scan was requested, what is the probability the tape was digitized in the morning?",
+      "Given that the tape was digitized in the morning, what is the probability a second scan was requested?"
+    ],
+    "answers": [
+      "21/55",
+      "1/4"
+    ]
+  },
+  {
+    "pair_id": "inspection-2",
+    "family": "inspection",
+    "scenario": "A museum received 96 bowls from a harbor dig and 142 from a hillside dig. Traces of blue glaze were present on 27 of the harbor bowls and 39 of the hillside bowls. A curator selects one bowl uniformly from the entire collection of these bowls.",
+    "questions": [
+      "Given that the bowl has traces of blue glaze, what is the probability it came from the harbor?",
+      "Given that the bowl came from the harbor, what is the probability it has traces of blue glaze?"
+    ],
+    "answers": [
+      "9/22",
+      "9/32"
+    ]
+  },
+  {
+    "pair_id": "tank-1",
+    "family": "tank",
+    "scenario": "A glassblower has 1820 g of powdered pigment. A test batch uses one seventh of this supply. The glassblower then adds 445 g of new pigment to the supply and makes 13 ornaments using 23 g per ornament. Nothing else enters or leaves the supply.",
+    "questions": [
+      "How many grams of pigment were used for the test batch and the ornaments combined?",
+      "How many kilograms of pigment remain in the supply at the end?"
+    ],
+    "answers": [
+      "559",
+      "853/500"
+    ]
+  },
+  {
+    "pair_id": "tank-2",
+    "family": "tank",
+    "scenario": "A theater starts with 2310 cm of silver cord. A curtain trim uses one sixth of this length. A delivery adds 275 cm to the stock. Then each of 17 masks uses 38 cm of cord. There is no waste.",
+    "questions": [
+      "What total length of cord in centimeters was used on the trim and the masks?",
+      "What length of cord in meters is left in stock?"
+    ],
+    "answers": [
+      "1031",
+      "777/50"
+    ]
+  },
+  {
+    "pair_id": "recorder-1",
+    "family": "recorder",
+    "scenario": "A potter sends y identical crates in one shipment. Each empty crate weighs 3 kg and holds x tiles of 1 kg each. The positive integers x and y satisfy x <= 12 and y <= 9. The shipping limit is 46 kg for the whole shipment.",
+    "questions": [
+      "How many ordered pairs (x, y) give a shipment at or below the limit?",
+      "How many ordered pairs (x, y) give a shipment strictly above the limit?"
+    ],
+    "answers": [
+      "61",
+      "47"
+    ]
+  },
+  {
+    "pair_id": "recorder-2",
+    "family": "recorder",
+    "scenario": "A projectionist schedules y identical cycles. In each cycle a film loop runs for x minutes and a calibration card is shown for another 2 minutes. Choose integers with 1 <= x <= 14 and 1 <= y <= 11. The allotted time is 54 minutes.",
+    "questions": [
+      "How many ordered choices (x, y) finish within the allotted time, including exactly on time?",
+      "How many ordered choices (x, y) run past the allotted time?"
+    ],
+    "answers": [
+      "86",
+      "68"
+    ]
+  },
+  {
+    "pair_id": "springs-1",
+    "family": "springs",
+    "scenario": "A camera mount hangs from a rigid beam by a vertical chain of two massless Hookean springs, one below the other. Their stiffnesses are 35 and 91 N/m. The mount weighs 8 N and is at rest.",
+    "questions": [
+      "What is the effective stiffness of the chain in N/m?",
+      "By how many centimeters does the mount stretch the chain relative to its unloaded length?"
+    ],
+    "answers": [
+      "455/18",
+      "2880/91"
+    ]
+  },
+  {
+    "pair_id": "springs-2",
+    "family": "springs",
+    "scenario": "In a horizontal force gauge, a spring rated at 44 N/m links a fixed pin to a massless sliding ring. A second spring rated at 77 N/m links the ring to the handle along the same straight line. A steady outward pull of 9 N on the handle holds the ideal linear springs in equilibrium. Ignore friction.",
+    "questions": [
+      "What is the combined spring constant between the pin and handle in N/m?",
+      "How many centimeters farther from the pin is the handle than it would be with both springs relaxed?"
+    ],
+    "answers": [
+      "28",
+      "225/7"
+    ]
+  },
+  {
+    "pair_id": "microstates-1",
+    "family": "microstates",
+    "scenario": "A sculpture has 7 numbered lanterns. Each lantern is either dark or lit in one of 4 different colors. Each lantern independently selects uniformly among its five possible settings. A display records the setting of every lantern.",
+    "questions": [
+      "How many distinct displays have exactly 3 lit lanterns?",
+      "What is the probability that exactly 3 lanterns are lit?"
+    ],
+    "answers": [
+      "2240",
+      "448/15625"
+    ]
+  },
+  {
+    "pair_id": "microstates-2",
+    "family": "microstates",
+    "scenario": "An instrument has 8 individually labeled reeds. Each reed independently settles into one of three equally likely states, silent, vibrating in its low mode or vibrating in its high mode. A configuration specifies the exact state of every reed.",
+    "questions": [
+      "How many configurations have exactly 3 vibrating reeds?",
+      "What is the probability that exactly 3 reeds vibrate?"
+    ],
+    "answers": [
+      "448",
+      "448/6561"
+    ]
+  },
+  {
+    "pair_id": "walk_time-1",
+    "family": "walk_time",
+    "scenario": "A focus motor has stops numbered 0 through 11. Starting at stop 4, it receives independent pulses lasting 35 ms each. A pulse shifts the motor one stop toward 0 with probability 1/8, one stop toward 11 with probability 1/8, and leaves it still otherwise. The controller switches off at the end of the first pulse that reaches either extreme.",
+    "questions": [
+      "What is the expected number of pulses before switch-off, including the last pulse and any idle pulses?",
+      "What is the expected time in seconds from startup to switch-off?"
+    ],
+    "answers": [
+      "112",
+      "98/25"
+    ]
+  },
+  {
+    "pair_id": "walk_time-2",
+    "family": "walk_time",
+    "scenario": "A token begins on square 5 of a board numbered from 0 to 13 in a straight line. Every 42 seconds an independent draw sends the token forward one square with probability 1/9, back one square with probability 1/9, or leaves it in place otherwise. The first draw is at 42 seconds. The game ends as soon as the token lands on 0 or 13.",
+    "questions": [
+      "What is the expected total number of draws in a game, counting those with no movement?",
+      "What is the expected duration of a game in minutes?"
+    ],
+    "answers": [
+      "180",
+      "126"
+    ]
+  }
+]

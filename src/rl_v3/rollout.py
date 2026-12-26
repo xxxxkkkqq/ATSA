@@ -501,6 +501,7 @@ class EngineDecodeCache:
         fused_norms: bool = True,
         packed_kv_projection: bool = True,
         adaptive_graph_stop: bool = False,
+        adaptive_graph_stop_k3: bool = False,
     ) -> None:
         self.engine = engine
         self.source = SourceDecodeCache(engine, fused_norms=fused_norms)
@@ -510,6 +511,7 @@ class EngineDecodeCache:
             fused_norms=fused_norms,
             packed_kv_projection=packed_kv_projection,
             adaptive_graph_stop=adaptive_graph_stop,
+            adaptive_graph_stop_k3=adaptive_graph_stop_k3,
         )
         self.device = engine.core.embed_tokens.weight.device
 
@@ -599,32 +601,46 @@ class EngineDecodeCache:
 
 
 @dataclass
-class _AdaptiveStepGraph:
-    prefix: torch.cuda.CUDAGraph
-    tail: torch.cuda.CUDAGraph
+class _AdaptiveTail:
+    graph: torch.cuda.CUDAGraph
     early_hidden: torch.Tensor
     needs_tail: torch.Tensor
+
+
+@dataclass
+class _AdaptiveStepGraph:
+    prefix: torch.cuda.CUDAGraph
+    tails: list[_AdaptiveTail]
     head_weight: torch.Tensor
-    logits: torch.Tensor
+    logits: torch.Tensor | None
+    graph_skipped_k4: int = 0
 
     @torch.no_grad()
     def replay(self) -> None:
+        if self.logits is None:
+            raise RuntimeError("cannot replay a reset adaptive graph")
         self.prefix.replay()
-        if self.needs_tail.item():
-            self.tail.replay()
-        else:
-            # Both paths project exactly once into the same output buffer.
-            torch.mm(self.early_hidden, self.head_weight.t(), out=self.logits)
+        for depth, tail in enumerate(self.tails, start=2):
+            if not tail.needs_tail.item():
+                # The last graph owns the output buffer and the full-depth head.
+                torch.mm(tail.early_hidden, self.head_weight.t(), out=self.logits)
+                if depth == 3:
+                    self.graph_skipped_k4 += 1
+                return
+            tail.graph.replay()
 
     def reset(self) -> None:
-        self.tail.reset()
+        for tail in reversed(self.tails):
+            tail.graph.reset()
         self.prefix.reset()
+        self.tails.clear()
+        self.logits = None
 
 
 def capture_cached_step(
     cache: EngineDecodeCache, input_ids: torch.Tensor, project: Callable | None = None,
 ) -> tuple[torch.cuda.CUDAGraph | _AdaptiveStepGraph, Any]:
-    """Capture two ordinary graphs to avoid the conditional-node pool leak (PyTorch #201639)."""
+    """Capture ordinary graphs with a K=2 exit and an optional K=3 exit (PyTorch #201639)."""
     if (
         project is not None or not cache.sweeps.adaptive_graph_stop
         or getattr(cache.engine, "sweep2_num_loops", 1) <= 2
@@ -634,24 +650,24 @@ def capture_cached_step(
 
     def capture(stream: torch.cuda.Stream) -> tuple[_AdaptiveStepGraph, torch.Tensor]:
         prefix = torch.cuda.CUDAGraph()
-        tail = torch.cuda.CUDAGraph()
+        tails: list[_AdaptiveTail] = []
         weight = cache.engine.core.embed_tokens.weight
-        early_hidden = needs_tail = None
-        # Keep the two private pools disjoint. The prefix owns the intermediate
-        # states that the tail consumes, including trajectory slots and loop counts.
+        # Disjoint pools preserve the preceding graph's trajectory, loop counts
+        # and frozen states while the next graph consumes them.
         with ExitStack() as graphs:
             def begin_tail(hidden: torch.Tensor, predicate: torch.Tensor) -> None:
-                nonlocal early_hidden, needs_tail
                 early_hidden = hidden.to(dtype=weight.dtype)
-                needs_tail = predicate
                 graphs.close()
+                tail = torch.cuda.CUDAGraph()
+                tails.append(_AdaptiveTail(tail, early_hidden, predicate))
                 graphs.enter_context(torch.cuda.graph(tail, stream=stream))
 
             graphs.enter_context(torch.cuda.graph(prefix, stream=stream))
             logits = cache.step(input_ids, begin_tail=begin_tail)
-        if early_hidden is None or needs_tail is None:
-            raise RuntimeError("adaptive decode did not capture the K=2 boundary")
-        return _AdaptiveStepGraph(prefix, tail, early_hidden, needs_tail, weight, logits), logits
+        split_k3 = cache.sweeps.adaptive_graph_stop_k3 and cache.engine.sweep2_num_loops == 4
+        if len(tails) != (2 if split_k3 else 1):
+            raise RuntimeError("adaptive decode did not capture the requested loop boundaries")
+        return _AdaptiveStepGraph(prefix, tails, weight, logits), logits
 
     return _capture_cached_step(cache, input_ids, capture=capture)
 
@@ -739,6 +755,7 @@ def _decode_batched_turn(
     capture_seconds = 0.0
     graph_replays = 0
     num_all_k2_steps = 0
+    graph_skipped_k4 = 0
     sweeps = getattr(cache, "sweeps", None)
     for step_idx in range(wave_budget):
         if sampled is not None:
@@ -746,7 +763,8 @@ def _decode_batched_turn(
                 keep = [local for local, orig in enumerate(active) if not done[orig]]
                 if len(keep) <= len(active) // 2:
                     if graph is not None:
-                        # Release both pools' outputs before allocating the next capture.
+                        # Save the actual K=3 exits before releasing all private pools.
+                        graph_skipped_k4 += getattr(graph, "graph_skipped_k4", 0)
                         graph = None
                         graph_input = None
                         graph_logits = None
@@ -833,6 +851,7 @@ def _decode_batched_turn(
             break
 
     if graph is not None:
+        graph_skipped_k4 += getattr(graph, "graph_skipped_k4", 0)
         sweeps.step_token_loops = None
     if telemetry_out is not None:
         telemetry_out["entropies"] = [total / len(seq) for total, seq in zip(entropies, ids, strict=True)]
@@ -844,6 +863,7 @@ def _decode_batched_turn(
         telemetry_out["num_all_k2_steps"] = num_all_k2_steps
         tail_enabled = max_k > 2 and getattr(sweeps, "adaptive_graph_stop", False)
         telemetry_out["graph_skipped_tails"] = num_all_k2_steps if tail_enabled else 0
+        telemetry_out["graph_skipped_k4"] = graph_skipped_k4
     mean_loops = sum(loop_sums) / sum(map(len, ids))
     return ids, policy_lps, sampling_lps, snapshots, mean_loops
 
@@ -1016,6 +1036,7 @@ def rollout_multiplexed_wave(
     turn_token_limits: list[int] | None = None,
     max_truncation_retries: int = DEFAULT_MAX_TRUNCATION_RETRIES,
     adaptive_graph_stop: bool = False,
+    adaptive_graph_stop_k3: bool = False,
     overlap_grading: bool = False,
     timing: dict[str, float] | None = None,
 ) -> list[list[dict[str, Any]]]:
@@ -1132,6 +1153,7 @@ def rollout_multiplexed_wave(
             fused_norms=True,
             packed_kv_projection=True,
             adaptive_graph_stop=adaptive_graph_stop,
+            adaptive_graph_stop_k3=adaptive_graph_stop_k3,
         )
         turn_init_logits = cache.prefill_grouped(prompts, group_size)
         live_indices = list(range(total_eps))
@@ -1188,6 +1210,7 @@ def rollout_multiplexed_wave(
                 timing["decode_s"] = timing.get("decode_s", 0.0) + time.monotonic() - started
                 for key in (
                     "graph_setup_s", "graph_captures", "graph_replays", "num_all_k2_steps", "graph_skipped_tails",
+                    "graph_skipped_k4",
                 ):
                     timing[key] = timing.get(key, 0) + turn_tel.get(key, 0)
                 # A batched turn lasts as long as its slowest row. The gap to

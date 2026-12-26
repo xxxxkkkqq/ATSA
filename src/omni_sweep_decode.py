@@ -31,13 +31,14 @@ class SweepDecodeCache:
     def __init__(self, engine: Any, max_new_tokens: int = 512,
                  *, fused_norms: bool = True, packed_kv_projection: bool = True,
                  reader_sweep1: Any = None, reader_sweep2: Any = None,
-                 adaptive_graph_stop: bool = False) -> None:
+                 adaptive_graph_stop: bool = False, adaptive_graph_stop_k3: bool = False) -> None:
         if type(max_new_tokens) is not int or max_new_tokens < 1:
             raise ValueError("max_new_tokens must be a positive integer")
         self.engine = engine
         self.fused_norms = fused_norms
         self.packed_kv_projection = bool(packed_kv_projection)
         self.adaptive_graph_stop = adaptive_graph_stop
+        self.adaptive_graph_stop_k3 = adaptive_graph_stop_k3
         self.max_new_tokens = max_new_tokens
         self.reader_sweep1 = reader_sweep1
         self.reader_sweep2 = reader_sweep2
@@ -600,10 +601,13 @@ class SweepDecodeCache:
             else None
         )
         executed_loops = 0
+        split_k3 = self.adaptive_graph_stop and self.adaptive_graph_stop_k3 and num_loops == 4
         for loop_i in range(num_loops):
-            if loop_i == 2 and begin_tail is not None and converged is not None:
-                # The prefix and tail are independent ordinary graph captures.
-                # Both use the same controller readout and per-token freeze rules.
+            if begin_tail is not None and converged is not None and (
+                loop_i == 2 or (loop_i == 3 and split_k3)
+            ):
+                # Each boundary reads the frozen states of all physical rows,
+                # including finished episodes awaiting compaction.
                 early = self._norm(engine.core.final_norm, controller.terminal_read_root(r, g, c))
                 begin_tail(early, (~converged).any())
             r_frozen, g_frozen, c_frozen = r, g, c

@@ -1396,6 +1396,7 @@ def _rollout_by_length(
             turn_token_limits=turn_limits,
             max_truncation_retries=getattr(args, "max_truncation_retries", DEFAULT_MAX_TRUNCATION_RETRIES),
             adaptive_graph_stop=args.adaptive_graph_stop,
+            adaptive_graph_stop_k3=getattr(args, "adaptive_graph_stop_k3", False),
             overlap_grading=getattr(args, "overlap_grading", False),
             timing=timing,
             max_episode_tokens=budget,
@@ -1550,8 +1551,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--adaptive-graph-stop", action="store_true",
-        help="Use two ordinary CUDA graphs for training and fixed evaluation decode. "
-             "Skip the second graph when every row converges at K=2.",
+        help="Split training and fixed evaluation decode at K=2. Skip the remaining loops when all rows converge.",
+    )
+    parser.add_argument(
+        "--adaptive-graph-stop-k3", action="store_true",
+        help="With --adaptive-graph-stop, split Adaptive-K training decode (K_max=4) into three CUDA graphs "
+             "to also skip K=4 when all rows converge by K=3. Fixed evaluation uses two graphs.",
     )
     parser.add_argument(
         "--overlap-grading", action="store_true",
@@ -1689,6 +1694,17 @@ def main() -> None:
         parser.error("--fixed-eval-every and --fixed-eval-per-track must be nonnegative")
     if args.fixed_eval_on_resume and args.resume_checkpoint is None:
         parser.error("--fixed-eval-on-resume requires --resume-checkpoint")
+    if args.adaptive_graph_stop_k3 and not args.adaptive_graph_stop:
+        parser.error("--adaptive-graph-stop-k3 requires --adaptive-graph-stop")
+    k_schedule = parse_k_schedule(
+        args.pass2_loops,
+        default_adaptive_loops=args.adaptive_max_loops,
+        default_early_stop_eps=args.early_stop_eps,
+    )
+    if args.adaptive_graph_stop_k3 and not any(
+        item.num_loops == 4 and item.early_stop_eps > 0 for item in k_schedule
+    ):
+        parser.error("--adaptive-graph-stop-k3 requires an Adaptive-K schedule entry with K_max=4 and eps > 0")
     if (
         args.sft_replay_weight < 0.0
         or args.cpt_replay_weight < 0.0
@@ -1849,11 +1865,6 @@ def main() -> None:
             knowledge_db=args.knowledge_db,
         )
 
-    k_schedule = parse_k_schedule(
-        args.pass2_loops,
-        default_adaptive_loops=args.adaptive_max_loops,
-        default_early_stop_eps=args.early_stop_eps,
-    )
     engine, eng_info = load_and_configure_rl_v3_engine(
         model_source,
         device=dev,
@@ -1938,6 +1949,7 @@ def main() -> None:
         f"tis_cap={args.tis_cap:g} mis={args.mis_threshold:g} ahpo_min={args.ahpo_neg_scale_min:g} "
         f"sampling=(T={args.temperature:g},p={args.top_p:g},k={args.top_k}) "
         f"adaptive_graph_stop={args.adaptive_graph_stop} "
+        f"adaptive_graph_stop_k3={args.adaptive_graph_stop_k3} "
         f"overlap_grading={args.overlap_grading} "
         f"reference_tokens={args.policy_reference_tokens} prompt_limit={'per-task' if task_budget else prompt_limit} "
         f"hmr={enable_hmr} r3={replay_moe} router_lrx={args.router_lr_scale:g} "
@@ -2264,6 +2276,7 @@ def main() -> None:
                 "max_truncation_retries": args.max_truncation_retries,
                 "consecutive_cut_episodes": sum(bucket["consecutive_cut_episodes"] for bucket in by_track.values()),
                 "adaptive_graph_stop": args.adaptive_graph_stop,
+                "adaptive_graph_stop_k3": args.adaptive_graph_stop_k3,
                 "overlap_grading": args.overlap_grading,
                 "by_turn_budget": by_turn_budget,
                 "timing": {key: round(value, 4) for key, value in timing.items()},
@@ -2359,6 +2372,8 @@ def main() -> None:
                     f"sig={len(signal_groups)}/{len(wave_tasks)} effective={effective_groups} "
                     f"skipped={skipped_prompts} long={long_prompts} "
                     f"{k_item.label} effK={mean_k:.2f} pass={pass_rate:.2f} r={mean_r:.3f} "
+                    f"graph_skipped_tails={timing.get('graph_skipped_tails', 0)} "
+                    f"graph_skipped_k4={timing.get('graph_skipped_k4', 0)} "
                     f"turns={mean_t:.2f} tools={mean_tools:.2f} leaks={cot_leaks} "
                     f"pg={pg_loss_val:.4f} kl={step_metrics.get('kl_div', 0.0):.4f}(b={kl_controller.beta:.3f}) "
                     f"control_kl={control_kl_text} "

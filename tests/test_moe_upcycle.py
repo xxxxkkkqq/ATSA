@@ -42,7 +42,7 @@ class SubstepMoeCudaTest(unittest.TestCase):
         controller = engine.core.controller
         prompts = [[1, 2, i] for i in range(3, 7)]
         rng = random.Random(20261226)
-        cases = [[4] * 4, [2] * 4, [2, 3, 4, 2], [2] * 4, [3] * 4]
+        cases = [[4] * 4, [3] * 4, [2] * 4, [3, 2, 2, 3], [2, 3, 4, 2], [2] * 4, [3] * 4]
         cases.extend(rng.choices((2, 3, 4), k=4) for _ in range(12))
         # Capture on a fully converged batch. The first replay needs the tail.
         depths = torch.full((4,), 2, dtype=torch.int32, device=device)
@@ -69,18 +69,23 @@ class SubstepMoeCudaTest(unittest.TestCase):
 
         with inference_context(LanguageOnlyOmni(engine)):
             reference = EngineDecodeCache(engine, max_new_tokens=24)
+            self.assertFalse(reference.sweeps.adaptive_graph_stop_k3)
             reference.prefill_grouped(prompts, 1)
             graphs = []
-            for enabled in (False, True):
-                cache = EngineDecodeCache(engine, max_new_tokens=24, adaptive_graph_stop=enabled)
+            for enabled, split_k3 in ((False, False), (True, False), (True, True)):
+                cache = EngineDecodeCache(
+                    engine, max_new_tokens=24, adaptive_graph_stop=enabled, adaptive_graph_stop_k3=split_k3,
+                )
                 self.assertEqual(cache.sweeps.adaptive_graph_stop, enabled)
+                self.assertEqual(cache.sweeps.adaptive_graph_stop_k3, split_k3)
                 cache.prefill_grouped(prompts, 1)
                 with patch.object(controller, "apply_loop_refinement", controlled_refinement):
                     graph, logits = capture_cached_step(cache, tokens)
                 self.assertEqual(cache.sweeps._maximum_length, reference.sweeps._maximum_length)
                 torch.testing.assert_close(cache.mutable_tensors(), reference.mutable_tensors(), rtol=0, atol=0)
-                graphs.append((enabled, cache, graph, logits))
+                graphs.append((enabled, split_k3, cache, graph, logits))
 
+            k3_exits = 0
             for target in cases:
                 history = []
                 depths.copy_(torch.tensor(target, dtype=depths.dtype, device=device))
@@ -89,18 +94,21 @@ class SubstepMoeCudaTest(unittest.TestCase):
                     controller, "apply_loop_refinement", reference_refinement
                 ):
                     expected = reference.step(tokens)
-                for enabled, cache, graph, logits in graphs:
-                    with self.subTest(depths=target, adaptive_graph_stop=enabled):
+                k3_exits += int(max(target) == 3)
+                for enabled, split_k3, cache, graph, logits in graphs:
+                    with self.subTest(depths=target, adaptive_graph_stop=enabled, split_k3=split_k3):
                         calls.zero_()
                         graph.replay()
                         cache.sweeps._maximum_length += 1
-                        skip = enabled and max(target) == 2
-                        self.assertEqual(calls.tolist(), [1, 0, 0] if skip else [1, 1, 1])
+                        run_k3 = not enabled or max(target) > 2
+                        run_k4 = run_k3 and (not split_k3 or max(target) == 4)
+                        self.assertEqual(calls.tolist(), [1, int(run_k3), int(run_k4)])
+                        self.assertEqual(getattr(graph, "graph_skipped_k4", 0), k3_exits if split_k3 else 0)
                         self.assertEqual(cache.sweeps.step_token_loops.tolist(), target)
                         torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
             used = reference.sweeps._maximum_length
-            for _, cache, _, _ in graphs:
+            for _, _, cache, _, _ in graphs:
                 torch.testing.assert_close(cache.mutable_tensors(), reference.mutable_tensors(), rtol=0, atol=0)
                 for actual, expected in zip(
                     cache.sweeps.keys + cache.sweeps.values,
@@ -110,8 +118,11 @@ class SubstepMoeCudaTest(unittest.TestCase):
                     torch.testing.assert_close(actual[:, :used], expected[:, :used], rtol=0, atol=0)
             chunks = [[17, 18], [19], [20, 21, 22], [23, 24]]
             expected = reference.append_tokens(chunks)
-            for _, cache, _, _ in graphs:
-                torch.testing.assert_close(cache.append_tokens(chunks), expected, rtol=0, atol=0)
+            next_expected = reference.step(expected.argmax(-1))
+            for _, _, cache, _, _ in graphs:
+                actual = cache.append_tokens(chunks)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                torch.testing.assert_close(cache.step(actual.argmax(-1)), next_expected, rtol=0, atol=0)
 
     def test_adaptive_rollout_graph_preserves_samples_and_continuations(self):
         from src.rl_v3 import rollout
@@ -124,30 +135,45 @@ class SubstepMoeCudaTest(unittest.TestCase):
         # Four noncontiguous survivors force a second capture at step 16.
         budgets = [7, 88, 13, 86, 85, 10, 87, 14]
 
-        def generate(use_graph, adaptive_graph_stop=False, *, sampling_stats=True):
+        def generate(use_graph, adaptive_graph_stop=False, *, split_k3=False, sampling_stats=True):
             torch.manual_seed(642)
-            cache = rollout.EngineDecodeCache(engine, max_new_tokens=100, adaptive_graph_stop=adaptive_graph_stop)
+            cache = rollout.EngineDecodeCache(
+                engine, max_new_tokens=100, adaptive_graph_stop=adaptive_graph_stop, adaptive_graph_stop_k3=split_k3,
+            )
             self.assertEqual(cache.sweeps.adaptive_graph_stop, adaptive_graph_stop)
             initial = cache.prefill_grouped(prompts, 4)
             telemetry = {}
-            ids, lp, q, snaps, loops = rollout._decode_batched_turn(
-                cache, initial, ep_budgets=budgets,
-                stop_ids=frozenset(), temperature=1.0, top_p=1.0, top_k=0,
-                capture_snapshots=True, use_cuda_graph=use_graph, telemetry_out=telemetry,
-                compute_logprobs=sampling_stats, collect_sampling_stats=sampling_stats,
-            )
+            trace = []
+            draw = rollout.sample_tokens_with_logprobs
+
+            def observed_draw(logits, **kwargs):
+                # Count every physical row, including completed episodes awaiting compaction.
+                counts = getattr(cache.sweeps, "step_token_loops", None)
+                trace.append(None if counts is None else counts.tolist())
+                return draw(logits, **kwargs)
+
+            with patch.object(rollout, "sample_tokens_with_logprobs", observed_draw):
+                ids, lp, q, snaps, loops = rollout._decode_batched_turn(
+                    cache, initial, ep_budgets=budgets, initial_group_size=4,
+                    stop_ids=frozenset(), temperature=1.0, top_p=1.0, top_k=0,
+                    capture_snapshots=True, use_cuda_graph=use_graph, telemetry_out=telemetry,
+                    compute_logprobs=sampling_stats, collect_sampling_stats=sampling_stats,
+                )
             self.assertEqual(list(map(len, ids)), budgets)
             self.assertEqual(telemetry["graph_captures"], 2 if use_graph else 0)
             self.assertEqual(telemetry["graph_replays"], max(budgets) - 1 if use_graph else 0)
-            expected_skips = telemetry["num_all_k2_steps"] if adaptive_graph_stop else 0
-            self.assertEqual(telemetry["graph_skipped_tails"], expected_skips)
+            self.assertEqual(list(map(len, trace[1:])), [8] * 15 + [4] * (max(budgets) - 16))
+            depths = [max(row) for row in trace[1:]] if use_graph else []
+            self.assertEqual(telemetry["num_all_k2_steps"], depths.count(2))
+            self.assertEqual(telemetry["graph_skipped_tails"], depths.count(2) if adaptive_graph_stop else 0)
+            self.assertEqual(telemetry["graph_skipped_k4"], depths.count(3) if split_k3 else 0)
             setup = telemetry["graph_setup_s"]
             self.assertTrue(math.isfinite(setup))
             if use_graph:
                 self.assertGreater(setup, 0.0)
             else:
                 self.assertEqual(setup, 0.0)
-            stats = (telemetry["entropies"], telemetry["truncated"], telemetry["loop_sums"])
+            stats = (telemetry["entropies"], telemetry["truncated"], telemetry["loop_sums"], trace[1:])
             rng = torch.get_rng_state().tolist(), torch.cuda.get_rng_state(device).tolist()
             cache.restore_snapshots(snaps)
             after = cache.append_tokens([[seq[-1], 19] for seq in ids])
@@ -164,15 +190,15 @@ class SubstepMoeCudaTest(unittest.TestCase):
         with inference_context(omni):
             eager = generate(False)
             initial_private = private_bytes()
-            for enabled in (False, True):
-                with self.subTest(adaptive_graph_stop=enabled):
-                    captured = generate(True, adaptive_graph_stop=enabled)
+            for enabled, split_k3 in ((False, False), (True, False), (True, True)):
+                with self.subTest(adaptive_graph_stop=enabled, split_k3=split_k3):
+                    captured = generate(True, adaptive_graph_stop=enabled, split_k3=split_k3)
                     self.assertEqual(eager[:-1], captured[:-1])
                     torch.testing.assert_close(eager[-1], captured[-1], rtol=0, atol=0)
                     self.assertLessEqual(private_bytes(), initial_private)
 
                     # Fixed evaluation draws the same tokens and omits probability reductions.
-                    evaluation = generate(True, adaptive_graph_stop=enabled, sampling_stats=False)
+                    evaluation = generate(True, adaptive_graph_stop=enabled, split_k3=split_k3, sampling_stats=False)
                     self.assertEqual(evaluation[0], eager[0])
                     self.assertEqual(evaluation[1], evaluation[2])
                     self.assertFalse(any(value for row in evaluation[1] for value in row))

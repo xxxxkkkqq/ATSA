@@ -52,6 +52,9 @@ from src.rl_v3.envs import (
 from src.rl_v3.objectives import score_rl_v3_episode
 from src.rl_v3.tasks import classify_rl_task_track
 
+TURN_BUDGET_POLICIES = ("fixed", "task", "task-v2")
+_COMPACT_GIT_BYTES = 1536
+
 # Multiple events can occur in one trajectory. A full turn (including an exact
 # tie) counts as a turn cut. Context cuts shorten a turn or prevent feedback.
 BUDGET_HIT_FIELDS = ("turn_token_limit_hit", "turn_count_limit_hit", "context_limit_hit")
@@ -852,8 +855,29 @@ def max_prompt_tokens(max_episode_tokens: int, max_turn_tokens: int) -> int:
     return max_episode_tokens - max_turn_tokens
 
 
-def task_turn_tokens(task: dict[str, Any], ceiling: int) -> int:
+def _is_compact_git_workspace(task: dict[str, Any]) -> bool:
+    """Use only the public starter module. Multi-module edits keep the full cap."""
+    payload = task.get("verifier_payload")
+    if task.get("split") != "train" or not isinstance(payload, dict):
+        return False
+    files = payload.get("starter_files")
+    if not isinstance(files, dict) or len(files) != 1:
+        return False
+    code = files.get("solution.py")
+    if not isinstance(code, str) or len(code) > _COMPACT_GIT_BYTES or not code.strip():
+        return False
+    # Reject binary controls and unpaired surrogates before encoding UTF-8.
+    if any(not char.isprintable() and char not in "\r\n\t" for char in code):
+        return False
+    return len(code.encode("utf-8")) <= _COMPACT_GIT_BYTES
+
+
+def task_turn_tokens(task: dict[str, Any], ceiling: int, policy: str = "task") -> int:
     """Choose one cap per prompt group from task metadata, before sampling any answers."""
+    if policy == "fixed":
+        return ceiling
+    if policy not in TURN_BUDGET_POLICIES:
+        raise ValueError(f"unknown turn budget policy: {policy!r}")
     track = classify_rl_task_track(task)
     source = task.get("source_kind")
     tier = task.get("difficulty_tier")
@@ -865,8 +889,10 @@ def task_turn_tokens(task: dict[str, Any], ceiling: int) -> int:
     elif source in ("derived_quantitative", "derived_science", "derived_graph"):
         limit = 1024
     elif track == "swe_workspace":
-        # Complete upstream edits and repairs can require almost 2K tokens.
-        if source != "upstream_git_fix" and tier in (1, 2):
+        if source == "upstream_git_fix":
+            if policy == "task-v2" and _is_compact_git_workspace(task):
+                limit = 1024
+        elif tier in (1, 2):
             limit = 1024
     elif track == "code_algo":
         if tier == 1:

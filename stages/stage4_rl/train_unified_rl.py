@@ -90,6 +90,7 @@ from src.rl_v3.rollout import (
     BUDGET_HIT_FIELDS,
     PYTHON_EVENTS,
     SWE_EVENTS,
+    TURN_BUDGET_POLICIES,
     configure_rl_v3_optimizer,
     load_and_configure_rl_v3_engine,
     max_prompt_tokens,
@@ -1317,6 +1318,7 @@ def _sample_intact_prompts(
     rng: random.Random,
     direct_answer_prob: float,
     task_budget: tuple[int, int] | None = None,
+    turn_budget_policy: str = "task",
 ) -> tuple[list[dict[str, Any]], list[list[int]], int]:
     """Draw complete prompts. Out-of-budget tasks supply no reward or competence observation."""
     tasks = []
@@ -1353,7 +1355,7 @@ def _sample_intact_prompts(
         prompt_limit = limit
         if task_budget is not None:
             episode_limit, ceiling = task_budget
-            prompt_limit = max_prompt_tokens(episode_limit, task_turn_tokens(task, ceiling))
+            prompt_limit = max_prompt_tokens(episode_limit, task_turn_tokens(task, ceiling, turn_budget_policy))
         if not ids or len(ids) > prompt_limit:
             skipped += 1
             continue
@@ -1381,10 +1383,7 @@ def _rollout_by_length(
     timing: dict[str, float] | None = None,
 ) -> list[list[dict[str, Any]]]:
     """Keep the usual batched fast path and isolate long prompts to bound decode KV usage."""
-    limits = [
-        task_turn_tokens(task, args.max_turn_tokens) if args.turn_budget_policy == "task" else args.max_turn_tokens
-        for task in tasks
-    ]
+    limits = [task_turn_tokens(task, args.max_turn_tokens, args.turn_budget_policy) for task in tasks]
     grouped = [[] for _ in tasks]
 
     def generate(indices: list[int], group_size: int, budget: int, turn_limits: list[int]) -> None:
@@ -1559,8 +1558,9 @@ def main() -> None:
         help="Grade completed stateless training answers while other episodes decode later turns.",
     )
     parser.add_argument(
-        "--turn-budget-policy", choices=("fixed", "task"),
+        "--turn-budget-policy", choices=TURN_BUDGET_POLICIES,
         help="Use one fixed cap or allocate 512–4096 per task group, bounded by --max-turn-tokens. "
+             "task-v2 also caps single-module Git training tasks up to 1536 UTF-8 bytes at 1024 tokens. "
              "Defaults to the saved policy or fixed. Fixed evaluation uses its original protocol.",
     )
     parser.add_argument("--max-episode-tokens", type=int, default=runtime.RL_MAX_EPISODE_TOKENS)
@@ -1761,14 +1761,14 @@ def main() -> None:
         args.max_truncation_retries = saved_budget.get("max_truncation_retries", DEFAULT_MAX_TRUNCATION_RETRIES)
     if type(args.max_truncation_retries) is not int or args.max_truncation_retries not in TRUNCATION_RETRY_LIMITS:
         parser.error("invalid max_truncation_retries in checkpoint, expected 0, 1 or 2")
-    if args.turn_budget_policy not in ("fixed", "task") or type(args.max_turn_tokens) is not int:
+    if args.turn_budget_policy not in TURN_BUDGET_POLICIES or type(args.max_turn_tokens) is not int:
         parser.error("invalid turn budget in checkpoint")
     try:
         short_limit = max_prompt_tokens(args.max_episode_tokens, args.max_turn_tokens)
     except ValueError as exc:
         parser.error(str(exc))
     task_budget = None
-    if args.turn_budget_policy == "task":
+    if args.turn_budget_policy != "fixed":
         episode_limit = max(args.max_episode_tokens, args.max_long_episode_tokens)
         task_budget = (episode_limit, args.max_turn_tokens)
         prompt_limit = episode_limit - args.max_turn_tokens
@@ -2099,7 +2099,7 @@ def main() -> None:
                 batch_tasks, prompts, skipped = _sample_intact_prompts(
                     sampler, tok, tasks_per_step, prompt_limit,
                     rng=rng, direct_answer_prob=args.direct_answer_prob,
-                    task_budget=task_budget,
+                    task_budget=task_budget, turn_budget_policy=args.turn_budget_policy,
                 )
                 skipped_prompts += skipped
                 grouped_eps = _rollout_by_length(
@@ -2145,6 +2145,7 @@ def main() -> None:
                         detail = {
                             "task_id": t_obj["task_id"], "template_id": t_obj["template_id"],
                             "source_kind": t_obj["source_kind"], "band": t_obj["curriculum_band"], "mode": mode,
+                            "turn_token_limit": cap,
                             "in_replay": t_obj["task_id"] in practice.covered,
                             "scheduled": bool(t_obj.get("replay_practice")),
                             "replayed_templates": t_obj.get("replay_practice", []),

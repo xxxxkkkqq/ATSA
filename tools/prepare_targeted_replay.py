@@ -28,7 +28,9 @@ from src.rl_v3.envs import (
     MATH_STEM_SYSTEM_PROMPT, parse_chatml_tool_call, render_user_prompt_for_task, system_prompt_for_task,
     validate_rl_tokenizer,
 )
-from src.rl_v3.targeted_replay import PROGRAMMATIC_TEMPLATE, REPLAY_LIMIT, REPLAY_SCHEMA, TargetedReplay
+from src.rl_v3.targeted_replay import (
+    PROGRAMMATIC_TEMPLATE, REPLAY_LIMIT, REPLAY_SCHEMA, TargetedReplay, _transfer_template,
+)
 from src.rlvr_verifiers import _exact_final_value, extract_all_boxed
 from src.sft_loss_mask import encode_assistant_only_episode
 from tools.build_verified_rl import _problem_keys
@@ -567,14 +569,19 @@ def _checked_template(row: dict) -> bool:
             and row.get("tool_checked") is True and "teacher" not in row and "original_teacher" not in row)
 
 
-def _require_harness_base(release: Path, base: TargetedReplay, original: dict) -> None:
+def _require_harness_base(release: Path, base: TargetedReplay, original: dict, *, with_exact: bool = False) -> None:
     """Require all earlier pools and match the harness jobs to the admitted training split."""
     from tools.verified_rl_harness import _select as select_harness
 
+    expected = _HARNESS_SIZES.copy()
+    if with_exact:
+        for (pool, _), count in _EXACT_REPAIR_COUNTS.items():
+            expected[pool] += count
     if (original.get("seed") != 20261226 or original["pools"] != base.pools
-            or {k: len(rows) for k, rows in base.pools.items()} != _HARNESS_SIZES
+            or {k: len(rows) for k, rows in base.pools.items()} != expected
             or original.get("counts") != _pool_counts(base.pools)):
-        raise ValueError("expected the complete December 26 harness replay release")
+        stage = "exact tool and repair" if with_exact else "harness"
+        raise ValueError(f"expected the complete December 26 {stage} replay release")
 
     spans = []
     harness = {}
@@ -606,6 +613,39 @@ def _require_harness_base(release: Path, base: TargetedReplay, original: dict) -
             raise ValueError(f"missing or mismatched harness demonstration: {task['task_id']}")
     if harness:
         raise ValueError("unexpected harness demonstrations")
+    if with_exact:
+        additions = {pool: rows[_HARNESS_SIZES[pool]:] for pool, rows in base.pools.items()}
+        prior_ids = {row["sample_id"] for pool, rows in base.pools.items() for row in rows[:_HARNESS_SIZES[pool]]}
+        _check_exact_and_repair(additions, base, prior_ids)
+        _check_repair_sources(Path(original["eval_jsonl"]).parent, base)
+
+
+def _check_repair_sources(source: Path, base: TargetedReplay) -> None:
+    """Match the inherited repairs against their own release, not a larger Git practice set."""
+    from src.rl_v3.tasks import TIER_FILES
+    from tools.verified_rl_repairs import _eligible, _PROVENANCE
+
+    repairs = {}
+    for filename in TIER_FILES.values():
+        with (source / "train" / filename).open() as stream:
+            for task in map(json.loads, stream):
+                if _eligible(task):
+                    repairs[task["task_id"]] = task
+    edits = {
+        row["instance"] for row in base.pools["sft_edit"]
+        if row.get("recovery_kind") in ("clean_repair", "git_first_fix")
+    }
+    covered = {
+        row[key] for rows in base.pools.values() for row in rows for key in ("instance", "sample_id")
+        if row.get(key, "").startswith("git_fix_")
+    }
+    if len(edits) != 42 or edits != repairs.keys() or covered != edits:
+        raise ValueError("expected the original 42 verified Git repairs")
+    for pool in ("sft_edit", "cpt_patch"):
+        for row in base.pools[pool][_HARNESS_SIZES[pool]:]:
+            task = repairs[row["instance"]]
+            if row["source"] != task["source_dataset"] or any(row.get(k) != task[k] for k in _PROVENANCE):
+                raise ValueError(f"mismatched Git source for {row['instance']}")
 
 
 def _check_exact_and_repair(additions: dict, base: TargetedReplay, previous_ids: set[str]) -> None:
@@ -638,6 +678,54 @@ def _check_exact_and_repair(additions: dict, base: TargetedReplay, previous_ids:
         raise ValueError("repair demonstrations and patch documents must cover the same tasks")
 
 
+def _check_calculations(additions: dict, base: TargetedReplay) -> None:
+    """Keep new examples inside existing training coverage and separate by problem family."""
+    from tools import verified_rl_quantitative, verified_rl_science
+
+    expected = {}
+    for topic, families in (
+        ("quantitative", verified_rl_quantitative._FAMILIES),
+        ("science", verified_rl_science._FAMILIES),
+    ):
+        for family in families:
+            expected[f"sft_{topic}", family, "checked_calculation"] = 4
+            expected[f"sft_{topic}", family, "correct_calculation"] = 4
+            expected[f"cpt_{topic}", family, "calculation_cpt"] = 4
+    used = {
+        row["instance"] for rows in base.pools.values() for row in rows
+        if row.get("recovery_kind") in ("exact_tool", "exact_check_cpt")
+    }
+    counts = Counter()
+    for pool, rows in additions.items():
+        originals = {r["instance"]: r for r in base.pools.get(pool, ()) if _transfer_template(pool, r)}
+        for row in rows:
+            instance, kind = row["instance"], row.get("recovery_kind")
+            original = originals.get(instance)
+            if (not original or instance in used or not _checked_template(row)
+                    or row["sample_id"] != f"{kind}:{instance}" or row["source"] != original["source"]
+                    or row.get("original_source") != original["source"]
+                    or row.get("source_kind") != "derived_" + pool.partition("_")[2]
+                    or row.get("source_date") != original["generated_on"]
+                    or row.get("template_id") != original["template_id"]
+                    or row.get("track") != original["template_id"].partition(".")[0]):
+                raise ValueError(f"invalid or repeated calculation source in {pool}: {instance}")
+            used.add(instance)
+            counts[pool, row["template_id"].rsplit(".", 1)[1], kind] += 1
+            if pool.startswith("sft_"):
+                targets = row.get("supervised_ranges", ())
+                if (len(targets) != 2 or targets[0][1] > targets[1][0]
+                        or row.get("direct_answer") is not False):
+                    raise ValueError(f"incomplete calculation supervision for {instance}")
+                if kind == "correct_calculation":
+                    failures = row.get("failure_ranges", ())
+                    if (len(failures) != 1 or row.get("failure_origin") != "wrong_model"
+                            or not 0 < failures[0][0] < failures[0][1] < targets[0][0]
+                            or row.get("failure_tokens") != [failures[0][1] - failures[0][0]]):
+                        raise ValueError(f"invalid masked calculation failure for {instance}")
+    if counts != expected:
+        raise ValueError(f"unexpected checked calculation replay counts: {counts}")
+
+
 def _extended_pools(args, tok, rng, stream):
     base = TargetedReplay(args.extend_dir, tok.eos_token_id)
     original = json.loads((args.extend_dir / "manifest.json").read_bytes())
@@ -648,19 +736,25 @@ def _extended_pools(args, tok, rng, stream):
     # Use the loader's normalized metadata for both stage detection and the published prefix.
     kinds = {row["recovery_kind"] for rows in base.pools.values() for row in rows if "recovery_kind" in row}
     exact_and_repair = getattr(args, "exact_tools_and_repairs", False)
-    if kinds.intersection(kind for _, kind in _EXACT_REPAIR_COUNTS):
+    calculations = getattr(args, "checked_calculations", False)
+    if not calculations and kinds.intersection(kind for _, kind in _EXACT_REPAIR_COUNTS):
         raise ValueError("replay release already contains exact tool or repair demonstrations")
-    if exact_and_repair:
+    if exact_and_repair or calculations:
         if (release / "eval.jsonl").read_bytes() != evaluation:
-            raise ValueError("exact tool and repair training release has a different evaluation")
-        _require_harness_base(release, base, original)
+            raise ValueError("training release has a different evaluation")
+        _require_harness_base(release, base, original, with_exact=calculations)
     elif kinds & {"ood_clean", "ood_repair", "ood_cpt"}:
         raise ValueError("replay release already contains harness demonstrations")
     stream.write(base.tokens.tobytes())
     previous_ids = {r["sample_id"] for rows in base.pools.values() for r in rows}
     additions = defaultdict(list)
     write = partial(_write_record, stream, additions)
-    if exact_and_repair:
+    if calculations:
+        from tools.verified_rl_checked_calc import write_checked_calculations
+
+        write_checked_calculations(release, base, tok, write)
+        _check_calculations(additions, base)
+    elif exact_and_repair:
         from tools.verified_rl_exact_tools import write_exact_tool_demos
         from tools.verified_rl_repairs import write_repair_demos
 
@@ -726,15 +820,20 @@ def main() -> None:
     mode.add_argument("--extend-dir", type=Path,
                       help="Append the next replay stage in order: transfer, recovery with direct and multifile examples, "
                            "then harness demonstrations. Preserve all previous pool and token prefixes.")
-    parser.add_argument("--exact-tools-and-repairs", action="store_true",
-                        help="Extend the complete December 26 harness replay with exact calculations and Git repairs.")
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument("--exact-tools-and-repairs", action="store_true",
+                       help="Extend the complete December 26 harness replay with exact calculations and Git repairs.")
+    stage.add_argument("--checked-calculations", action="store_true",
+                       help="Extend the exact tool and repair replay with checked calculations and corrected models.")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int)
     args = parser.parse_args()
     if args.exact_tools_and_repairs and not args.extend_dir:
         parser.error("--exact-tools-and-repairs requires --extend-dir")
+    if args.checked_calculations and not args.extend_dir:
+        parser.error("--checked-calculations requires --extend-dir")
     if args.seed is None:
-        args.seed = 20261226 if args.exact_tools_and_repairs else 20261225
+        args.seed = 20261226 if args.exact_tools_and_repairs or args.checked_calculations else 20261225
     if args.out_dir.exists() or args.out_dir.is_symlink():
         parser.error("use a new output directory")
     with tempfile.TemporaryDirectory(dir=args.out_dir.parent, prefix=args.out_dir.name + ".tmp-") as tmp:

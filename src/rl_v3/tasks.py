@@ -268,10 +268,11 @@ class ReplayPractice:
     """One pending turn per source, triggered by actual SFT batches only."""
 
     _GIT_DRAW_INTERVAL = 24
+    _CALCULATION_KINDS = ("exact_tool", "checked_calculation", "correct_calculation")
     _TRIGGERS = {
-        "sft_quantitative": ("exact_tool", "derived_quantitative"),
-        "sft_science": ("exact_tool", "derived_science"),
-        "sft_edit": ("git_first_fix", "upstream_git_fix"),
+        "sft_quantitative": (_CALCULATION_KINDS, "derived_quantitative"),
+        "sft_science": (_CALCULATION_KINDS, "derived_science"),
+        "sft_edit": (("git_first_fix",), "upstream_git_fix"),
     }
 
     def __init__(self, sampler: StratifiedCompetenceRLSampler, pools: dict, state: dict | None) -> None:
@@ -282,10 +283,10 @@ class ReplayPractice:
         self.demos: dict[str, tuple[str, dict]] = {}
         self.candidates: dict[str, dict[tuple[str, str], set[int]]] = {}
         self.git_singletons: dict[tuple[str, str], str] = {}
-        for pool, (kind, source) in self._TRIGGERS.items():
+        for pool, (kinds, source) in self._TRIGGERS.items():
             self.candidates[source] = {}
             for row in pools.get(pool, ()):
-                if row.get("recovery_kind") == kind:
+                if row.get("recovery_kind") in kinds:
                     if row["sample_id"] in self.demos or not row.get("template_id"):
                         raise ValueError("duplicate or incomplete practice demonstration")
                     self.demos[row["sample_id"]] = (source, row)

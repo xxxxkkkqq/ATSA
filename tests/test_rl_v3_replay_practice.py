@@ -17,11 +17,13 @@ from src.rl_v3.tasks import StratifiedCompetenceRLSampler
 from stages.stage4_rl import train_unified_rl as trainer
 from tests.test_rl_v3_curriculum import _band, _release, _task
 from tests.test_rl_v3_evaluation import _checkpoint, _PromptTokenizer
+from tools.build_verified_rl_tasks import generated_task
 
 
 QUANTITY = "derived_quantitative"
 SCIENCE = "derived_science"
 GIT = "upstream_git_fix"
+MODULES = "generated_multifile"
 
 
 def _weighted_draw(rng, weights):
@@ -36,9 +38,10 @@ def _weighted_draw(rng, weights):
 class Reference:
     """Keep a plain FIFO and inspect each remaining task when a ticket comes due."""
 
-    def __init__(self, sampler, pools):
+    def __init__(self, sampler, pools, *, project_ids=()):
         state = sampler.state_dict()
         self.tasks = sampler.tasks
+        self.project_ids = set(project_ids)
         self.steps = state["step_counter"]
         self.bands = state["band_draws"]
         self.credit = state["band_credit"]
@@ -50,12 +53,16 @@ class Reference:
         for pool, rows in pools.items():
             for row in rows:
                 self.covered.update((row.get("instance"), row.get("sample_id")))
-                if pool == "sft_edit" and row.get("recovery_kind") == "git_first_fix":
+                kind = row.get("recovery_kind")
+                if pool == "sft_edit" and kind == "git_first_fix":
                     self.demos.append((GIT, row))
-                if pool == "sft_quantitative" and row.get("recovery_kind") == "exact_tool":
-                    self.demos.append((QUANTITY, row))
-                if pool == "sft_science" and row.get("recovery_kind") == "exact_tool":
-                    self.demos.append((SCIENCE, row))
+                if pool == "sft_retry" and kind in ("module_edit_retry", "module_partial_retry"):
+                    self.demos.append((MODULES, row))
+                if kind in ("exact_tool", "checked_calculation", "correct_calculation", "python_short", "python_retry"):
+                    if pool == "sft_quantitative":
+                        self.demos.append((QUANTITY, row))
+                    if pool == "sft_science":
+                        self.demos.append((SCIENCE, row))
         self.waiting = []
         self.last = {}
         self.swaps = self.expired = self.fallbacks = self.scheduled = 0
@@ -107,7 +114,8 @@ class Reference:
                 draws = bucket["epoch"] * len(bucket["order"]) + bucket["cursor"]
                 for pos, index in enumerate(self._remaining(bucket)):
                     row = self.tasks[index]
-                    if (row.get("source_kind") == source and row["split"] == "train"
+                    origin = MODULES if row["task_id"] in self.project_ids else row.get("source_kind")
+                    if (origin == source and row["split"] == "train"
                             and row["task_id"] not in self.covered):
                         candidates.append((row["template_id"] not in templates, draws, t, key, pos))
             if candidates:
@@ -147,6 +155,11 @@ class Reference:
 
         actual = sampler.next_task(force_track=forced)
         assert actual["task_id"] == expected["task_id"]
+        if expected["task_id"] in self.project_ids:
+            assert "source_kind" not in expected
+            assert actual.get("source_kind") == (MODULES if forced is None else None)
+        else:
+            assert actual.get("source_kind") == expected.get("source_kind")
         assert actual["curriculum_band"] == band
         assert actual.get("replay_practice") == templates
         assert sampler.band_draws == self.bands
@@ -207,6 +220,62 @@ def test_exhaustive_candidate_scan_randomized_resume_and_fallback(tmp_path):
         if row.get("replay_practice"):
             assert row["task_id"] not in oracle.covered
     assert oracle.swaps and oracle.expired and oracle.fallbacks
+    assert sampler.state_dict()["rng_state"] == oracle.rng.getstate()
+
+
+def test_fourth_practice_source_and_python_retries_restore_original_fifo(tmp_path):
+    sampler, pools = _fixture(tmp_path)
+    projects = [
+        generated_task("train", "swe_workspace", family, index, 20261225)
+        for family in ("shipping", "quota", "orders", "ranking") for index in range(8)
+    ]
+    project_ids = {task["task_id"] for task in projects}
+    _release(tmp_path, sampler.tasks + projects)
+    sampler = StratifiedCompetenceRLSampler(tmp_path, admitted=True, seed=421)
+    for task in sampler.tasks:
+        sampler.record_outcome(task, [0] * 6)
+    old = sampler.enable_replay_practice(pools)
+    assert set(old.candidates) == {QUANTITY, SCIENCE, GIT}
+    old.record_sft([pools["sft_science"][0], pools["sft_edit"][0]])
+    saved = old.state_dict()
+    pools["sft_retry"] = []
+    pools["cpt_patch"] = []
+    for task in projects:
+        index = task["generation"]["index"]
+        if index < 2:
+            kind = ("module_partial_retry", "module_edit_retry")[index]
+            pools["sft_retry"].append(dict(
+                recovery_kind=kind, template_id=task["template_id"], instance=task["task_id"],
+                sample_id=f"{kind}:{task['task_id']}",
+            ))
+        elif index == 2:
+            pools["cpt_patch"].append(dict(instance=task["task_id"], recovery_kind="module_check_cpt"))
+    for name in ("sft_science", "sft_quantitative"):
+        for index, row in enumerate(pools[name]):
+            row["recovery_kind"] = ("python_short", "python_retry")[index % 2]
+    sampler.enable_replay_practice(pools, saved)
+    assert sampler.practice.state_dict() == saved
+    oracle = Reference(sampler, pools, project_ids=project_ids)
+    oracle.waiting = saved["pending"]
+    records = [row for rows in pools.values() for row in rows]
+    rng = random.Random(613)
+    scheduled = Counter()
+    for draw in range(640):
+        if draw % 17 == 0:
+            checkpoint = json.loads(json.dumps([sampler.state_dict(), sampler.practice.state_dict()]))
+            sampler = StratifiedCompetenceRLSampler(tmp_path, admitted=True)
+            sampler.load_state_dict(checkpoint[0])
+            sampler.enable_replay_practice(pools, checkpoint[1])
+        batch = rng.choices(records, k=rng.randrange(8))
+        oracle.replay(batch)
+        sampler.practice.record_sft(batch)
+        task = oracle.check_draw(sampler)
+        if task.get("replay_practice"):
+            assert task["task_id"] not in oracle.covered
+            scheduled[task["source_kind"]] += 1
+        sampler.record_outcome(task, [int(rng.random() < 0.01) for _ in range(6)])
+    assert set(scheduled) == {QUANTITY, SCIENCE, GIT, MODULES}
+    assert sampler.state_dict()["buckets"] == oracle.buckets
     assert sampler.state_dict()["rng_state"] == oracle.rng.getstate()
 
 

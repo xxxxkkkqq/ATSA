@@ -32,8 +32,8 @@ from src.rl_v3.targeted_replay import (
     PROGRAMMATIC_TEMPLATE, REPLAY_LIMIT, REPLAY_SCHEMA, TargetedReplay, _transfer_template,
 )
 from src.rlvr_verifiers import _exact_final_value, extract_all_boxed
-from src.sft_loss_mask import encode_assistant_only_episode
-from tools.build_verified_rl import _problem_keys
+from src.sft_loss_mask import IM_END, IM_START, encode_assistant_only_episode
+from tools.build_verified_rl import _problem_keys, fingerprints
 from tools.phase2b_sources import format_tool_call_block
 
 
@@ -569,18 +569,26 @@ def _checked_template(row: dict) -> bool:
             and row.get("tool_checked") is True and "teacher" not in row and "original_teacher" not in row)
 
 
-def _require_harness_base(release: Path, base: TargetedReplay, original: dict, *, with_exact: bool = False) -> None:
+def _require_harness_base(release: Path, base: TargetedReplay, original: dict, tok, *,
+                          with_exact: bool = False, with_calculations: bool = False) -> None:
     """Require all earlier pools and match the harness jobs to the admitted training split."""
     from tools.verified_rl_harness import _select as select_harness
 
     expected = _HARNESS_SIZES.copy()
-    if with_exact:
+    stage = "harness"
+    if with_exact or with_calculations:
+        stage = "exact tool and repair"
         for (pool, _), count in _EXACT_REPAIR_COUNTS.items():
             expected[pool] += count
+    exact_sizes = expected.copy()
+    if with_calculations:
+        stage = "checked calculation"
+        for (pool, kind), count in _EXACT_REPAIR_COUNTS.items():
+            if kind in ("exact_tool", "exact_check_cpt"):
+                expected[pool] += count
     if (original.get("seed") != 20261226 or original["pools"] != base.pools
             or {k: len(rows) for k, rows in base.pools.items()} != expected
             or original.get("counts") != _pool_counts(base.pools)):
-        stage = "exact tool and repair" if with_exact else "harness"
         raise ValueError(f"expected the complete December 26 {stage} replay release")
 
     spans = []
@@ -613,11 +621,18 @@ def _require_harness_base(release: Path, base: TargetedReplay, original: dict, *
             raise ValueError(f"missing or mismatched harness demonstration: {task['task_id']}")
     if harness:
         raise ValueError("unexpected harness demonstrations")
-    if with_exact:
-        additions = {pool: rows[_HARNESS_SIZES[pool]:] for pool, rows in base.pools.items()}
+    if with_exact or with_calculations:
+        additions = {pool: rows[_HARNESS_SIZES[pool]:exact_sizes[pool]] for pool, rows in base.pools.items()}
         prior_ids = {row["sample_id"] for pool, rows in base.pools.items() for row in rows[:_HARNESS_SIZES[pool]]}
         _check_exact_and_repair(additions, base, prior_ids)
         _check_repair_sources(Path(original["eval_jsonl"]).parent, base)
+    if with_calculations:
+        calculations = {pool: rows[exact_sizes[pool]:] for pool, rows in base.pools.items()}
+        _check_calculations(calculations, base)
+        for rows in calculations.values():
+            for row in rows:
+                start = row["offset"]
+                _check_tool_targets(tok, base.tokens[start:start + row["tokens"]].tolist(), row)
 
 
 def _check_repair_sources(source: Path, base: TargetedReplay) -> None:
@@ -726,6 +741,131 @@ def _check_calculations(additions: dict, base: TargetedReplay) -> None:
         raise ValueError(f"unexpected checked calculation replay counts: {counts}")
 
 
+def _require_project_extension(release: Path, previous: Path) -> None:
+    """Use the Git-only extension of the release that supplied the checked calculations."""
+    from src.rl_v3.tasks import TIER_FILES, load_admitted_manifest
+    from tools.build_verified_rl import FILES, _statistics
+    from tools.verified_rl_repairs import _eligible
+
+    parent = load_admitted_manifest(previous)
+    current = load_admitted_manifest(release)
+    extension = current.get("extension", {})
+    if (set(parent["files"]) != set(FILES) or current["files"].keys() != parent["files"].keys()
+            or extension.get("base_files") != parent["files"] or current["settings"] != parent["settings"]
+            or current["files"]["eval.jsonl"] != parent["files"]["eval.jsonl"] or current["eval"] != parent["eval"]):
+        raise ValueError("expected the same base files, settings and fixed evaluation for project extension")
+
+    # Preserve task order within every tier. A new manifest alone cannot attest to the old prefix.
+    additions = []
+    for name in TIER_FILES.values():
+        with (previous / "train" / name).open("rb") as old, (release / "train" / name).open("rb") as new:
+            for line in old:
+                if new.readline() != line:
+                    raise ValueError(f"project extension changed the original training rows in {name}")
+            for task in map(json.loads, new):
+                if len(additions) >= 22 or not _eligible(task):
+                    raise ValueError(f"unexpected project extension task in {name}: {task['task_id']}")
+                additions.append(task)
+
+    added = _statistics(additions)
+    if len(additions) != 22 or extension.get("added") != added:
+        raise ValueError("expected the verified 22-project extension of the checked calculation source")
+    expected = {}
+    for key, delta in added.items():
+        prior = parent["train"][key]
+        if isinstance(delta, dict):
+            expected[key] = dict(Counter(prior) + Counter(delta))
+        else:
+            expected[key] = prior + delta
+    if current["train"] != expected or expected["by_origin"].get("upstream_git_fix") != 80:
+        raise ValueError("incorrect training statistics for project extension")
+
+
+def _check_tool_targets(tok, ids, row: dict) -> None:
+    """Reconstruct complete assistant turns and exclude the failed action including its close."""
+    kind = row["recovery_kind"]
+    if kind.endswith("_cpt"):
+        if any(key in row for key in ("supervised_ranges", "failure_ranges", "failure_origin", "failure_tokens")):
+            raise ValueError("unexpected turn labels on a CPT document")
+        return
+    turns, failed, origin = {
+        "checked_calculation": (2, None, None),
+        "correct_calculation": (3, 0, "wrong_model"),
+        "python_short": (2, None, None),
+        "python_retry": (3, 0, "python_exception"),
+        "module_edit_retry": (9, 1, "edit_no_match"),
+        "module_partial_retry": (8, 2, "partial_public_test"),
+    }[kind]
+    header = tuple(tok.encode(f"{IM_START}assistant\n", add_special_tokens=False))
+    end = tok.convert_tokens_to_ids(IM_END)
+    spans = []
+    for index, token in enumerate(ids):
+        if token == header[0] and tuple(ids[index:index + len(header)]) == header:
+            start = index + len(header)
+            spans.append((start, ids.index(end, start) + 1))
+    if (len(spans) != turns or row.get("direct_answer") is not False
+            or any(not 1 < hi - lo <= row["turn_limit"] for lo, hi in spans)):
+        raise ValueError("incomplete or overlong tool recovery trajectory")
+    failures = []
+    if failed is not None:
+        lo, hi = spans.pop(failed)
+        failures.append((lo, hi - 1))
+    if (row.get("failure_origin") != origin or list(map(tuple, row.get("failure_ranges", ()))) != failures
+            or row.get("failure_tokens", []) != [hi - lo for lo, hi in failures]
+            or list(map(tuple, row.get("supervised_ranges", ()))) != spans):
+        raise ValueError(f"invalid action mask for {row['instance']}")
+
+
+def _write_tool_recovery(release: Path, base: TargetedReplay, tok, write) -> None:
+    from tools import verified_rl_module_retry, verified_rl_python_retry
+
+    # The new numerical problems exist only in replay. Match them against the
+    # deterministic generator and the fixed evaluation before publication.
+    held_out = set()
+    with (release / "eval.jsonl").open() as stream:
+        for task in map(json.loads, stream):
+            held_out.update(fingerprints(task))
+    expected = {}
+    for pool, kind, task, _, error in verified_rl_python_retry._examples():
+        if held_out.intersection(fingerprints(task)):
+            raise ValueError("Python recovery overlaps the fixed evaluation")
+        expected[task["task_id"]] = (pool, kind, task, error)
+
+    # Reuse the 48 demonstrated projects. Leave all other projects for practice.
+    for position, (_, task, sft) in enumerate(verified_rl_module_retry._projects(release, base)):
+        pool, kind = "cpt_patch", "module_check_cpt"
+        if sft:
+            pool = "sft_retry"
+            kind = "module_edit_retry" if position % 2 == 0 else "module_partial_retry"
+        expected[task["task_id"]] = (pool, kind, task, None)
+    counts = Counter(kind for _, kind, _, _ in expected.values())
+    if counts != {"python_short": 48, "python_retry": 48, "python_short_cpt": 48,
+                  "module_edit_retry": 16, "module_partial_retry": 16, "module_check_cpt": 16}:
+        raise ValueError(f"unexpected tool recovery counts: {counts}")
+
+    def checked_write(pool, source, sample_id, ids, **row):
+        instance = row["instance"]
+        if instance not in expected:
+            raise ValueError(f"invalid or repeated tool recovery instance: {instance}")
+        target, kind, task, error = expected.pop(instance)
+        if (not _checked_template(row) or pool != target or row.get("recovery_kind") != kind
+                or sample_id != f"{kind}:{instance}" or source != task["source_dataset"]
+                or row.get("source_kind") != task.get("source_kind", "generated_multifile")
+                or row.get("source_date") != task.get("source_date", "2026-12-25")
+                or row.get("track") != task["rl_track"] or row.get("template_id") != task["template_id"]
+                or row.get("difficulty_tier") != task["difficulty_tier"] or row.get("error_type") != error
+                or row.get("generation") != task.get("generation")
+                or row.get("original_source") != (source if "generation" in task else None)):
+            raise ValueError(f"invalid tool recovery provenance: {instance}")
+        _check_tool_targets(tok, ids, row)
+        write(pool, source, sample_id, ids, **row)
+
+    verified_rl_python_retry.write_python_retry_demos(release, base, tok, checked_write)
+    verified_rl_module_retry.write_module_retry_demos(release, base, tok, checked_write)
+    if expected:
+        raise ValueError(f"missing {len(expected)} tool recovery examples")
+
+
 def _extended_pools(args, tok, rng, stream):
     base = TargetedReplay(args.extend_dir, tok.eos_token_id)
     original = json.loads((args.extend_dir / "manifest.json").read_bytes())
@@ -737,19 +877,24 @@ def _extended_pools(args, tok, rng, stream):
     kinds = {row["recovery_kind"] for rows in base.pools.values() for row in rows if "recovery_kind" in row}
     exact_and_repair = getattr(args, "exact_tools_and_repairs", False)
     calculations = getattr(args, "checked_calculations", False)
-    if not calculations and kinds.intersection(kind for _, kind in _EXACT_REPAIR_COUNTS):
+    recovery = getattr(args, "tool_recovery", False)
+    if not (calculations or recovery) and kinds.intersection(kind for _, kind in _EXACT_REPAIR_COUNTS):
         raise ValueError("replay release already contains exact tool or repair demonstrations")
-    if exact_and_repair or calculations:
+    if exact_and_repair or calculations or recovery:
         if (release / "eval.jsonl").read_bytes() != evaluation:
             raise ValueError("training release has a different evaluation")
-        _require_harness_base(release, base, original, with_exact=calculations)
+        _require_harness_base(release, base, original, tok, with_exact=calculations, with_calculations=recovery)
+        if recovery:
+            _require_project_extension(release, Path(original["eval_jsonl"]).parent)
     elif kinds & {"ood_clean", "ood_repair", "ood_cpt"}:
         raise ValueError("replay release already contains harness demonstrations")
     stream.write(base.tokens.tobytes())
     previous_ids = {r["sample_id"] for rows in base.pools.values() for r in rows}
     additions = defaultdict(list)
     write = partial(_write_record, stream, additions)
-    if calculations:
+    if recovery:
+        _write_tool_recovery(release, base, tok, write)
+    elif calculations:
         from tools.verified_rl_checked_calc import write_checked_calculations
 
         write_checked_calculations(release, base, tok, write)
@@ -825,6 +970,8 @@ def main() -> None:
                        help="Extend the complete December 26 harness replay with exact calculations and Git repairs.")
     stage.add_argument("--checked-calculations", action="store_true",
                        help="Extend the exact tool and repair replay with checked calculations and corrected models.")
+    stage.add_argument("--tool-recovery", action="store_true",
+                       help="Extend the checked calculations with short Python and two-module recovery examples.")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int)
     args = parser.parse_args()
@@ -832,8 +979,13 @@ def main() -> None:
         parser.error("--exact-tools-and-repairs requires --extend-dir")
     if args.checked_calculations and not args.extend_dir:
         parser.error("--checked-calculations requires --extend-dir")
+    if args.tool_recovery and not args.extend_dir:
+        parser.error("--tool-recovery requires --extend-dir")
     if args.seed is None:
-        args.seed = 20261226 if args.exact_tools_and_repairs or args.checked_calculations else 20261225
+        december_26 = args.exact_tools_and_repairs or args.checked_calculations or args.tool_recovery
+        args.seed = 20261226 if december_26 else 20261225
+    if args.tool_recovery and args.seed != 20261226:
+        parser.error("--tool-recovery requires --seed 20261226")
     if args.out_dir.exists() or args.out_dir.is_symlink():
         parser.error("use a new output directory")
     with tempfile.TemporaryDirectory(dir=args.out_dir.parent, prefix=args.out_dir.name + ".tmp-") as tmp:

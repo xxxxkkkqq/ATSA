@@ -268,12 +268,30 @@ class ReplayPractice:
     """One pending turn per source, triggered by actual SFT batches only."""
 
     _GIT_DRAW_INTERVAL = 24
-    _CALCULATION_KINDS = ("exact_tool", "checked_calculation", "correct_calculation")
+    _CALCULATION_KINDS = ("exact_tool", "checked_calculation", "correct_calculation", "python_short", "python_retry")
+    _MODULE_TEMPLATES = frozenset({
+        "swe_workspace.shipping", "swe_workspace.quota", "swe_workspace.orders", "swe_workspace.ranking",
+    })
     _TRIGGERS = {
         "sft_quantitative": (_CALCULATION_KINDS, "derived_quantitative"),
         "sft_science": (_CALCULATION_KINDS, "derived_science"),
         "sft_edit": (("git_first_fix",), "upstream_git_fix"),
+        "sft_retry": (("module_edit_retry", "module_partial_retry"), "generated_multifile"),
     }
+
+    @classmethod
+    def _is_module_task(cls, task: dict) -> bool:
+        """The original generated tasks predate source_kind. Verify their training identity."""
+        template = task.get("template_id")
+        if (template not in cls._MODULE_TEMPLATES or task.get("split") != "train"
+                or task.get("rl_track") != "swe_workspace" or task.get("source_kind") is not None):
+            return False
+        generation = task.get("generation")
+        if not isinstance(generation, dict) or generation.get("seed") != 20261225:
+            return False
+        index = generation.get("index")
+        return (type(index) is int and index >= 0 and task.get("source_dataset") == f"atsa/verified-v1/{template}"
+                and task.get("source_id") == task.get("task_id") == f"verified-v1:{template}:20261225:{index}")
 
     def __init__(self, sampler: StratifiedCompetenceRLSampler, pools: dict, state: dict | None) -> None:
         self.covered = {
@@ -283,21 +301,35 @@ class ReplayPractice:
         self.demos: dict[str, tuple[str, dict]] = {}
         self.candidates: dict[str, dict[tuple[str, str], set[int]]] = {}
         self.git_singletons: dict[tuple[str, str], str] = {}
+        self.module_ids: set[str] = set()
         for pool, (kinds, source) in self._TRIGGERS.items():
+            # Earlier releases had no practice or reporting channel for generated projects.
+            if source == "generated_multifile" and not any(
+                row.get("recovery_kind") in kinds for row in pools.get(pool, ())
+            ):
+                continue
             self.candidates[source] = {}
             for row in pools.get(pool, ()):
                 if row.get("recovery_kind") in kinds:
                     if row["sample_id"] in self.demos or not row.get("template_id"):
                         raise ValueError("duplicate or incomplete practice demonstration")
+                    if source == "generated_multifile" and row["template_id"] not in self._MODULE_TEMPLATES:
+                        raise ValueError("invalid two-module practice template")
                     self.demos[row["sample_id"]] = (source, row)
         for track, buckets in sampler._buckets.items():
             for label, bucket in buckets.items():
                 for index in bucket.base_indices:
                     task = sampler.tasks[index]
-                    options = self.candidates.get(task.get("source_kind"))
+                    source = task.get("source_kind")
+                    if source == "generated_multifile":
+                        raise ValueError("generated_multifile is a derived practice label")
+                    if "generated_multifile" in self.candidates and self._is_module_task(task):
+                        source = "generated_multifile"
+                        self.module_ids.add(task["task_id"])
+                    options = self.candidates.get(source)
                     if options is None or task["split"] != "train":
                         continue
-                    if len(bucket.base_indices) == 1 and task["source_kind"] == "upstream_git_fix":
+                    if len(bucket.base_indices) == 1 and source == "upstream_git_fix":
                         self.git_singletons[track, label] = task["task_id"]
                     if task["task_id"] not in self.covered:
                         options.setdefault((track, label), set()).add(index)
@@ -657,6 +689,9 @@ class StratifiedCompetenceRLSampler:
             task["rl_track"] = chosen_track
             task["difficulty_tier"] = chosen_tier
         task.pop("replay_practice", None)
+        if practice is not None and task["task_id"] in practice.module_ids:
+            # Publish the same reporting label on ordinary and scheduled draws, on the copy only.
+            task["source_kind"] = "generated_multifile"
         if templates:
             task["replay_practice"] = templates
         if practice is not None and (chosen_track, chosen) in practice.git_singletons:

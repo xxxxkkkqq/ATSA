@@ -56,6 +56,7 @@ from src.rlvr_verifiers import (
     FALLBACK_LEAN_BIN,
     _CODE_BLOCK_RE,
     _STD_LEAN_PRELUDE,
+    _exact_final_value,
     _get_lean_lsp_worker,
     _lean_axioms_clean,
     _lean_tokens,
@@ -102,6 +103,35 @@ def _single_number(text: str, *, answer: bool = False) -> Fraction | None:
         return Fraction(value)
     except (ValueError, ZeroDivisionError):
         return None
+
+
+_PYTHON_ERROR_KINDS = {
+    "SyntaxError": "syntax", "IndentationError": "syntax", "TabError": "syntax",
+    "AssertionError": "assertion", "NameError": "name", "UnboundLocalError": "name",
+    "TypeError": "type", "ValueError": "value", "IndexError": "index", "KeyError": "key",
+    "ArithmeticError": "arithmetic", "ZeroDivisionError": "arithmetic", "OverflowError": "arithmetic",
+    "FloatingPointError": "arithmetic", "ImportError": "import", "ModuleNotFoundError": "import",
+    "TimeoutExpired": "timeout", "SandboxError": "sandbox",
+}
+
+
+def _python_error_kind(output: str) -> str:
+    """Classify the final diagnostic line without recording arbitrary program output."""
+    exception = output.rstrip().rpartition("\n")[2].partition(":")[0].strip()
+    return _PYTHON_ERROR_KINDS.get(exception, "unknown")
+
+
+def _edit_error_kind(message: str) -> str:
+    if message.startswith(("EditError:", "PatchError: SEARCH block not found")):
+        return "no_match"
+    if message.startswith(("PatchError: invalid range or ambiguous", "PatchError: hunk context mismatch")):
+        return "context"
+    if message.startswith(("FileNotFoundError:", "FileExistsError:", "IsADirectoryError:", "PermissionError:",
+                           "PatchError: conflicting file and directory paths")):
+        return "path"
+    if message.startswith(("ToolCallError:", "PatchError: empty patch")):
+        return "arguments"
+    return "patch" if message.startswith("PatchError:") else "unknown"
 
 
 def truncate_tool_output(text: str, limit: int = 3600) -> str:
@@ -201,6 +231,14 @@ class ParsedToolCall:
     arguments: dict[str, Any]
     raw_name: str = ""
     parse_error: str = ""
+
+    @property
+    def dispatch_name(self) -> str:
+        """Resolve the editor's read-only subcommand while preserving its recorded action name."""
+        if self.name == "edit_file" and isinstance(self.arguments, dict):
+            if str(self.arguments.get("command") or "").strip().lower() == "view":
+                return "read_file"
+        return self.name
 
 
 def parse_chatml_tool_call(text: str) -> ParsedToolCall | None:
@@ -1038,6 +1076,10 @@ class EpisodeEnvSession:
     initial_smoke_src: str = field(default="", init=False)
     workspace_edited: bool = field(default=False, init=False)
     swe_actions: list[str] = field(default_factory=list, init=False)
+    swe_edit_errors: list[str | None] = field(default_factory=list, init=False)
+    swe_module_changes: list[int] = field(default_factory=list, init=False)
+    _module_text: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _changed_modules: set[str] = field(default_factory=set, init=False, repr=False)
     swe_edited: bool = field(default=False, init=False)
     # A test was dispatched after an edit, even if it failed or a later edit followed.
     tested_after_edit: bool = field(default=False, init=False)
@@ -1045,6 +1087,7 @@ class EpisodeEnvSession:
     first_public_pass_after_edit: bool = field(default=False, init=False)
     python_called: bool = field(default=False, init=False)
     python_succeeded: bool = field(default=False, init=False)
+    python_results: list[str | None] = field(default_factory=list, init=False)
     _last_python_value: Fraction | None = field(default=None, init=False, repr=False)
     tool_input_read: bool = field(default=False, init=False)
     tool_stage_ready: bool = field(default=False, init=False)
@@ -1073,6 +1116,38 @@ class EpisodeEnvSession:
             and not self.truncated and not self.cot_leaked
             and _single_number(self.final_answer_text, answer=True) == self._last_python_value
         )
+
+    def compare_python_final_value(self) -> bool | None:
+        """Compare a unique final value with the last successful Python result, if both exist."""
+        from src.rl_v3.objectives import has_repetition_collapse
+
+        if (self._last_python_value is None or self.ended_on_tool_call or self.truncated
+                or self.cot_leaked or self.had_repetition_collapse):
+            return None
+        answer = self.final_answer_text.strip()
+        if has_explicit_cot_leak(answer, self.final_answer_token_ids) or has_repetition_collapse(answer):
+            return None
+        # The grader also falls back to a bare last line. Avoid accepting a list
+        # of candidate numbers that happens to end in the Python observation.
+        if len(answer.splitlines()) > 1 and not re.search(r"\\(?:boxed|fbox)\s*\{", answer):
+            return None
+        value = _single_number(_exact_final_value(answer), answer=True)
+        return value == self._last_python_value if value is not None else None
+
+    @property
+    def swe_modules_changed(self) -> int:
+        return len(self._changed_modules)
+
+    def _observe_workspace_edit(self) -> None:
+        """Observe actual text transitions, including edits of a secondary module and reversions."""
+        if self.workspace_dir is None:
+            return
+        for name, previous in self._module_text.items():
+            current = read_artifact(self.workspace_dir, name)
+            if current is not None and current != previous:
+                self._module_text[name] = current
+                self._changed_modules.add(name)
+                self.swe_module_changes[-1] += 1
 
     def __post_init__(self) -> None:
         if type(self.max_truncation_retries) is not int or self.max_truncation_retries not in TRUNCATION_RETRY_LIMITS:
@@ -1109,6 +1184,7 @@ class EpisodeEnvSession:
                     raise ValueError("Invalid workspace module names or contents")
                 for name, code in modules.items():
                     (self.workspace_dir / name).write_text(code, encoding="utf-8")
+                    self._module_text[name] = code.replace("\r\n", "\n").replace("\r", "\n")
                 self.initial_smoke_src = (
                     "import os, sys\nsys.path.insert(0, os.getcwd())\nfrom solution import *\n"
                     + vp["public_test_code"]
@@ -1137,6 +1213,7 @@ class EpisodeEnvSession:
 
             sol_path = self.workspace_dir / "solution.py"
             sol_path.write_text(starter_code, encoding="utf-8")
+            self._module_text["solution.py"] = starter_code.replace("\r\n", "\n").replace("\r", "\n")
             self.initial_solution_hash = hashlib.sha256(starter_code.encode("utf-8")).hexdigest()
             (self.workspace_dir / "README_TASK.md").write_text(
                 str(self.task.get("prompt") or "").strip() + "\n", encoding="utf-8"
@@ -1512,6 +1589,10 @@ class EpisodeEnvSession:
         self.turns_used += 1
         if self.track == "swe_workspace":
             self.swe_actions.append("truncated" if truncated else "blocked")
+            self.swe_edit_errors.append(None)
+            self.swe_module_changes.append(0)
+        elif self.track in ("math_tir", "stem_logic_long"):
+            self.python_results.append(None)
         is_direct = bool(self.task.get("direct_answer"))
         is_final_allowed_turn = is_final_allowed_turn or is_direct
         text = (turn_text or "").strip()
@@ -1666,20 +1747,16 @@ class EpisodeEnvSession:
                 self.first_public_pass_after_edit = not had_err
             self.tested_after_edit = True
             self.public_pass_after_edit |= not had_err
-        if self.track == "swe_workspace" and not self.swe_edited:
-            # A shell or Python action can change a secondary module. Keep this
-            # observation separate from workspace_edited, which affects scoring.
+        if self.track == "swe_workspace":
+            dispatched = parsed.dispatch_name
+            if had_err and dispatched in ("edit_file", "apply_patch"):
+                self.swe_edit_errors[-1] = _edit_error_kind(obs)
+            if dispatched in ("run_shell", "run_python", "exec", "apply_patch", "edit_file"):
+                self._observe_workspace_edit()
+            # Keep the existing submission rule for declared and legacy workspaces.
+            # In particular, workspace_edited itself affects scoring.
             modules = (self.task.get("verifier_payload") or {}).get("starter_files")
-            if not modules:
-                self.swe_edited = self.workspace_edited
-            elif self.workspace_dir is not None and parsed.name in (
-                "run_shell", "run_python", "exec", "apply_patch", "edit_file"
-            ):
-                for name, initial in modules.items():
-                    current = read_artifact(self.workspace_dir, name)
-                    if current is not None and current != initial.replace("\r\n", "\n").replace("\r", "\n"):
-                        self.swe_edited = True
-                        break
+            self.swe_edited |= bool(self._changed_modules) if modules else self.workspace_edited
         if self._repeat_tool_streak == 2 and had_err:
             obs = (
                 f"{obs}\n[Warning: Identical failing command repeated. "
@@ -1712,11 +1789,18 @@ class EpisodeEnvSession:
             if not code:
                 return "ToolCallError: `run_python` requires a non-empty `code` argument.", True
             self.python_called = True
+            if self.python_results:
+                self.python_results[-1] = "unknown"  # Also covers a dispatch exception in step_turn.
             result, failed = self._run_python_in_workspace(code)
             if not failed:
                 self.python_succeeded = True
                 # A later successful non-numeric output invalidates an earlier value.
                 self._last_python_value = _single_number(result)
+            if self.python_results:
+                if failed:
+                    self.python_results[-1] = _python_error_kind(result)
+                else:
+                    self.python_results[-1] = "single_value" if self._last_python_value is not None else "other_output"
             return result, failed
 
         if parsed.name == "run_shell":
@@ -1859,7 +1943,7 @@ class EpisodeEnvSession:
             entries = sorted(p.name + ("/" if p.is_dir() else f" ({p.stat().st_size}B)") for p in target.iterdir())
             return "Files in `/workspace`:\n" + "\n".join(entries), False
 
-        if parsed.name == "read_file":
+        if parsed.dispatch_name == "read_file":
             raw_cmd = str(args.get("command") or "").strip()
             cmd_file = raw_cmd[5:].strip() if raw_cmd.lower().startswith("open ") else ""
             rel = str(
@@ -1898,10 +1982,6 @@ class EpisodeEnvSession:
 
         if parsed.name == "edit_file":
             sub_cmd = str(args.get("command") or "").strip().lower()
-            if sub_cmd == "view":
-                return self._execute_chatml_tool(
-                    ParsedToolCall(name="read_file", arguments=args, raw_name=parsed.raw_name)
-                )
             rel = str(
                 args.get("path")
                 or args.get("file_path")

@@ -28,6 +28,8 @@ from src.omni_core import DEFAULT_ADAPTIVE_STOP_EPS, OmniLanguageEngine
 from src.rl_v3.envs import SharedRLToolResources, build_track_prompt_ids
 from src.rl_v3.rollout import (
     BUDGET_HIT_FIELDS,
+    PYTHON_EVENTS,
+    SWE_EVENTS,
     load_and_configure_rl_v3_engine,
     max_prompt_tokens,
     rollout_multiplexed_wave,
@@ -236,16 +238,23 @@ def _episode_record(episode: dict[str, Any]) -> dict[str, Any]:
         if key in episode:
             result[key] = episode[key]
     if episode.get("track") == "swe_workspace" and "swe_actions" in episode:
-        if len(episode["swe_actions"]) != len(episode["turn_token_counts"]):
-            raise ValueError("incomplete workspace action history")
+        for key in ("swe_actions", "swe_edit_errors", "swe_module_changes"):
+            if key in episode and len(episode[key]) != len(episode["turn_token_counts"]):
+                raise ValueError("incomplete workspace action history")
         for key in ("swe_actions", "workspace_edited", "tested_after_edit"):
             result[key] = episode[key]
-        if "public_pass_after_edit" in episode:
-            result["public_pass_after_edit"] = episode["public_pass_after_edit"]
-    # For short numerical submissions, preserve what the policy actually sent
-    # so format errors can be distinguished from wrong values after evaluation.
-    if episode.get("track") in ("math_tir", "stem_logic_long") and not episode.get("cot_leaked"):
-        result["answer_preview"] = episode.get("final_answer_text", "")[:512]
+        for key in ("public_pass_after_edit", "swe_edit_errors", "swe_module_changes", "swe_modules_changed", *SWE_EVENTS):
+            if key in episode:
+                result[key] = episode[key]
+    if episode.get("track") in ("math_tir", "stem_logic_long"):
+        if "python_results" in episode and len(episode["python_results"]) != len(episode["turn_token_counts"]):
+            raise ValueError("incomplete Python execution history")
+        for key in ("python_results", "python_called", *PYTHON_EVENTS):
+            if key in episode:
+                result[key] = episode[key]
+        # Preserve the numerical response preview, excluding unfinished tool calls.
+        if not episode.get("cot_leaked") and not episode.get("ended_on_tool_call"):
+            result["answer_preview"] = episode.get("final_answer_text", "")[:512]
     return result
 
 

@@ -55,6 +55,14 @@ from src.rl_v3.tasks import classify_rl_task_track
 # Multiple events can occur in one trajectory. A full turn (including an exact
 # tie) counts as a turn cut. Context cuts shorten a turn or prevent feedback.
 BUDGET_HIT_FIELDS = ("turn_token_limit_hit", "turn_count_limit_hit", "context_limit_hit")
+PYTHON_EVENTS = (
+    "python_succeeded", "python_answer_match", "python_final_value_comparable", "python_final_value_match",
+    "python_failed", "python_retried", "python_retry_succeeded", "python_retry_answer_match",
+)
+SWE_EVENTS = (
+    "first_public_pass_after_edit", "swe_multiple_modules_changed", "swe_edited_after_public_pass",
+    "swe_failed_after_edit", "swe_reedited_after_failure", "swe_retested_after_failure", "swe_retest_passed",
+)
 
 
 @dataclass(frozen=True)
@@ -907,6 +915,56 @@ def _wait_for_wave_jobs(jobs: list[Future[Any]]) -> None:
             job.result()
 
 
+def _recovery_events(session: EpisodeEnvSession, statuses: list[str]) -> dict[str, Any]:
+    """Summarize ordered tool events after grading. Read-only successes cannot qualify as repairs."""
+    if session.python_results:
+        failed = retried = recovered = False
+        for result in session.python_results:
+            if result is None:
+                continue
+            retried |= failed
+            if result in ("single_value", "other_output"):
+                recovered |= failed
+            else:
+                failed = True
+        match = session.compare_python_final_value()
+        return {
+            "python_results": session.python_results,
+            "python_final_value_comparable": match is not None,
+            "python_final_value_match": match is True,
+            "python_failed": failed,
+            "python_retried": retried,
+            "python_retry_succeeded": recovered,
+            "python_retry_answer_match": recovered and match is True,
+        }
+
+    if session.swe_module_changes:
+        edited = failed = passed = edited_after_pass = False
+        reedited = retested = recovered = False
+        for action, status, changes in zip(session.swe_actions, statuses, session.swe_module_changes, strict=True):
+            if changes:
+                edited = True
+                edited_after_pass |= passed
+                reedited |= failed
+            if action == "run_tests" and edited and status in ("ok", "error"):
+                failed |= status == "error"
+                passed |= status == "ok"
+                retested |= reedited
+                recovered |= reedited and status == "ok"
+        return {
+            "swe_edit_errors": session.swe_edit_errors,
+            "swe_module_changes": session.swe_module_changes,
+            "swe_modules_changed": session.swe_modules_changed,
+            "swe_multiple_modules_changed": session.swe_modules_changed >= 2,
+            "swe_edited_after_public_pass": edited_after_pass,
+            "swe_failed_after_edit": failed,
+            "swe_reedited_after_failure": reedited,
+            "swe_retested_after_failure": retested,
+            "swe_retest_passed": recovered,
+        }
+    return {}
+
+
 def rollout_multiplexed_wave(
     engine: OmniLanguageEngine,
     tok: Any,
@@ -1259,6 +1317,7 @@ def rollout_multiplexed_wave(
                     "python_called": getattr(sess, "python_called", False),
                     "python_succeeded": getattr(sess, "python_succeeded", False),
                     "python_answer_match": getattr(sess, "python_answer_match", False),
+                    **_recovery_events(sess, turn_tool_status[i]),
                     "turn_had_error": list(sess.turn_had_error),
                     "reward": rew_val,
                     "turns": int(sess.turns_used),

@@ -28,6 +28,7 @@ post-training framework backed by ``src/rl_v3/``:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from contextlib import nullcontext
 import hashlib
 from itertools import pairwise
@@ -87,6 +88,8 @@ from src.rl_v3.objectives import (
 )
 from src.rl_v3.rollout import (
     BUDGET_HIT_FIELDS,
+    PYTHON_EVENTS,
+    SWE_EVENTS,
     configure_rl_v3_optimizer,
     load_and_configure_rl_v3_engine,
     max_prompt_tokens,
@@ -171,7 +174,7 @@ def _record_turn_usage(
 
 
 def _record_behavior(group: list[dict[str, Any]], track: str, *summaries: dict[str, Any]) -> None:
-    """Count episode-level events and their intersection with the final binary reward."""
+    """Count calls by outcome, then trajectories with each event and its intersection with reward."""
     totals = {
         "truncated": sum(_episode_was_truncated(ep) for ep in group),
         "truncated_tool": sum(
@@ -188,11 +191,23 @@ def _record_behavior(group: list[dict[str, Any]], track: str, *summaries: dict[s
         totals["no_tool_episodes"] = len(unassisted)
         totals["no_tool_correct"] = sum(int(ep["reward"]) for ep in unassisted)
         totals["python_called"] = sum(ep.get("python_called", False) for ep in group)
-        events = ("python_succeeded", "python_answer_match")
+        results = Counter(result for ep in group for result in ep.get("python_results", ()) if result is not None)
+        totals["python_executions"] = results.total()
+        totals["python_single_value_outputs"] = results.pop("single_value", 0)
+        totals["python_other_outputs"] = results.pop("other_output", 0)
+        totals["python_errors"] = results.total()
+        for kind, count in results.items():
+            totals[f"python_error_{kind}"] = count
+        events = PYTHON_EVENTS
     elif track == "swe_workspace":
         for key in ("workspace_edited", "tested_after_edit", "public_pass_after_edit"):
             totals[key] = sum(ep.get(key, False) for ep in group)
-        events = ("first_public_pass_after_edit",)
+        totals["swe_modules_changed"] = sum(ep.get("swe_modules_changed", 0) for ep in group)
+        errors = Counter(kind for ep in group for kind in ep.get("swe_edit_errors", ()) if kind is not None)
+        totals["swe_edit_errors"] = errors.total()
+        for kind, count in errors.items():
+            totals[f"swe_edit_error_{kind}"] = count
+        events = SWE_EVENTS
     else:
         events = ()
     for event in events:

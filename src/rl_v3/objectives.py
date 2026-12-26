@@ -21,7 +21,10 @@ Key algorithmic components:
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import nullcontext
+from io import StringIO
+import tokenize
 from typing import Any
 
 import torch
@@ -73,6 +76,19 @@ _SHORT_STUCK_RE = re.compile(r"([^\s\-=*#_`~|])\1{23,}|(..)\2{11,}|(...)\3{8,}|(
 _INCREMENTING_ID_RE = re.compile(r"(?:^|[\s\"'`(/])(#[ \t]*|[A-Za-z_][A-Za-z0-9_.-]*?)(\d{1,5})\b", re.M)
 
 
+def _has_incrementing_ids(text: str) -> bool:
+    inc_runs: dict[str, tuple[int, int]] = {}
+    for match in _INCREMENTING_ID_RE.finditer(text):
+        prefix, num_s = match.group(1), match.group(2)
+        val = int(num_s)
+        prev = inc_runs.get(prefix)
+        run_len = (prev[1] + 1) if (prev is not None and val == prev[0] + 1) else 1
+        if run_len >= 8:
+            return True
+        inc_runs[prefix] = (val, run_len)
+    return False
+
+
 def has_repetition_collapse(text: str, *, min_block: int = 24, min_repeats: int = 6) -> bool:
     """Detect degenerate repetitive loops (even when followed by a final `\\boxed{...}` tail)."""
     s = (text or "").strip()
@@ -92,15 +108,8 @@ def has_repetition_collapse(text: str, *, min_block: int = 24, min_repeats: int 
                 if win.count(tok) >= 8:
                     return True
     # Detect incrementing number hallucinations (`# 114 # 115 ...`, `sweep3.py ... sweep12.py`)
-    inc_runs: dict[str, tuple[int, int]] = {}
-    for match in _INCREMENTING_ID_RE.finditer(tail):
-        prefix, num_s = match.group(1), match.group(2)
-        val = int(num_s)
-        prev = inc_runs.get(prefix)
-        run_len = (prev[1] + 1) if (prev is not None and val == prev[0] + 1) else 1
-        if run_len >= 8:
-            return True
-        inc_runs[prefix] = (val, run_len)
+    if _has_incrementing_ids(tail):
+        return True
     if len(s) < min_block * min_repeats:
         return False
     # Check strided anchor substrings so loops occurring before a short closing answer are caught
@@ -126,6 +135,50 @@ def has_repetition_collapse(text: str, *, min_block: int = 24, min_repeats: int 
         else:
             run = 1
     return False
+
+
+def has_code_repetition(code: str, *, patch: bool) -> bool:
+    """Allow shared expression prefixes while checking repeated statements and prose."""
+    if patch:
+        code = re.sub(r"^[+\- ]", "", code, flags=re.MULTILINE)
+    fragments: Counter[tuple[str, ...]] = Counter()
+    prose: list[str] = []
+    for raw in code.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if has_repetition_collapse(line):
+            return True
+        # Hunks can start or end inside a Python expression. Tokenize each line
+        # independently so spacing and trailing comments cannot disguise repeats.
+        statement: list[str] = []
+        words_only = True
+        try:
+            for token in tokenize.generate_tokens(StringIO(line).readline):
+                if token.type == tokenize.COMMENT:
+                    prose.append(token.string)
+                    fragments[("#", *token.string[1:].split())] += 1
+                elif token.type == tokenize.OP and token.string == ";":
+                    if statement:
+                        fragments[tuple(statement)] += 1
+                        statement.clear()
+                elif token.string:
+                    statement.append(token.string)
+                    if token.type == tokenize.STRING:
+                        prose.append(token.string)
+                    if token.type not in (tokenize.NAME, tokenize.NUMBER):
+                        words_only = False
+        except (tokenize.TokenError, SyntaxError):
+            prose.append(line)
+        if statement:
+            fragments[tuple(statement)] += 1
+            if words_only:
+                prose.append(" ".join(statement))
+    return (
+        any(count >= 6 for count in fragments.values())
+        or _has_incrementing_ids(code)
+        or has_repetition_collapse("\n".join(prose))
+    )
 
 
 @dataclass

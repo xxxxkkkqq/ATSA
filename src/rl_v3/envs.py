@@ -363,6 +363,72 @@ def parse_chatml_tool_call(text: str) -> ParsedToolCall | None:
     return ParsedToolCall(name=canonical, arguments=args, raw_name=raw_name)
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate tool call key")
+    return obj
+
+
+def _recheck_edit_repetition(text: str, call: ParsedToolCall) -> bool:
+    """Reconsider only a single JSON action whose entire payload was dispatched."""
+    from src.rl_v3.objectives import has_code_repetition, has_repetition_collapse
+
+    if not text.startswith("<tool_call>") or not text.endswith("</tool_call>"):
+        return True
+    body = text.removeprefix("<tool_call>").removesuffix("</tool_call>")
+    try:
+        obj = json.loads(body, object_pairs_hook=_unique_json_object)
+    except (ValueError, RecursionError):
+        return True
+    args = call.arguments
+    if obj != {"name": call.name, "arguments": args}:
+        return True
+
+    paths = args.keys() & {"path", "file_path"}
+    if len(paths) > 1:
+        return True
+    for key in paths:
+        path = args[key]
+        if not isinstance(path, str) or not path.strip() or has_repetition_collapse(path):
+            return True
+
+    fields = args.keys() - paths
+    if call.name == "apply_patch":
+        if len(fields) != 1 or not fields <= {"patch", "diff", "input", "content", "value"}:
+            return True
+    elif fields not in ({"patch"}, {"diff"}, {"content"}):
+        if not isinstance(args.get("replace_all", False), bool):
+            return True
+        fields.discard("replace_all")
+        if fields not in ({"old_text", "new_text"}, {"old_str", "new_str"}, {"old_string", "new_string"}):
+            return True
+    for key in fields:
+        code = args[key]
+        if not isinstance(code, str) or re.search(r"</?tool_call>", code, re.I):
+            return True
+        patch = call.name == "apply_patch" or key in ("patch", "diff") or (
+            key == "content" and code.lstrip().startswith(("*** Begin Patch", "<<<<<<< SEARCH", ">>> SEARCH"))
+        )
+        if patch:
+            # The editor tolerates unrelated prose around patches. Only recheck
+            # complete patches and reject unused paths alongside named targets.
+            raw = code.strip()
+            if raw.startswith("*** Begin Patch\n"):
+                if paths or not raw.endswith("\n*** End Patch"):
+                    return True
+            elif raw.startswith(("<<<<<<< SEARCH\n", ">>> SEARCH\n")):
+                if not raw.endswith(("\n>>>>>>> REPLACE", "\n<<< REPLACE", "\n>>>>>>>")):
+                    return True
+            elif not raw.startswith(("--- ", "diff --git ", "@@ ")) or "*** End Patch" in raw:
+                return True
+            elif paths and not raw.startswith("@@ "):
+                return True
+        if has_code_repetition(code, patch=patch):
+            return True
+    return False
+
+
 def parse_python_tool_call(text: str) -> str | None:
     """Backward-compatible helper extracting `run_python` code from a ChatML `<tool_call>`."""
     parsed = parse_chatml_tool_call(text)
@@ -1607,7 +1673,8 @@ class EpisodeEnvSession:
 
         from src.rl_v3.objectives import has_repetition_collapse
 
-        if has_repetition_collapse(text):
+        new_collapse = not self.had_repetition_collapse and has_repetition_collapse(text)
+        if new_collapse:
             self.had_repetition_collapse = True
 
         # Never execute a cut-off tool call or score a truncated prefix.
@@ -1753,6 +1820,10 @@ class EpisodeEnvSession:
                 self.swe_edit_errors[-1] = _edit_error_kind(obs)
             if dispatched in ("run_shell", "run_python", "exec", "apply_patch", "edit_file"):
                 self._observe_workspace_edit()
+            if (new_collapse and not had_err and self.swe_module_changes[-1]
+                    and dispatched in ("apply_patch", "edit_file") and self.task.get("split") == "train"
+                    and self.task.get("source_kind") == "upstream_git_fix"):
+                self.had_repetition_collapse = _recheck_edit_repetition(text, parsed)
             # Keep the existing submission rule for declared and legacy workspaces.
             # In particular, workspace_edited itself affects scoring.
             modules = (self.task.get("verifier_payload") or {}).get("starter_files")

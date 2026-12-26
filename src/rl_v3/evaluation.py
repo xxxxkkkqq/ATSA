@@ -240,6 +240,8 @@ def _episode_record(episode: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("incomplete workspace action history")
         for key in ("swe_actions", "workspace_edited", "tested_after_edit"):
             result[key] = episode[key]
+        if "public_pass_after_edit" in episode:
+            result["public_pass_after_edit"] = episode["public_pass_after_edit"]
     # For short numerical submissions, preserve what the policy actually sent
     # so format errors can be distinguished from wrong values after evaluation.
     if episode.get("track") in ("math_tir", "stem_logic_long") and not episode.get("cot_leaked"):
@@ -340,6 +342,7 @@ class FixedRLEvaluator:
         self, *, checkpoint: Path, resources: SharedRLToolResources, dev: torch.device,
         engine: OmniLanguageEngine | None = None, label: str | None = None,
         should_stop: Callable[[], bool] | None = None,
+        adaptive_graph_stop: bool = False,
     ) -> dict[str, Any] | None:
         """Score a published model, reusing the live policy immediately after a trainer save."""
         manifest = json.loads((checkpoint / "manifest.json").read_text())
@@ -397,9 +400,11 @@ class FixedRLEvaluator:
                             torch.cuda.manual_seed(seed)
                     end = start + _TASKS_PER_WAVE
                     tasks = self.tasks[start:end]
+                    # V1 allows two retries. The graph split only changes how decode executes.
                     outputs = rollout_multiplexed_wave(
                         engine, self.tok, tasks, resources,
                         prompt_ids=self.prompts[start:end], eos_ids=self.eos_ids, dev=dev,
+                        max_truncation_retries=2, adaptive_graph_stop=adaptive_graph_stop,
                         seed=seed, compute_decode_logprobs=False, collect_sampling_stats=False, **_DECODE,
                     )
                     for task, episodes in zip(tasks, outputs, strict=True):

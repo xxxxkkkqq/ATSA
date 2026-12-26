@@ -21,9 +21,12 @@ Fixes four major bottlenecks and silent bugs in the legacy RL trainer:
 
 from __future__ import annotations
 
-from concurrent.futures import Future, wait
+from collections.abc import Callable
+from concurrent.futures import FIRST_EXCEPTION, Future, wait
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+import time
 from typing import Any
 
 from safetensors.torch import load_file
@@ -33,20 +36,21 @@ import torch.nn.functional as F
 from src import runtime_config as runtime
 from src.core.blocks import VOCAB, _use_extended_triton
 from src.omni_core import DEFAULT_ADAPTIVE_STOP_EPS, OmniLanguageEngine
-from src.omni_decode import capture_cached_step
+from src.omni_decode import capture_cached_step as _capture_cached_step
 from src.omni_optimizer import bind_adamw8bit
 from src.omni_source_decode import SourceDecodeCache
 from src.omni_sweep_decode import SweepDecodeCache
 from src.omni_triton_kernels import triton_ce_logprobs
 from src.agentic_rl import HarnessSpec, parse_harness_action
 from src.rl_v3.envs import (
+    DEFAULT_MAX_TRUNCATION_RETRIES,
     EpisodeEnvSession,
     SharedRLToolResources,
     build_track_prompt_ids,
     is_chatml_tool_close,
-    truncate_tool_output,
 )
 from src.rl_v3.objectives import score_rl_v3_episode
+from src.rl_v3.tasks import classify_rl_task_track
 
 # Multiple events can occur in one trajectory. A full turn (including an exact
 # tie) counts as a turn cut. Context cuts shorten a turn or prevent feedback.
@@ -485,6 +489,7 @@ class EngineDecodeCache:
         max_new_tokens: int,
         fused_norms: bool = True,
         packed_kv_projection: bool = True,
+        adaptive_graph_stop: bool = False,
     ) -> None:
         self.engine = engine
         self.source = SourceDecodeCache(engine, fused_norms=fused_norms)
@@ -493,6 +498,7 @@ class EngineDecodeCache:
             max_new_tokens=max_new_tokens,
             fused_norms=fused_norms,
             packed_kv_projection=packed_kv_projection,
+            adaptive_graph_stop=adaptive_graph_stop,
         )
         self.device = engine.core.embed_tokens.weight.device
 
@@ -504,22 +510,26 @@ class EngineDecodeCache:
 
     @torch.no_grad()
     def prefill_grouped(self, prompts: list[list[int]], group_size: int) -> torch.Tensor:
-        ev = self.source.prefill(prompts)
-        hidden = self.sweeps.prefill(ev, [len(p) for p in prompts])
+        hidden = self.sweeps.prefill(self.source.prefill(prompts), [len(p) for p in prompts])
         # The entire episode fits in the initial capacity. On tool returns, reserve
         # only the next token beyond the observation, not a fresh episode's budget.
         self.sweeps.max_new_tokens = 1
         logits = self._head(hidden)
         if group_size > 1:
-            self.source.repeat_interleave(group_size)
             self.sweeps.repeat_interleave(group_size)
+            self.source.repeat_interleave(group_size)
             logits = logits.repeat_interleave(group_size, dim=0)
         return logits
 
     @torch.no_grad()
-    def step(self, token_ids: torch.Tensor) -> torch.Tensor:
+    def step(
+        self,
+        token_ids: torch.Tensor,
+        *,
+        begin_tail: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+    ) -> torch.Tensor:
         ev = self.source.step(token_ids)
-        hidden = self.sweeps.step(ev)
+        hidden = self.sweeps.step(ev, begin_tail=begin_tail)
         return self._head(hidden)
 
     @torch.no_grad()
@@ -577,6 +587,64 @@ class EngineDecodeCache:
         swp._maximum_length = max(s.swp_len for s in snaps)
 
 
+@dataclass
+class _AdaptiveStepGraph:
+    prefix: torch.cuda.CUDAGraph
+    tail: torch.cuda.CUDAGraph
+    early_hidden: torch.Tensor
+    needs_tail: torch.Tensor
+    head_weight: torch.Tensor
+    logits: torch.Tensor
+
+    @torch.no_grad()
+    def replay(self) -> None:
+        self.prefix.replay()
+        if self.needs_tail.item():
+            self.tail.replay()
+        else:
+            # Both paths project exactly once into the same output buffer.
+            torch.mm(self.early_hidden, self.head_weight.t(), out=self.logits)
+
+    def reset(self) -> None:
+        self.tail.reset()
+        self.prefix.reset()
+
+
+def capture_cached_step(
+    cache: EngineDecodeCache, input_ids: torch.Tensor, project: Callable | None = None,
+) -> tuple[torch.cuda.CUDAGraph | _AdaptiveStepGraph, Any]:
+    """Capture two ordinary graphs to avoid the conditional-node pool leak (PyTorch #201639)."""
+    if (
+        project is not None or not cache.sweeps.adaptive_graph_stop
+        or getattr(cache.engine, "sweep2_num_loops", 1) <= 2
+        or getattr(cache.engine, "sweep2_early_stop_eps", 0.0) <= 0.0
+    ):
+        return _capture_cached_step(cache, input_ids, project)
+
+    def capture(stream: torch.cuda.Stream) -> tuple[_AdaptiveStepGraph, torch.Tensor]:
+        prefix = torch.cuda.CUDAGraph()
+        tail = torch.cuda.CUDAGraph()
+        weight = cache.engine.core.embed_tokens.weight
+        early_hidden = needs_tail = None
+        # Keep the two private pools disjoint. The prefix owns the intermediate
+        # states that the tail consumes, including trajectory slots and loop counts.
+        with ExitStack() as graphs:
+            def begin_tail(hidden: torch.Tensor, predicate: torch.Tensor) -> None:
+                nonlocal early_hidden, needs_tail
+                early_hidden = hidden.to(dtype=weight.dtype)
+                needs_tail = predicate
+                graphs.close()
+                graphs.enter_context(torch.cuda.graph(tail, stream=stream))
+
+            graphs.enter_context(torch.cuda.graph(prefix, stream=stream))
+            logits = cache.step(input_ids, begin_tail=begin_tail)
+        if early_hidden is None or needs_tail is None:
+            raise RuntimeError("adaptive decode did not capture the K=2 boundary")
+        return _AdaptiveStepGraph(prefix, tail, early_hidden, needs_tail, weight, logits), logits
+
+    return _capture_cached_step(cache, input_ids, capture=capture)
+
+
 @torch.no_grad()
 def _decode_batched_turn(
     cache: EngineDecodeCache,
@@ -597,6 +665,7 @@ def _decode_batched_turn(
     compact_interval: int = 16,
     use_cuda_graph: bool = True,
     telemetry_out: dict[str, Any] | None = None,
+    initial_group_size: int | None = None,
 ) -> tuple[list[list[int]], list[list[float]], list[list[float]], list[_EpisodeCacheSnapshot | None], float]:
     """Decode a turn into token IDs, log p, log q, continuation snapshots and mean loop count."""
     if compute_logprobs and not collect_sampling_stats:
@@ -633,16 +702,44 @@ def _decode_batched_turn(
     snapshots: list[_EpisodeCacheSnapshot | None] = [None] * bsz
     active = list(range(bsz))
     graph = None
+    graph_input = None
+    graph_logits = None
     sampled: torch.Tensor | None = None
     logits = init_logits
     max_k = int(getattr(cache.engine, "sweep2_num_loops", 1))
     initial_k = float(getattr(cache.engine, "last_sweep2_mean_token_loops", 0.0) or max_k)
+    # Prefill computes one state per prompt before expanding logits. Tool
+    # observations instead produce one state per continuing episode.
+    initial_counts = getattr(cache.engine, "last_sweep2_token_loops", None)
+    if (
+        initial_group_size is None
+        or max_k <= 1
+        or getattr(cache.engine, "sweep2_early_stop_eps", 0.0) <= 0.0
+        or not isinstance(initial_counts, torch.Tensor)
+        or initial_counts.ndim != 1
+        or initial_counts.device != init_logits.device
+        or initial_counts.dtype not in (torch.int32, torch.int64)
+        or initial_counts.numel() * initial_group_size != bsz
+    ):
+        initial_counts = None
+    elif initial_group_size > 1:
+        initial_counts = initial_counts.repeat_interleave(initial_group_size, dim=0)
+    captures = 0
+    capture_seconds = 0.0
+    graph_replays = 0
+    num_all_k2_steps = 0
+    sweeps = getattr(cache, "sweeps", None)
     for step_idx in range(wave_budget):
         if sampled is not None:
             if compact_interval > 0 and step_idx % compact_interval == 0:
                 keep = [local for local, orig in enumerate(active) if not done[orig]]
                 if len(keep) <= len(active) // 2:
-                    graph = None  # select replaces the captured cache buffers.
+                    if graph is not None:
+                        # Release both pools' outputs before allocating the next capture.
+                        graph = None
+                        graph_input = None
+                        graph_logits = None
+                        sweeps.step_token_loops = None
                     indices = torch.tensor(keep, dtype=torch.long, device=cache.device)
                     cache.select(indices)
                     sampled = sampled.index_select(0, indices)
@@ -653,14 +750,17 @@ def _decode_batched_turn(
                 graph is None and use_cuda_graph and cache.device.type == "cuda"
                 and remaining >= 64 and cache.sweeps._maximum_length + remaining <= cache.sweeps.capacity
             ):
-                # Only the model is captured. Sampling keeps the full configured support and exact log p/q.
+                started = time.monotonic()
                 graph_input = sampled.clone()
                 graph, graph_logits = capture_cached_step(cache, graph_input)
+                capture_seconds += time.monotonic() - started
+                captures += 1
             if graph is None:
                 logits = cache.step(sampled)
             else:
                 graph_input.copy_(sampled)
                 graph.replay()
+                graph_replays += 1
                 cache.sweeps._maximum_length += 1
                 logits = graph_logits
 
@@ -679,14 +779,18 @@ def _decode_batched_turn(
         # The host needs stop decisions immediately for continuation snapshots. Transfer
         # all slots once. All native token IDs fit exactly in a float32 mantissa.
         columns = list(sample)
-        counts = getattr(getattr(cache, "sweeps", None), "step_token_loops", None) if step_idx else None
+        counts = getattr(sweeps, "step_token_loops", None) if step_idx else initial_counts
         if counts is not None:
             columns.append(counts)
         rows = torch.stack(columns, dim=1).tolist()
+        all_k2 = graph is not None and counts is not None
         for local, orig in enumerate(active):
+            # Completed slots still participate in the graph until compaction.
+            row = rows[local]
+            if all_k2 and row[-1] != 2:
+                all_k2 = False
             if done[orig]:
                 continue
-            row = rows[local]
             token = int(row[0])
             ids[orig].append(token)
             policy_lps[orig].append(row[1])
@@ -711,13 +815,24 @@ def _decode_batched_turn(
                 truncated[orig] = not hit_stop
                 if capture_snapshots and (snapshot_mask is None or snapshot_mask[orig]):
                     snapshots[orig] = cache.snapshot_slot(local)
+        if all_k2:
+            num_all_k2_steps += 1
+        del logits, columns, counts
         if all(done):
             break
 
+    if graph is not None:
+        sweeps.step_token_loops = None
     if telemetry_out is not None:
         telemetry_out["entropies"] = [total / len(seq) for total, seq in zip(entropies, ids, strict=True)]
         telemetry_out["truncated"] = truncated
         telemetry_out["loop_sums"] = loop_sums
+        telemetry_out["graph_captures"] = captures
+        telemetry_out["graph_setup_s"] = capture_seconds
+        telemetry_out["graph_replays"] = graph_replays
+        telemetry_out["num_all_k2_steps"] = num_all_k2_steps
+        tail_enabled = max_k > 2 and getattr(sweeps, "adaptive_graph_stop", False)
+        telemetry_out["graph_skipped_tails"] = num_all_k2_steps if tail_enabled else 0
     mean_loops = sum(loop_sums) / sum(map(len, ids))
     return ids, policy_lps, sampling_lps, snapshots, mean_loops
 
@@ -727,6 +842,35 @@ def max_prompt_tokens(max_episode_tokens: int, max_turn_tokens: int) -> int:
     if max_turn_tokens < 1 or max_episode_tokens <= max_turn_tokens:
         raise ValueError("require max_episode_tokens > max_turn_tokens >= 1")
     return max_episode_tokens - max_turn_tokens
+
+
+def task_turn_tokens(task: dict[str, Any], ceiling: int) -> int:
+    """Choose one cap per prompt group from task metadata, before sampling any answers."""
+    track = classify_rl_task_track(task)
+    source = task.get("source_kind")
+    tier = task.get("difficulty_tier")
+    # A missing tier is not evidence of a short task. Preserve the ordinary
+    # 2K budget for unfamiliar data, and honor a smaller caller-set ceiling.
+    limit = 2048
+    if track == "agentic_ood_harness" or source == "arithmetic_v2":
+        limit = 512
+    elif source in ("derived_quantitative", "derived_science", "derived_graph"):
+        limit = 1024
+    elif track == "swe_workspace":
+        # Complete upstream edits and repairs can require almost 2K tokens.
+        if source != "upstream_git_fix" and tier in (1, 2):
+            limit = 1024
+    elif track == "code_algo":
+        if tier == 1:
+            limit = 1024
+    elif track in ("math_tir", "stem_logic_long", "lean4_formal"):
+        if tier == 1 and track != "lean4_formal":
+            limit = 512
+        elif tier in (1, 2):
+            limit = 1024
+        elif tier == 4:
+            limit = 4096
+    return min(ceiling, limit)
 
 
 def _build_ood_turn_stop_checker(
@@ -755,6 +899,14 @@ def _build_ood_turn_stop_checker(
     return trig, _check
 
 
+def _wait_for_wave_jobs(jobs: list[Future[Any]]) -> None:
+    """Propagate a worker failure promptly so the wave can cancel queued jobs."""
+    done, pending = wait(jobs, return_when=FIRST_EXCEPTION)
+    if pending:
+        for job in done:
+            job.result()
+
+
 def rollout_multiplexed_wave(
     engine: OmniLanguageEngine,
     tok: Any,
@@ -777,6 +929,11 @@ def rollout_multiplexed_wave(
     loop_efficiency_bonus: float = 0.0,
     seed: int = 0,
     prompt_ids: list[list[int]] | None = None,
+    turn_token_limits: list[int] | None = None,
+    max_truncation_retries: int = DEFAULT_MAX_TRUNCATION_RETRIES,
+    adaptive_graph_stop: bool = False,
+    overlap_grading: bool = False,
+    timing: dict[str, float] | None = None,
 ) -> list[list[dict[str, Any]]]:
     """Run ``len(tasks) * group_size`` multi-turn rollouts concurrently in ONE GPU wave."""
     if float(partial_test_scale) != 0.0 or float(loop_efficiency_bonus) != 0.0:
@@ -790,28 +947,21 @@ def rollout_multiplexed_wave(
         return []
     n_tasks = len(tasks)
     total_eps = n_tasks * int(group_size)
-    limit = max_prompt_tokens(max_episode_tokens, max_turn_tokens)
+    if turn_token_limits is None:
+        turn_token_limits = [max_turn_tokens] * n_tasks
+    if len(turn_token_limits) != n_tasks or any(
+        type(cap) is not int or not 1 <= cap <= max_turn_tokens for cap in turn_token_limits
+    ):
+        raise ValueError("expected one turn limit in 1..max_turn_tokens per task")
     prompts = prompt_ids if prompt_ids is not None else [build_track_prompt_ids(tok, task) for task in tasks]
     for i, ids in enumerate(prompts):
+        limit = max_prompt_tokens(max_episode_tokens, turn_token_limits[i])
         if not ids or len(ids) > limit:
             raise ValueError(f"prompt {i} has {len(ids)} tokens, expected 1..{limit} for an intact rollout")
 
     sessions: list[EpisodeEnvSession] = []
     seqs: list[list[int]] = []
     masks: list[list[bool]] = []
-    for t_idx, (task, p_ids) in enumerate(zip(tasks, prompts)):
-        for g_i in range(group_size):
-            sessions.append(
-                EpisodeEnvSession(
-                    task=task,
-                    resources=resources,
-                    rollout_seed=seed + t_idx * 97 + g_i,
-                    sandbox_timeout=sandbox_timeout,
-                )
-            )
-            seqs.append(list(p_ids))
-            masks.append([False] * len(p_ids))
-
     behavior_lps: list[list[float]] = [[] for _ in range(total_eps)]
     sampling_lps: list[list[float]] = [[] for _ in range(total_eps)]
     turn_tok_counts: list[list[int]] = [[] for _ in range(total_eps)]
@@ -823,10 +973,61 @@ def rollout_multiplexed_wave(
     ep_loop_sums: list[float] = [0.0 for _ in range(total_eps)]
     ep_ent_sums: list[float] = [0.0 for _ in range(total_eps)]
 
+    # Dispatch only from the rollout thread. A verifier never waits on the
+    # shared tool pool, even when only one worker is available.
+    futures: list[tuple[int, int, int, Future[Any]]] = []
+    stateless_tracks = {"math_tir", "code_algo", "lean4_formal", "stem_logic_long"}
+    unique_scores: dict[int | tuple[Any, ...], Future[float]] = {}
+    score_futs: dict[int, Future[float]] = {}
+
+    def submit_score(i: int, *, early: bool) -> None:
+        sess = sessions[i]
+        t_idx = i // group_size
+        # Stateful sessions use their own episode index and run at the tail.
+        key: int | tuple[Any, ...] = i
+        if sess.track in stateless_tracks and not sess.workspace_edited:
+            key = (
+                t_idx,
+                sess.final_answer_text,
+                tuple(sess.final_answer_token_ids),
+                bool(sess.cot_leaked),
+                bool(sess.ended_on_tool_call),
+                bool(sess.truncated),
+                bool(sess.had_repetition_collapse),
+            )
+        elif early:
+            return
+        if key not in unique_scores:
+            unique_scores[key] = resources.executor.submit(
+                score_rl_v3_episode,
+                tasks[t_idx],
+                sess,
+                mean_loops=(ep_loop_sums[i] / float(max(1, len(behavior_lps[i])))),
+                max_loops=max_k,
+                partial_test_scale=partial_test_scale,
+                loop_efficiency_bonus=loop_efficiency_bonus,
+            )
+        score_futs[i] = unique_scores[key]
+
     prev_ckpt = bool(getattr(engine, "gradient_checkpointing", True))
     engine.gradient_checkpointing = False
-    engine.eval()
     try:
+        for t_idx, (task, p_ids) in enumerate(zip(tasks, prompts)):
+            for g_i in range(group_size):
+                sessions.append(
+                    EpisodeEnvSession(
+                        task=task,
+                        resources=resources,
+                        rollout_seed=seed + t_idx * 97 + g_i,
+                        sandbox_timeout=sandbox_timeout,
+                        max_truncation_retries=max_truncation_retries,
+                    )
+                )
+                seqs.append(list(p_ids))
+                masks.append([False] * len(p_ids))
+
+        engine.eval()
+        max_k = int(getattr(engine, "sweep2_num_loops", 4))
         tool_end_id: int | None = None
         im_end_tok_id: int | None = None
         if hasattr(tok, "convert_tokens_to_ids"):
@@ -840,12 +1041,13 @@ def rollout_multiplexed_wave(
 
         # Prefill adds the longest prompt to this reservation. A completed row can
         # keep stepping until the other rows finish the current batched turn.
-        cache_extra = max_episode_tokens + max_turn_tokens - max(map(len, prompts))
+        cache_extra = max_episode_tokens + max(turn_token_limits) - max(map(len, prompts))
         cache = EngineDecodeCache(
             engine,
             max_new_tokens=cache_extra,
             fused_norms=True,
             packed_kv_projection=True,
+            adaptive_graph_stop=adaptive_graph_stop,
         )
         turn_init_logits = cache.prefill_grouped(prompts, group_size)
         live_indices = list(range(total_eps))
@@ -857,7 +1059,7 @@ def rollout_multiplexed_wave(
                 sessions[i].task.get("direct_answer") for i in live_indices
             )
             ep_budgets = [
-                min(int(max_turn_tokens), max(1, int(max_episode_tokens) - len(seqs[i])))
+                min(turn_token_limits[i // group_size], max_episode_tokens - len(seqs[i]))
                 for i in live_indices
             ]
             slot_stops = None
@@ -877,6 +1079,7 @@ def rollout_multiplexed_wave(
                     for i in live_indices
                 ]
             turn_tel: dict[str, Any] = {}
+            started = time.monotonic()
             gen_ids_list, gen_lps_list, gen_sampling_lps, snaps, turn_mean_loops = _decode_batched_turn(
                 cache,
                 turn_init_logits,
@@ -894,12 +1097,26 @@ def rollout_multiplexed_wave(
                 compute_logprobs=compute_decode_logprobs,
                 collect_sampling_stats=collect_sampling_stats,
                 telemetry_out=turn_tel,
+                initial_group_size=group_size if turn_idx == 0 else 1,
             )
+            turn_init_logits = None
+            if timing is not None:
+                timing["decode_s"] = timing.get("decode_s", 0.0) + time.monotonic() - started
+                for key in (
+                    "graph_setup_s", "graph_captures", "graph_replays", "num_all_k2_steps", "graph_skipped_tails",
+                ):
+                    timing[key] = timing.get(key, 0) + turn_tel.get(key, 0)
+                # A batched turn lasts as long as its slowest row. The gap to
+                # the second-longest row is spent decoding one live episode.
+                sizes = sorted(map(len, gen_ids_list))
+                timing["decode_steps"] = timing.get("decode_steps", 0) + sizes[-1]
+                tail = sizes[-1] - (sizes[-2] if len(sizes) > 1 else 0)
+                timing["single_lane_steps"] = timing.get("single_lane_steps", 0) + tail
             turn_ents = list(turn_tel.get("entropies") or [])
             turn_truncs = list(turn_tel.get("truncated") or [])
             turn_loops = turn_tel.get("loop_sums")
 
-            futures: list[tuple[int, int, int, Future[Any]]] = []
+            futures.clear()
             for local_i, ep_i in enumerate(live_indices):
                 g_ids = gen_ids_list[local_i]
                 g_lps = gen_lps_list[local_i]
@@ -910,7 +1127,7 @@ def rollout_multiplexed_wave(
                 turn_tok_counts[ep_i].append(len(g_ids))
                 turn_truncated[ep_i].append(bool(turn_truncs[local_i]))
                 if turn_truncs[local_i]:
-                    if ep_budgets[local_i] < max_turn_tokens:
+                    if ep_budgets[local_i] < turn_token_limits[ep_i // group_size]:
                         limit_hits[ep_i]["context_limit_hit"] = True
                     else:
                         limit_hits[ep_i]["turn_token_limit_hit"] = True
@@ -934,11 +1151,15 @@ def rollout_multiplexed_wave(
                 )
                 futures.append((local_i, ep_i, calls_before, fut))
 
-            wait([f for _, _, _, f in futures])
+            started = time.monotonic()
+            _wait_for_wave_jobs([f for _, _, _, f in futures])
+            if timing is not None:
+                timing["tool_wait_s"] = timing.get("tool_wait_s", 0.0) + time.monotonic() - started
 
             cont_snaps: list[_EpisodeCacheSnapshot] = []
             obs_chunks: list[list[int]] = []
             next_live: list[int] = []
+            finished_answers: list[int] = []
             snap = None
             for local_i, ep_i, calls_before, fut in futures:
                 outcome = fut.result()
@@ -953,11 +1174,16 @@ def rollout_multiplexed_wave(
                         limit_hits[ep_i]["turn_count_limit_hit"] = True
                 turn_tool_status[ep_i].append(status)
                 if is_final_turn or outcome.done:
+                    if (
+                        overlap_grading and outcome.done
+                        and not outcome.is_tool_call and not sessions[ep_i].ended_on_tool_call
+                    ):
+                        finished_answers.append(ep_i)
                     continue
                 snap = snaps[local_i]
                 if snap is None:
                     continue
-                obs_text = truncate_tool_output((outcome.observation_text or "").strip(), 3600)
+                obs_text = outcome.rollout_observation
                 last_gen_id = seqs[ep_i][-1] if seqs[ep_i] else -1
                 close_asst = "" if (im_end_tok_id is not None and last_gen_id == im_end_tok_id) else "<|im_end|>"
                 obs_block = f"{close_asst}\n<|im_start|>tool\n{obs_text}<|im_end|>\n<|im_start|>assistant\n"
@@ -981,48 +1207,26 @@ def rollout_multiplexed_wave(
             del snaps, snap
             if not next_live:
                 break
+            for ep_i in finished_answers:
+                submit_score(ep_i, early=True)
             cache.restore_snapshots(cont_snaps)
             del cont_snaps
             turn_init_logits = cache.append_tokens(obs_chunks)
             live_indices = next_live
 
-        max_k = int(getattr(engine, "sweep2_num_loops", 4))
-        # Deduplicate identical stateless completions within a wave before dispatching verifiers
-        stateless_tracks = {"math_tir", "code_algo", "lean4_formal", "stem_logic_long"}
-        dedup_key_to_fut: dict[tuple[Any, ...], Future[Any]] = {}
-        score_futs: list[Future[Any]] = []
-        unique_futs: list[Future[Any]] = []
+        del cache
+        # Sample before tail submissions so single-turn waves report zero overlap.
+        if timing is not None:
+            timing["verifiers_submitted_early"] = timing.get("verifiers_submitted_early", 0) + len(unique_scores)
+            completed = sum(f.done() for f in unique_scores.values())
+            timing["verifiers_done_before_tail"] = timing.get("verifiers_done_before_tail", 0) + completed
         for i in range(total_eps):
-            t_idx = i // group_size
-            sess = sessions[i]
-            dedup_key: tuple[Any, ...] | None = None
-            if sess.track in stateless_tracks and not sess.workspace_edited:
-                dedup_key = (
-                    t_idx,
-                    sess.final_answer_text,
-                    tuple(sess.final_answer_token_ids),
-                    bool(sess.cot_leaked),
-                    bool(sess.ended_on_tool_call),
-                    bool(sess.truncated),
-                    bool(sess.had_repetition_collapse),
-                )
-            if dedup_key is not None and dedup_key in dedup_key_to_fut:
-                score_futs.append(dedup_key_to_fut[dedup_key])
-                continue
-            fut = resources.executor.submit(
-                score_rl_v3_episode,
-                tasks[t_idx],
-                sess,
-                mean_loops=(ep_loop_sums[i] / float(max(1, len(behavior_lps[i])))),
-                max_loops=max_k,
-                partial_test_scale=partial_test_scale,
-                loop_efficiency_bonus=loop_efficiency_bonus,
-            )
-            score_futs.append(fut)
-            unique_futs.append(fut)
-            if dedup_key is not None:
-                dedup_key_to_fut[dedup_key] = fut
-        wait(unique_futs)
+            if i not in score_futs:
+                submit_score(i, early=False)
+        started = time.monotonic()
+        _wait_for_wave_jobs(list(unique_scores.values()))
+        if timing is not None:
+            timing["verifier_wait_s"] = timing.get("verifier_wait_s", 0.0) + time.monotonic() - started
 
         grouped_out: list[list[dict[str, Any]]] = [[] for _ in range(n_tasks)]
         for i in range(total_eps):
@@ -1040,6 +1244,7 @@ def rollout_multiplexed_wave(
                     "sampling_logprobs": sampling_lps[i],
                     "has_rollout_logprobs": bool(compute_decode_logprobs),
                     "turn_token_counts": turn_tok_counts[i],
+                    "turn_token_limit": turn_token_limits[i // group_size],
                     "turn_tool_status": turn_tool_status[i],
                     "turn_truncated": turn_truncated[i],
                     "budget_exhausted": budget_exhausted[i],
@@ -1049,6 +1254,11 @@ def rollout_multiplexed_wave(
                     "swe_actions": sess.swe_actions,
                     "workspace_edited": sess.swe_edited,
                     "tested_after_edit": sess.tested_after_edit,
+                    "public_pass_after_edit": sess.public_pass_after_edit,
+                    "first_public_pass_after_edit": getattr(sess, "first_public_pass_after_edit", False),
+                    "python_called": getattr(sess, "python_called", False),
+                    "python_succeeded": getattr(sess, "python_succeeded", False),
+                    "python_answer_match": getattr(sess, "python_answer_match", False),
                     "turn_had_error": list(sess.turn_had_error),
                     "reward": rew_val,
                     "turns": int(sess.turns_used),
@@ -1065,6 +1275,13 @@ def rollout_multiplexed_wave(
                 }
             )
         return grouped_out
+    except BaseException:
+        # A partially submitted turn or a later decode failure can leave workers
+        # using these sessions. Only running jobs need to drain after cancellation.
+        submitted = list(unique_scores.values())
+        submitted.extend(f for _, _, _, f in futures)
+        wait([job for job in submitted if not job.cancel()])
+        raise
     finally:
         engine.gradient_checkpointing = prev_ckpt
         for sess in sessions:

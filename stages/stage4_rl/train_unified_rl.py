@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 import hashlib
+from itertools import pairwise
 import json
 import math
 import os
@@ -64,6 +65,8 @@ from src.omni_checkpoint import CHECKPOINT_SCHEMA
 from src.omni_core import DEFAULT_ADAPTIVE_STOP_EPS, OmniLanguageEngine
 from src.omni_data import _extract_episode_targets
 from src.rl_v3.envs import (
+    DEFAULT_MAX_TRUNCATION_RETRIES,
+    TRUNCATION_RETRY_LIMITS,
     SharedRLToolResources,
     build_track_prompt_ids,
     has_unverified_code_signature,
@@ -89,6 +92,7 @@ from src.rl_v3.rollout import (
     max_prompt_tokens,
     parse_k_schedule,
     rollout_multiplexed_wave,
+    task_turn_tokens,
 )
 from src.rl_v3.targeted_replay import TargetedReplay
 from src.rl_v3.tasks import (
@@ -140,6 +144,64 @@ def _truncation_flags(episode: dict[str, Any]) -> tuple[bool, bool]:
 def _episode_was_truncated(episode: dict[str, Any]) -> bool:
     """Include recovered turn cuts and exhausted tool budgets, as in fixed evaluation."""
     return any(_truncation_flags(episode))
+
+
+def _record_turn_usage(
+    group: list[dict[str, Any]], track: dict[str, int], budget: dict[str, int],
+    *others: dict[str, Any],
+) -> None:
+    """Count completed rollouts once, including unsuccessful and recovered cuts."""
+    totals = {key: sum(ep[key] for ep in group) for key in (*BUDGET_HIT_FIELDS, "tool_calls")}
+    totals["tokens"] = sum(sum(ep["turn_token_counts"]) for ep in group)
+    totals["cut_tokens"] = sum(
+        length for ep in group
+        for length, cut in zip(ep["turn_token_counts"], ep["turn_truncated"], strict=True) if cut
+    )
+    retried = [ep for ep in group if any(ep["turn_truncated"][:-1])]
+    totals["cut_retries"] = len(retried)
+    totals["cut_retry_correct"] = sum(int(ep["reward"]) for ep in retried)
+    totals["consecutive_cut_episodes"] = sum(
+        any(first and second for first, second in pairwise(ep["turn_truncated"])) for ep in retried
+    )
+    longest = max((max(ep["turn_token_counts"]) for ep in group if ep["reward"]), default=0)
+    for summary in (track, budget, *others):
+        for key, value in totals.items():
+            summary[key] = summary.get(key, 0) + value
+        summary["longest_correct_turn"] = max(summary.get("longest_correct_turn", 0), longest)
+
+
+def _record_behavior(group: list[dict[str, Any]], track: str, *summaries: dict[str, Any]) -> None:
+    """Count episode-level events and their intersection with the final binary reward."""
+    totals = {
+        "truncated": sum(_episode_was_truncated(ep) for ep in group),
+        "truncated_tool": sum(
+            (ep.get("truncated", False) or ep.get("budget_exhausted", False)) and ep.get("ended_on_tool_call", False)
+            for ep in group
+        ),
+        "budget_exhausted": sum(ep.get("budget_exhausted", False) for ep in group),
+        "ended_on_tool_call": sum(ep.get("ended_on_tool_call", False) for ep in group),
+        "protocol_errors": sum(ep.get("protocol_errors", 0) for ep in group),
+    }
+    if track in ("math_tir", "stem_logic_long"):
+        # Rejected protocol attempts do not dispatch a tool. Search alone is not Python.
+        unassisted = [ep for ep in group if not ep["tool_calls"]]
+        totals["no_tool_episodes"] = len(unassisted)
+        totals["no_tool_correct"] = sum(int(ep["reward"]) for ep in unassisted)
+        totals["python_called"] = sum(ep.get("python_called", False) for ep in group)
+        events = ("python_succeeded", "python_answer_match")
+    elif track == "swe_workspace":
+        for key in ("workspace_edited", "tested_after_edit", "public_pass_after_edit"):
+            totals[key] = sum(ep.get(key, False) for ep in group)
+        events = ("first_public_pass_after_edit",)
+    else:
+        events = ()
+    for event in events:
+        matches = [ep for ep in group if ep.get(event)]
+        totals[event] = len(matches)
+        totals[event + "_correct"] = sum(int(ep["reward"]) for ep in matches)
+    for summary in summaries:
+        for key, count in totals.items():
+            summary[key] = summary.get(key, 0) + count
 
 
 def _compute_wave_diversity_and_drift_metrics(episodes: list[dict[str, Any]]) -> dict[str, float]:
@@ -1239,6 +1301,7 @@ def _sample_intact_prompts(
     *,
     rng: random.Random,
     direct_answer_prob: float,
+    task_budget: tuple[int, int] | None = None,
 ) -> tuple[list[dict[str, Any]], list[list[int]], int]:
     """Draw complete prompts. Out-of-budget tasks supply no reward or competence observation."""
     tasks = []
@@ -1261,6 +1324,10 @@ def _sample_intact_prompts(
             and rng.random() < direct_answer_prob
         )
         prompt_style = rng.choices((0, 1, 2), weights=(0.4, 0.3, 0.3), k=1)[0]
+        if original.get("replay_practice"):
+            # Use the same tool-enabled prompt as the demonstration. Keep the
+            # ordinary RNG draws above so later groups keep their prompt styles.
+            direct, prompt_style = False, 0
         task = {
             **original,
             "rl_track": track,
@@ -1268,7 +1335,11 @@ def _sample_intact_prompts(
             "prompt_style": prompt_style,
         }
         ids = build_track_prompt_ids(tok, task)
-        if len(ids) > limit:
+        prompt_limit = limit
+        if task_budget is not None:
+            episode_limit, ceiling = task_budget
+            prompt_limit = max_prompt_tokens(episode_limit, task_turn_tokens(task, ceiling))
+        if not ids or len(ids) > prompt_limit:
             skipped += 1
             continue
         tasks.append(task)
@@ -1276,7 +1347,7 @@ def _sample_intact_prompts(
         if len(tasks) == count:
             return tasks, prompts, skipped
     raise RuntimeError(
-        f"Only {len(tasks)} of {count} prompts fit {limit} tokens after {skipped} skips. "
+        f"Only {len(tasks)} of {count} prompts fit the configured budgets after {skipped} skips. "
         "Increase the episode budget or select shorter tasks."
     )
 
@@ -1292,18 +1363,27 @@ def _rollout_by_length(
     eos_ids: frozenset[int],
     dev: torch.device,
     seed: int,
+    timing: dict[str, float] | None = None,
 ) -> list[list[dict[str, Any]]]:
     """Keep the usual batched fast path and isolate long prompts to bound decode KV usage."""
-    short_limit = max_prompt_tokens(args.max_episode_tokens, args.max_turn_tokens)
+    limits = [
+        task_turn_tokens(task, args.max_turn_tokens) if args.turn_budget_policy == "task" else args.max_turn_tokens
+        for task in tasks
+    ]
     grouped = [[] for _ in tasks]
 
-    def generate(indices: list[int], group_size: int, budget: int, turn_limit: int) -> None:
+    def generate(indices: list[int], group_size: int, budget: int, turn_limits: list[int]) -> None:
         results = rollout_multiplexed_wave(
             engine, tok, [tasks[i] for i in indices], resources,
             prompt_ids=[prompts[i] for i in indices],
             group_size=group_size,
             max_turns=args.max_turns,
-            max_turn_tokens=turn_limit,
+            max_turn_tokens=max(turn_limits),
+            turn_token_limits=turn_limits,
+            max_truncation_retries=getattr(args, "max_truncation_retries", DEFAULT_MAX_TRUNCATION_RETRIES),
+            adaptive_graph_stop=args.adaptive_graph_stop,
+            overlap_grading=getattr(args, "overlap_grading", False),
+            timing=timing,
             max_episode_tokens=budget,
             temperature=args.temperature,
             top_p=args.top_p,
@@ -1321,21 +1401,23 @@ def _rollout_by_length(
                 raise RuntimeError("incomplete rollout group")
             grouped[index].extend(episodes)
 
-    short = [i for i, ids in enumerate(prompts) if len(ids) <= short_limit]
+    short = [i for i, ids in enumerate(prompts) if len(ids) <= args.max_episode_tokens - limits[i]]
     if short:
-        generate(short, args.group_size, args.max_episode_tokens, args.max_turn_tokens)
+        generate(short, args.group_size, args.max_episode_tokens, [limits[i] for i in short])
 
     # Long inputs get up to one standard episode of additional generation space.
     # Finish all G draws under the same weights before computing one RLOO baseline.
     wave_tokens = args.tasks_per_step * args.group_size * args.max_episode_tokens
     for i, ids in enumerate(prompts):
-        if len(ids) <= short_limit:
+        if len(ids) <= args.max_episode_tokens - limits[i]:
             continue
-        turn_limit = max(args.max_turn_tokens, args.long_turn_tokens)
+        turn_limit = limits[i]
+        if args.turn_budget_policy == "fixed":
+            turn_limit = max(turn_limit, args.long_turn_tokens)
         budget = min(args.max_long_episode_tokens, len(ids) + max(args.max_episode_tokens, turn_limit))
         slots = max(1, wave_tokens // budget)
         for offset in range(0, args.group_size, slots):
-            generate([i], min(slots, args.group_size - offset), budget, turn_limit)
+            generate([i], min(slots, args.group_size - offset), budget, [turn_limit])
     return grouped
 
 
@@ -1412,6 +1494,14 @@ def main() -> None:
         help="Use prepared weak-domain examples in half of the existing SFT and CPT replay batches.",
     )
     parser.add_argument(
+        "--extend-targeted-replay", action="store_true",
+        help="Continue existing replay cursors on an append-only release without changing the RL curriculum.",
+    )
+    parser.add_argument(
+        "--replay-practice", action=argparse.BooleanOptionalAction, default=None,
+        help="Practice unseen-in-replay training examples on alternate lowest-band draws after targeted SFT.",
+    )
+    parser.add_argument(
         "--verified-rl-replay-weight",
         type=float,
         default=0.05,
@@ -1439,12 +1529,30 @@ def main() -> None:
     parser.add_argument("--group-size", type=int, default=6)
     parser.add_argument("--ppo-epochs", type=int, default=2, help="PPO/Turn-GSPO update epochs per rollout wave.")
     parser.add_argument("--max-turns", type=int, default=runtime.RL_MAX_TURNS)
-    parser.add_argument("--max-turn-tokens", type=int, default=runtime.RL_MAX_TURN_TOKENS)
+    parser.add_argument("--max-turn-tokens", type=int, help="Per-turn ceiling (saved setting or 2048).")
+    parser.add_argument(
+        "--max-truncation-retries", type=int, choices=TRUNCATION_RETRY_LIMITS,
+        help="Training retries after consecutive turn cuts (saved setting or 2). A complete turn resets the count.",
+    )
+    parser.add_argument(
+        "--adaptive-graph-stop", action="store_true",
+        help="Use two ordinary CUDA graphs for training and fixed evaluation decode. "
+             "Skip the second graph when every row converges at K=2.",
+    )
+    parser.add_argument(
+        "--overlap-grading", action="store_true",
+        help="Grade completed stateless training answers while other episodes decode later turns.",
+    )
+    parser.add_argument(
+        "--turn-budget-policy", choices=("fixed", "task"),
+        help="Use one fixed cap or allocate 512–4096 per task group, bounded by --max-turn-tokens. "
+             "Defaults to the saved policy or fixed. Fixed evaluation uses its original protocol.",
+    )
     parser.add_argument("--max-episode-tokens", type=int, default=runtime.RL_MAX_EPISODE_TOKENS)
     parser.add_argument("--max-long-episode-tokens", type=int, default=49152,
                         help="Total budget for isolated long prompts (0 disables the long bucket).")
     parser.add_argument("--long-turn-tokens", type=int, default=2560,
-                        help="Assistant turn budget for long inputs, including large graph answers.")
+                        help="Minimum turn budget for isolated long inputs under the fixed policy only.")
     parser.add_argument("--policy-reference-tokens", type=int, default=640,
                         help="Fixed per-trajectory divisor for the policy term across all microbatches.")
     parser.add_argument("--sandbox-timeout", type=float, default=3.5)
@@ -1560,6 +1668,8 @@ def main() -> None:
         parser.error("--admitted-rl-dir requires --sampler stratified")
     if args.migrate_curriculum and (args.resume_checkpoint is None or args.admitted_rl_dir is None):
         parser.error("--migrate-curriculum requires --resume-checkpoint and --admitted-rl-dir")
+    if args.extend_targeted_replay and (args.resume_checkpoint is None or args.targeted_replay_dir is None):
+        parser.error("--extend-targeted-replay requires --resume-checkpoint and --targeted-replay-dir")
     if (args.fixed_eval_every or 0) < 0 or (args.fixed_eval_per_track or 0) < 0:
         parser.error("--fixed-eval-every and --fixed-eval-per-track must be nonnegative")
     if args.fixed_eval_on_resume and args.resume_checkpoint is None:
@@ -1592,11 +1702,6 @@ def main() -> None:
         parser.error("policy-reference-tokens and long-turn-tokens must be positive, max-long-episode-tokens non-negative")
     if not 0.0 < args.ahpo_neg_scale_min <= 1.0:
         parser.error("--ahpo-neg-scale-min must be in (0, 1]")
-    try:
-        short_limit = max_prompt_tokens(args.max_episode_tokens, args.max_turn_tokens)
-    except ValueError as exc:
-        parser.error(str(exc))
-    prompt_limit = max(short_limit, args.max_long_episode_tokens - max(args.long_turn_tokens, args.max_turn_tokens))
     if (
         args.turn_credit_beta != 0.0
         or args.partial_test_scale != 0.0
@@ -1632,9 +1737,35 @@ def main() -> None:
             _check_verified_resume(args, state)
         round_state = state.get("round_state") or {}
 
+    saved_budget = round_state.get("turn_budget", {})
+    if args.turn_budget_policy is None:
+        args.turn_budget_policy = saved_budget.get("policy", "fixed")
+    if args.max_turn_tokens is None:
+        args.max_turn_tokens = saved_budget.get("ceiling", runtime.RL_MAX_TURN_TOKENS)
+    if args.max_truncation_retries is None:
+        args.max_truncation_retries = saved_budget.get("max_truncation_retries", DEFAULT_MAX_TRUNCATION_RETRIES)
+    if type(args.max_truncation_retries) is not int or args.max_truncation_retries not in TRUNCATION_RETRY_LIMITS:
+        parser.error("invalid max_truncation_retries in checkpoint, expected 0, 1 or 2")
+    if args.turn_budget_policy not in ("fixed", "task") or type(args.max_turn_tokens) is not int:
+        parser.error("invalid turn budget in checkpoint")
+    try:
+        short_limit = max_prompt_tokens(args.max_episode_tokens, args.max_turn_tokens)
+    except ValueError as exc:
+        parser.error(str(exc))
+    task_budget = None
+    if args.turn_budget_policy == "task":
+        episode_limit = max(args.max_episode_tokens, args.max_long_episode_tokens)
+        task_budget = (episode_limit, args.max_turn_tokens)
+        prompt_limit = episode_limit - args.max_turn_tokens
+    else:
+        long_turn_limit = max(args.long_turn_tokens, args.max_turn_tokens)
+        prompt_limit = max(short_limit, args.max_long_episode_tokens - long_turn_limit)
+
+    if args.extend_targeted_replay and not round_state.get("targeted_replay"):
+        parser.error("cannot extend a checkpoint without targeted replay state")
     targeted_replay = TargetedReplay.restore(
         args.targeted_replay_dir, round_state.get("targeted_replay"), args.eos_id,
-        extend=args.migrate_curriculum,
+        extend=args.migrate_curriculum or args.extend_targeted_replay,
     )
     if targeted_replay is not None:
         if args.sft_replay_weight <= 0 or args.cpt_replay_weight <= 0:
@@ -1652,6 +1783,14 @@ def main() -> None:
     if eval_enabled and args.admitted_rl_dir is None:
         parser.error("fixed evaluation requires --admitted-rl-dir")
     sampler = _build_task_sampler(args, state)
+    practice = None
+    saved_practice = round_state.get("replay_practice")
+    if args.replay_practice is None:
+        args.replay_practice = saved_practice is not None
+    if args.replay_practice:
+        if not isinstance(sampler, StratifiedCompetenceRLSampler) or not sampler.admitted or targeted_replay is None:
+            parser.error("--replay-practice requires a verified stratified curriculum and targeted replay")
+        practice = sampler.enable_replay_practice(targeted_replay.pools, saved_practice)
     verified_replay = VerifiedTrajectoryReplayBuffer(
         capacity=args.verified_rl_buffer_size,
         max_episode_tokens=args.max_episode_tokens,
@@ -1783,12 +1922,16 @@ def main() -> None:
         f"clip=({eff_clip_low:g},{eff_clip_high:g}) sapo_tau=({args.sapo_tau_pos:g},{args.sapo_tau_neg:g}) "
         f"tis_cap={args.tis_cap:g} mis={args.mis_threshold:g} ahpo_min={args.ahpo_neg_scale_min:g} "
         f"sampling=(T={args.temperature:g},p={args.top_p:g},k={args.top_k}) "
-        f"reference_tokens={args.policy_reference_tokens} prompt_limit={prompt_limit} "
+        f"adaptive_graph_stop={args.adaptive_graph_stop} "
+        f"overlap_grading={args.overlap_grading} "
+        f"reference_tokens={args.policy_reference_tokens} prompt_limit={'per-task' if task_budget else prompt_limit} "
         f"hmr={enable_hmr} r3={replay_moe} router_lrx={args.router_lr_scale:g} "
         f"max_pack={args.max_pack_tokens} warp={warp_anchor is not None} "
         f"wave={args.tasks_per_step}x{args.group_size}={args.tasks_per_step * args.group_size} "
         f"direct_answer_prob={args.direct_answer_prob} max_turns={args.max_turns} "
-        f"max_turn_tokens={args.max_turn_tokens} max_episode_tokens={args.max_episode_tokens} "
+        f"turn_budget_policy={args.turn_budget_policy} max_turn_tokens={args.max_turn_tokens} "
+        f"max_truncation_retries={args.max_truncation_retries} "
+        f"max_episode_tokens={args.max_episode_tokens} "
         f"ppo_epochs={args.ppo_epochs} k_schedule={[k.label for k in k_schedule]} bptt={args.bptt_loops}",
         flush=True,
     )
@@ -1846,6 +1989,12 @@ def main() -> None:
                 "verified_replay": verified_replay.state_dict(),
                 "verified_replay_rng": verified_replay_rng.getstate(),
                 "targeted_replay": targeted_replay.state_dict() if targeted_replay is not None else None,
+                "replay_practice": practice.state_dict() if practice is not None else None,
+                "turn_budget": {
+                    "policy": args.turn_budget_policy,
+                    "ceiling": args.max_turn_tokens,
+                    "max_truncation_retries": args.max_truncation_retries,
+                },
                 "verified_replay_config": {
                     "capacity": verified_replay.capacity,
                     "max_episode_tokens": verified_replay.max_episode_tokens,
@@ -1881,6 +2030,7 @@ def main() -> None:
             engine=engine,
             resources=resources,
             dev=dev,
+            adaptive_graph_stop=args.adaptive_graph_stop,
             should_stop=lambda: stop_requested or time.monotonic() >= deadline,
         )
         if result is not None:
@@ -1913,6 +2063,9 @@ def main() -> None:
             wave_tasks: list[dict[str, Any]] = []
             by_track: dict[str, dict[str, int]] = {}
             by_source: dict[str, dict[str, int]] = {}
+            by_turn_budget: dict[str, dict[str, int]] = {}
+            practice_groups: list[dict[str, Any]] = []
+            timing: dict[str, float] = {}
             signal_stats = []
             band_groups = [0] * len(SUCCESS_BAND_WEIGHTS)
             band_mixed = [0] * len(SUCCESS_BAND_WEIGHTS)
@@ -1931,15 +2084,16 @@ def main() -> None:
                 batch_tasks, prompts, skipped = _sample_intact_prompts(
                     sampler, tok, tasks_per_step, prompt_limit,
                     rng=rng, direct_answer_prob=args.direct_answer_prob,
+                    task_budget=task_budget,
                 )
                 skipped_prompts += skipped
-                long_prompts += sum(len(ids) > short_limit for ids in prompts)
                 grouped_eps = _rollout_by_length(
                     engine, tok, batch_tasks, prompts, resources,
                     args=args,
                     eos_ids=eos_ids,
                     dev=dev,
                     seed=args.seed + rollout_round * 1009 + attempt * 131,
+                    timing=timing,
                 )
                 if use_kl_probes and not kl_probe_episodes:
                     # Commit to one draw from each original prompt before reward filtering.
@@ -1967,14 +2121,25 @@ def main() -> None:
                         band_groups[band] += 1
                         band_mixed[band] += int(sig)
                     mode = "direct" if t_obj["direct_answer"] else "tools"
-                    counts = by_track.setdefault(f"{t_obj['rl_track']}:{mode}", {
-                        "truncated": 0, "truncated_tool": 0, "tokens": 0,
-                        "ended_on_tool_call": 0, "protocol_errors": 0,
-                    })
+                    counts = by_track.setdefault(f"{t_obj['rl_track']}:{mode}", {})
+                    cap = grp[0]["turn_token_limit"]
+                    long_prompts += int(grp[0]["prompt_tokens"] + cap > args.max_episode_tokens)
+                    budget_counts = by_turn_budget.setdefault(str(cap), {})
+                    breakdown = (counts, budget_counts, source_counts)
+                    if practice is not None and t_obj.get("source_kind") in practice.candidates:
+                        detail = {
+                            "task_id": t_obj["task_id"], "template_id": t_obj["template_id"],
+                            "source_kind": t_obj["source_kind"], "band": t_obj["curriculum_band"], "mode": mode,
+                            "in_replay": t_obj["task_id"] in practice.covered,
+                            "scheduled": bool(t_obj.get("replay_practice")),
+                            "replayed_templates": t_obj.get("replay_practice", []),
+                        }
+                        practice_groups.append(detail)
+                        breakdown += (detail,)
                     if sig:
                         signal_groups.append((grp, ep_advs, turn_advs))
-                        signal_stats.append((counts, source_counts))
-                    for summary in (counts, source_counts):
+                        signal_stats.append(breakdown)
+                    for summary in breakdown:
                         summary["groups"] = summary.get("groups", 0) + 1
                         summary["mixed"] = summary.get("mixed", 0) + int(sig)
                         summary["all_wrong"] = summary.get("all_wrong", 0) + int(not any(rew))
@@ -1982,21 +2147,12 @@ def main() -> None:
                         summary["correct"] = summary.get("correct", 0) + int(sum(rew))
                         summary.setdefault("effective_groups", 0)
                         summary.setdefault("policy_tokens", 0)
-                    counts["truncated"] += sum(_episode_was_truncated(ep) for ep in grp)
-                    counts["truncated_tool"] += sum(
-                        (ep["truncated"] or ep["budget_exhausted"]) and ep["ended_on_tool_call"] for ep in grp
-                    )
-                    counts["ended_on_tool_call"] += sum(ep["ended_on_tool_call"] for ep in grp)
-                    counts["protocol_errors"] += sum(ep["protocol_errors"] for ep in grp)
-                    for key in (*BUDGET_HIT_FIELDS, "tool_calls"):
-                        counts[key] = counts.get(key, 0) + sum(ep[key] for ep in grp)
-                    if t_obj["rl_track"] == "swe_workspace":
-                        for key in ("workspace_edited", "tested_after_edit"):
-                            counts[key] = counts.get(key, 0) + sum(ep[key] for ep in grp)
-                    counts["tokens"] += sum(sum(ep["turn_token_counts"]) for ep in grp)
+                    _record_turn_usage(grp, *breakdown)
+                    _record_behavior(grp, t_obj["rl_track"], *breakdown)
                 if len(signal_groups) >= target_sig or stop_requested or time.monotonic() >= deadline:
                     break
 
+            timing["rollout_s"] = time.monotonic() - round_start
             _set_optimizer_lr_scale(optimizer, base_lrs, lr_scale)
 
             cur_kl_beta = kl_controller.beta if args.kl_beta > 0.0 else 0.0
@@ -2037,6 +2193,9 @@ def main() -> None:
                 enable_hmr=enable_hmr,
                 replay_moe=replay_moe,
             )
+            # All PPO epochs have finished. Release gradient storage before
+            # allocating the next rollout or fixed evaluation's decode caches.
+            optimizer.zero_grad(set_to_none=True)
 
             for stats, tokens in zip(signal_stats, policy_tokens_by_group, strict=True):
                 for summary in stats:
@@ -2081,9 +2240,17 @@ def main() -> None:
             total_generated += generated_tokens
             total_effective += effective_groups
             round_s = time.monotonic() - round_start
+            timing["update_s"] = round_s - timing["rollout_s"]
             log_rec = {
                 "step": step,
                 "rollout_round": rollout_round,
+                "turn_budget_policy": args.turn_budget_policy,
+                "max_truncation_retries": args.max_truncation_retries,
+                "consecutive_cut_episodes": sum(bucket["consecutive_cut_episodes"] for bucket in by_track.values()),
+                "adaptive_graph_stop": args.adaptive_graph_stop,
+                "overlap_grading": args.overlap_grading,
+                "by_turn_budget": by_turn_budget,
+                "timing": {key: round(value, 4) for key, value in timing.items()},
                 "empty_rounds": empty_rounds,
                 "long_prompts": long_prompts,
                 "skipped_prompts": skipped_prompts,
@@ -2153,6 +2320,8 @@ def main() -> None:
                 log_rec["online_sampled"] = int(step_metrics["online_sampled"])
             if targeted_replay is not None and did_update:
                 log_rec["targeted_replay"] = targeted_replay.last_batch
+                if practice is not None and "sft_ce" in step_metrics:
+                    practice.record_sft(targeted_replay.last_sft_records)
             if isinstance(sampler, StratifiedCompetenceRLSampler):
                 log_rec["curriculum"] = {
                     "target": list(SUCCESS_BAND_WEIGHTS),
@@ -2160,6 +2329,8 @@ def main() -> None:
                     "mixed": band_mixed,
                     "available_buckets": sampler.band_counts(),
                 }
+                if practice is not None:
+                    log_rec["curriculum"]["practice"] = practice_groups
             with metrics_path.open("a", encoding="utf-8") as mf:
                 mf.write(json.dumps(log_rec) + "\n")
 
@@ -2190,7 +2361,7 @@ def main() -> None:
                 )
             save_by_step = policy_updated and (step == 1 or step % args.save_every == 0)
             save_by_round = args.save_every_rounds > 0 and rollout_round - last_saved_round >= args.save_every_rounds
-            first_migrated_round = args.migrate_curriculum and rollout_round == start_round + 1
+            first_migrated_round = (args.migrate_curriculum or args.extend_targeted_replay) and rollout_round == start_round + 1
             save_for_eval = policy_updated and evaluation_due()
             if save_by_step or save_by_round or first_migrated_round or save_for_eval:
                 checkpoint = save_progress()

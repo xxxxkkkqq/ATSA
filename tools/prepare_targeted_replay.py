@@ -28,7 +28,7 @@ from src.rl_v3.envs import (
     MATH_STEM_SYSTEM_PROMPT, parse_chatml_tool_call, render_user_prompt_for_task, system_prompt_for_task,
     validate_rl_tokenizer,
 )
-from src.rl_v3.targeted_replay import REPLAY_LIMIT, REPLAY_SCHEMA, TargetedReplay
+from src.rl_v3.targeted_replay import PROGRAMMATIC_TEMPLATE, REPLAY_LIMIT, REPLAY_SCHEMA, TargetedReplay
 from src.rlvr_verifiers import _exact_final_value, extract_all_boxed
 from src.sft_loss_mask import encode_assistant_only_episode
 from tools.build_verified_rl import _problem_keys
@@ -544,21 +544,158 @@ def _base_pools(args, tok, rng, stream):
     return pools
 
 
-def _extended_pools(args, tok, rng, stream):
-    from tools.verified_rl_demos import write_transfer_demos
+_HARNESS_SIZES = {
+    "sft_math": 74, "cpt_math": 95, "sft_edit": 122, "sft_retry": 226, "cpt_patch": 99,
+    "sft_graph": 144, "cpt_graph": 72, "sft_quantitative": 192, "cpt_quantitative": 96,
+    "sft_science": 208, "cpt_science": 80,
+}
+_EXACT_REPAIR_COUNTS = {
+    ("sft_quantitative", "exact_tool"): 48, ("cpt_quantitative", "exact_check_cpt"): 24,
+    ("sft_science", "exact_tool"): 40, ("cpt_science", "exact_check_cpt"): 20,
+    ("sft_edit", "git_first_fix"): 18, ("cpt_patch", "git_patch"): 18,
+}
 
+
+def _pool_counts(pools: dict) -> dict:
+    return {k: {"examples": len(rows), "tokens": sum(r["tokens"] for r in rows),
+                "distinct_tasks": len({r.get("paper_id") or r["instance"] for r in rows})}
+            for k, rows in pools.items()}
+
+
+def _checked_template(row: dict) -> bool:
+    return (row.get("authoring") == PROGRAMMATIC_TEMPLATE and row.get("generated_on") == "2026-12-26"
+            and row.get("tool_checked") is True and "teacher" not in row and "original_teacher" not in row)
+
+
+def _require_harness_base(release: Path, base: TargetedReplay, original: dict) -> None:
+    """Require all earlier pools and match the harness jobs to the admitted training split."""
+    from tools.verified_rl_harness import _select as select_harness
+
+    if (original.get("seed") != 20261226 or original["pools"] != base.pools
+            or {k: len(rows) for k, rows in base.pools.items()} != _HARNESS_SIZES
+            or original.get("counts") != _pool_counts(base.pools)):
+        raise ValueError("expected the complete December 26 harness replay release")
+
+    spans = []
+    harness = {}
+    for name, rows in base.pools.items():
+        # Different supervised turns of one trajectory may share a sample ID.
+        if len({(r["sample_id"], r.get("turn")) for r in rows}) != len(rows):
+            raise ValueError(f"duplicate replay identity in {name}")
+        for row in rows:
+            spans.append((row["offset"], row["tokens"]))
+            kind = row.get("recovery_kind")
+            if kind in ("ood_clean", "ood_repair", "ood_cpt"):
+                harness[name, kind, row["sample_id"]] = row
+    start = 0
+    for offset, size in sorted(spans):
+        if offset != start:
+            raise ValueError("non-contiguous harness replay records")
+        start += size
+    if start != len(base.tokens) or len(harness) != 162:
+        raise ValueError("incomplete harness replay coverage")
+
+    for _, task, kind in select_harness(release):
+        pool = "cpt_patch" if kind == "ood_cpt" else "sft_retry"
+        row = harness.pop((pool, kind, task["task_id"]), {})
+        spec = task["ood_harness"]
+        if (not _checked_template(row) or row.get("instance") != task["task_id"]
+                or row.get("source") != task["source_dataset"] or row.get("track") != task["rl_track"]
+                or row.get("template_id") != task["template_id"] or row.get("generation") != task["generation"]
+                or row.get("protocol") != spec["protocol"] or row.get("os_persona") != spec["os_persona"]):
+            raise ValueError(f"missing or mismatched harness demonstration: {task['task_id']}")
+    if harness:
+        raise ValueError("unexpected harness demonstrations")
+
+
+def _check_exact_and_repair(additions: dict, base: TargetedReplay, previous_ids: set[str]) -> None:
+    counts = Counter((pool, row.get("recovery_kind")) for pool, rows in additions.items() for row in rows)
+    if counts != _EXACT_REPAIR_COUNTS:
+        raise ValueError(f"unexpected exact tool and repair replay counts: {counts}")
+
+    repairs = defaultdict(set)
+    for pool, rows in additions.items():
+        originals = {r["sample_id"]: r for r in base.pools[pool] if r.get("tool_checked") is False}
+        for row in rows:
+            kind, instance = row["recovery_kind"], row["instance"]
+            if not _checked_template(row):
+                raise ValueError(f"invalid template provenance for {row['sample_id']}")
+            if kind in ("git_first_fix", "git_patch"):
+                if (row["sample_id"] != f"recovery:{kind}:{instance}" or instance in previous_ids
+                        or row.get("track") != "swe_workspace" or row.get("source_kind") != "upstream_git_fix"
+                        or row.get("h2_eligible") is not True):
+                    raise ValueError(f"invalid or repeated repair task: {instance}")
+                repairs[kind].add((instance, row["source"], row["source_commit"], row["template_id"]))
+            else:
+                original = originals.get(instance)
+                if (not original or row["sample_id"] != f"{kind}:{instance}" or original["instance"] != instance
+                        or row["source"] != original["source"] or row.get("original_source") != original["source"]
+                        or row.get("template_id") != original["template_id"]
+                        or row.get("track") != original["template_id"].partition(".")[0]
+                        or row.get("source_date") != original["generated_on"]):
+                    raise ValueError(f"invalid exact tool source in {pool}: {instance}")
+    if repairs["git_first_fix"] != repairs["git_patch"]:
+        raise ValueError("repair demonstrations and patch documents must cover the same tasks")
+
+
+def _extended_pools(args, tok, rng, stream):
     base = TargetedReplay(args.extend_dir, tok.eos_token_id)
     original = json.loads((args.extend_dir / "manifest.json").read_bytes())
-    if base.has_transfer or Path(original["eval_jsonl"]).read_bytes() != args.eval_jsonl.read_bytes():
-        raise ValueError("extend a base replay release with the same fixed evaluation")
+    release = args.eval_jsonl.parent
+    evaluation = args.eval_jsonl.read_bytes()
+    if Path(original["eval_jsonl"]).read_bytes() != evaluation:
+        raise ValueError("extend a replay release with the same fixed evaluation")
+    # Use the loader's normalized metadata for both stage detection and the published prefix.
+    kinds = {row["recovery_kind"] for rows in base.pools.values() for row in rows if "recovery_kind" in row}
+    exact_and_repair = getattr(args, "exact_tools_and_repairs", False)
+    if kinds.intersection(kind for _, kind in _EXACT_REPAIR_COUNTS):
+        raise ValueError("replay release already contains exact tool or repair demonstrations")
+    if exact_and_repair:
+        if (release / "eval.jsonl").read_bytes() != evaluation:
+            raise ValueError("exact tool and repair training release has a different evaluation")
+        _require_harness_base(release, base, original)
+    elif kinds & {"ood_clean", "ood_repair", "ood_cpt"}:
+        raise ValueError("replay release already contains harness demonstrations")
     stream.write(base.tokens.tobytes())
     previous_ids = {r["sample_id"] for rows in base.pools.values() for r in rows}
     additions = defaultdict(list)
     write = partial(_write_record, stream, additions)
-    write_transfer_demos(args.eval_jsonl.parent, tok, rng, previous_ids, write)
-    for rows in additions.values():
+    if exact_and_repair:
+        from tools.verified_rl_exact_tools import write_exact_tool_demos
+        from tools.verified_rl_repairs import write_repair_demos
+
+        write_exact_tool_demos(release, base, tok, write)
+        write_repair_demos(release, base, tok, write)
+        _check_exact_and_repair(additions, base, previous_ids)
+    elif base.has_transfer and kinds & {"clean_repair", "repeat_error", "turn_limit"}:
+        from tools.verified_rl_harness import write_harness_demos
+
+        if (release / "eval.jsonl").read_bytes() != evaluation:
+            raise ValueError("harness training release has a different evaluation")
+        write_harness_demos(release, tok, write)
+        counts = Counter((name, row["recovery_kind"]) for name, rows in additions.items() for row in rows)
+        if counts != {("sft_retry", "ood_clean"): 54, ("sft_retry", "ood_repair"): 54, ("cpt_patch", "ood_cpt"): 54}:
+            raise ValueError(f"unexpected harness replay counts: {counts}")
+    elif base.has_transfer:
+        from tools.verified_rl_demos import write_direct_science
+        from tools.verified_rl_multifile import write_multifile_demos
+        from tools.verified_rl_recovery import write_recovery_demos
+
+        write_recovery_demos(release, args.extend_dir, tok, write)
+        write_direct_science(release, tok, base.pools["sft_science"], write)
+        write_multifile_demos(release, tok, write)
+    else:
+        from tools.verified_rl_demos import write_transfer_demos
+
+        write_transfer_demos(release, tok, rng, previous_ids, write)
+    for name, rows in additions.items():
+        for row in rows:
+            if row["sample_id"] in previous_ids:
+                raise ValueError(f"duplicate replay extension example in {name}")
+            previous_ids.add(row["sample_id"])
         rng.shuffle(rows)
-    return {**base.pools, **additions}
+        base.pools.setdefault(name, []).extend(rows)
+    return base.pools
 
 
 def prepare(args: argparse.Namespace, out: Path) -> dict:
@@ -568,13 +705,12 @@ def prepare(args: argparse.Namespace, out: Path) -> dict:
     with (out / "tokens.bin").open("xb") as stream:
         build = _extended_pools if args.extend_dir else _base_pools
         pools = build(args, tok, rng, stream)
-    counts = {k: {"examples": len(rows), "tokens": sum(r["tokens"] for r in rows),
-                  "distinct_tasks": len({r.get("paper_id") or r["instance"] for r in rows})}
-              for k, rows in pools.items()}
+    counts = _pool_counts(pools)
     manifest = {"schema": REPLAY_SCHEMA, "eos_id": tok.eos_token_id, "seed": args.seed,
                 "eval_jsonl": str(args.eval_jsonl.resolve()), "counts": counts, "pools": pools}
     (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False) + "\n")
-    TargetedReplay(out, tok.eos_token_id)
+    previous = TargetedReplay(args.extend_dir, tok.eos_token_id).state_dict() if args.extend_dir else None
+    TargetedReplay.restore(out, previous, tok.eos_token_id, extend=True)
     return counts
 
 
@@ -588,10 +724,17 @@ def main() -> None:
     mode.add_argument("--verified-demos", type=Path,
                       help="Optional local H2 teacher answers and repairs to execute on the admitted training split.")
     mode.add_argument("--extend-dir", type=Path,
-                      help="Append worked transfer tasks to an existing replay release without reordering its pools.")
+                      help="Append the next replay stage in order: transfer, recovery with direct and multifile examples, "
+                           "then harness demonstrations. Preserve all previous pool and token prefixes.")
+    parser.add_argument("--exact-tools-and-repairs", action="store_true",
+                        help="Extend the complete December 26 harness replay with exact calculations and Git repairs.")
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--seed", type=int, default=20261225)
+    parser.add_argument("--seed", type=int)
     args = parser.parse_args()
+    if args.exact_tools_and_repairs and not args.extend_dir:
+        parser.error("--exact-tools-and-repairs requires --extend-dir")
+    if args.seed is None:
+        args.seed = 20261226 if args.exact_tools_and_repairs else 20261225
     if args.out_dir.exists() or args.out_dir.is_symlink():
         parser.error("use a new output directory")
     with tempfile.TemporaryDirectory(dir=args.out_dir.parent, prefix=args.out_dir.name + ".tmp-") as tmp:

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -17,7 +18,6 @@ from src.omni_core import (
     _local_gqa_attention,
     build_packed_metadata,
     build_sweep2_schedule,
-    normalize_fp32,
     require_cuda,
     rotate_partial,
 )
@@ -30,12 +30,14 @@ class SweepDecodeCache:
 
     def __init__(self, engine: Any, max_new_tokens: int = 512,
                  *, fused_norms: bool = True, packed_kv_projection: bool = True,
-                 reader_sweep1: Any = None, reader_sweep2: Any = None) -> None:
+                 reader_sweep1: Any = None, reader_sweep2: Any = None,
+                 adaptive_graph_stop: bool = False) -> None:
         if type(max_new_tokens) is not int or max_new_tokens < 1:
             raise ValueError("max_new_tokens must be a positive integer")
         self.engine = engine
         self.fused_norms = fused_norms
         self.packed_kv_projection = bool(packed_kv_projection)
+        self.adaptive_graph_stop = adaptive_graph_stop
         self.max_new_tokens = max_new_tokens
         self.reader_sweep1 = reader_sweep1
         self.reader_sweep2 = reader_sweep2
@@ -512,7 +514,12 @@ class SweepDecodeCache:
         )
 
     @torch.no_grad()
-    def step(self, evidence_new: torch.Tensor) -> torch.Tensor:
+    def step(
+        self,
+        evidence_new: torch.Tensor,
+        *,
+        begin_tail: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+    ) -> torch.Tensor:
         self._validate_evidence(evidence_new)
         if self.lengths is None or self.memory_state is None:
             raise RuntimeError("prefill must precede incremental Sweep decoding")
@@ -594,6 +601,11 @@ class SweepDecodeCache:
         )
         executed_loops = 0
         for loop_i in range(num_loops):
+            if loop_i == 2 and begin_tail is not None and converged is not None:
+                # The prefix and tail are independent ordinary graph captures.
+                # Both use the same controller readout and per-token freeze rules.
+                early = self._norm(engine.core.final_norm, controller.terminal_read_root(r, g, c))
+                begin_tail(early, (~converged).any())
             r_frozen, g_frozen, c_frozen = r, g, c
             r_prev = r.detach()
             if loop_i > 0 and not use_traj_refinement:
@@ -654,7 +666,6 @@ class SweepDecodeCache:
                     converged = converged | (rel_per_item < early_stop_eps)
                     if not capturing and bool(converged.all()):
                         break
-        # Graph replays update this device tensor without a per-token host synchronization.
         self.step_token_loops = token_loop_counts
         if not capturing:
             engine.last_sweep2_loop_deltas = (
@@ -678,11 +689,11 @@ class SweepDecodeCache:
         self._validate_evidence(evidence_new)
         if self.lengths is None or self.memory_state is None or self.cache_rows is None:
             raise RuntimeError("prefill must precede append_tokens")
-        if len(chunk_lengths) != self.batch_size or any(l < 1 for l in chunk_lengths):
+        if len(chunk_lengths) != self.batch_size or any(length < 1 for length in chunk_lengths):
             raise ValueError("append_tokens requires positive chunk length per active episode")
         if sum(chunk_lengths) != evidence_new.shape[0]:
             raise ValueError("chunk_lengths sum does not match evidence_new rows")
-        if all(l == 1 for l in chunk_lengths):
+        if all(length == 1 for length in chunk_lengths):
             return self.step(evidence_new)
 
         device = evidence_new.device
@@ -932,12 +943,17 @@ class SweepDecodeCache:
             raise RuntimeError("prefill must precede repeat_interleave")
         if repeats == 1:
             return
-        active_keys = [k.index_select(0, self.cache_rows.long()) for k in self.keys]
-        active_values = [v.index_select(0, self.cache_rows.long()) for v in self.values]
+        # Gather directly into each final buffer. The tail is reserved for
+        # future writes, and select() may have reordered or duplicated rows.
+        rows = self.cache_rows.long().repeat_interleave(repeats)
+        used = self._maximum_length
+        for arrays in (self.keys, self.values):
+            for index, previous in enumerate(arrays):
+                expanded = previous.new_empty((rows.numel(), *previous.shape[1:]))
+                torch.index_select(previous[:, :used], 0, rows, out=expanded[:, :used])
+                arrays[index] = expanded
         self.lengths = self.lengths.repeat_interleave(repeats).contiguous()
         self.memory_state = self.memory_state.repeat_interleave(repeats, dim=0).contiguous()
-        self.keys = [k.repeat_interleave(repeats, dim=0).contiguous() for k in active_keys]
-        self.values = [v.repeat_interleave(repeats, dim=0).contiguous() for v in active_values]
         self._original_batch_size = int(self.lengths.numel())
         self.cache_rows = torch.arange(
             self._original_batch_size, dtype=torch.int32, device=self.lengths.device

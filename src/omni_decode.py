@@ -192,10 +192,10 @@ class IncrementalDecodeCache:
 @torch.no_grad()
 def capture_cached_step(
     cache: Any, input_ids: torch.Tensor, project: Callable | None = None,
-) -> tuple[torch.cuda.CUDAGraph, Any]:
+    *, capture: Callable[[torch.cuda.Stream], tuple[Any, Any]] | None = None,
+) -> tuple[Any, Any]:
     """Capture one fixed-batch decode step without consuming a token or advancing KV cursors."""
     global _GRAPH_KERNEL_JIT_WARMED
-    graph = torch.cuda.CUDAGraph()
     buffers = cache.mutable_tensors()
     snapshot = [value.clone() for value in buffers]
     maximum_length = cache.sweeps._maximum_length
@@ -220,8 +220,12 @@ def capture_cached_step(
         stream.synchronize()
         if not _GRAPH_KERNEL_JIT_WARMED:
             gc.collect()
-        with torch.cuda.graph(graph, stream=stream):
-            output = run()
+        if capture is None:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                output = run()
+        else:
+            graph, output = capture(stream)
     finally:
         current.wait_stream(stream)
         restore()

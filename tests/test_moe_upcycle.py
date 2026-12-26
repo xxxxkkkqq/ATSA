@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import math
+import random
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -16,40 +19,169 @@ from tests.test_omni_decode import LanguageOnlyOmni
 from tests.test_omni_long_context import _build_compact_cuda_engine
 
 
+def _adaptive_engine(device):
+    engine = _build_compact_cuda_engine(device, seed=103)
+    engine.sweep2_num_loops = 4
+    engine.sweep2_early_stop_eps = 0.025
+    engine.enable_loop_refinement(max_loops=4)
+    engine.enable_loop_specialization(max_loops=4)
+    bank = engine.attach_sweep2_moe(num_experts=8, top_k=4, expert_dim=64, seed=41)
+    with torch.no_grad():
+        for block in bank.blocks:
+            block.down_proj.normal_(std=0.03)
+    return engine
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for SubstepSwiGLUMoEBank tests")
 class SubstepMoeCudaTest(unittest.TestCase):
-    def test_adaptive_rollout_graph_preserves_samples_and_continuations(self):
-        from src.rl_v3.rollout import EngineDecodeCache, _decode_batched_turn
+    def test_adaptive_graph_skips_only_fully_converged_tails(self):
+        from src.rl_v3.rollout import EngineDecodeCache, capture_cached_step
 
         device = torch.device("cuda:0")
-        engine = _build_compact_cuda_engine(device, seed=103)
-        engine.sweep2_num_loops = 4
-        engine.sweep2_early_stop_eps = 0.025
-        bank = engine.attach_sweep2_moe(num_experts=8, top_k=4, expert_dim=64, seed=41)
+        engine = _adaptive_engine(device)
+        controller = engine.core.controller
+        prompts = [[1, 2, i] for i in range(3, 7)]
+        rng = random.Random(20261226)
+        cases = [[4] * 4, [2] * 4, [2, 3, 4, 2], [2] * 4, [3] * 4]
+        cases.extend(rng.choices((2, 3, 4), k=4) for _ in range(12))
+        # Capture on a fully converged batch. The first replay needs the tail.
+        depths = torch.full((4,), 2, dtype=torch.int32, device=device)
+        calls = torch.zeros(3, dtype=torch.int32, device=device)
+        tokens = torch.arange(4, dtype=torch.long, device=device)
+
+        def controlled_refinement(loop_i, r_in, g_in, c_in, rn, gn, cn):
+            # These writes execute on replay, independently of reported loop counts.
+            calls[loop_i - 1].add_(1)
+            stop = (depths == loop_i + 1)[:, None, None]
+            return torch.where(stop, r_in, -r_in), gn, cn
+
+        def reference_refinement(loop_i, r_in, g_in, c_in, rn, gn, cn):
+            # Run all four loops without adaptive masking. Pick each row's requested
+            # (r, g, c) from its history just before the terminal read.
+            r = torch.stack([r_in[i] if k == loop_i + 1 else -r_in[i] for i, k in enumerate(target)])
+            history.append((r, gn, cn))
+            if loop_i < 3:
+                return r, gn, cn
+            return tuple(
+                torch.stack([history[k - 2][field][i] for i, k in enumerate(target)])
+                for field in range(3)
+            )
+
+        with inference_context(LanguageOnlyOmni(engine)):
+            reference = EngineDecodeCache(engine, max_new_tokens=24)
+            reference.prefill_grouped(prompts, 1)
+            graphs = []
+            for enabled in (False, True):
+                cache = EngineDecodeCache(engine, max_new_tokens=24, adaptive_graph_stop=enabled)
+                self.assertEqual(cache.sweeps.adaptive_graph_stop, enabled)
+                cache.prefill_grouped(prompts, 1)
+                with patch.object(controller, "apply_loop_refinement", controlled_refinement):
+                    graph, logits = capture_cached_step(cache, tokens)
+                self.assertEqual(cache.sweeps._maximum_length, reference.sweeps._maximum_length)
+                torch.testing.assert_close(cache.mutable_tensors(), reference.mutable_tensors(), rtol=0, atol=0)
+                graphs.append((enabled, cache, graph, logits))
+
+            for target in cases:
+                history = []
+                depths.copy_(torch.tensor(target, dtype=depths.dtype, device=device))
+                tokens.copy_(torch.tensor(rng.choices(range(1, 256), k=4), device=device))
+                with patch.object(engine, "sweep2_early_stop_eps", 0.0), patch.object(
+                    controller, "apply_loop_refinement", reference_refinement
+                ):
+                    expected = reference.step(tokens)
+                for enabled, cache, graph, logits in graphs:
+                    with self.subTest(depths=target, adaptive_graph_stop=enabled):
+                        calls.zero_()
+                        graph.replay()
+                        cache.sweeps._maximum_length += 1
+                        skip = enabled and max(target) == 2
+                        self.assertEqual(calls.tolist(), [1, 0, 0] if skip else [1, 1, 1])
+                        self.assertEqual(cache.sweeps.step_token_loops.tolist(), target)
+                        torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+
+            used = reference.sweeps._maximum_length
+            for _, cache, _, _ in graphs:
+                torch.testing.assert_close(cache.mutable_tensors(), reference.mutable_tensors(), rtol=0, atol=0)
+                for actual, expected in zip(
+                    cache.sweeps.keys + cache.sweeps.values,
+                    reference.sweeps.keys + reference.sweeps.values,
+                    strict=True,
+                ):
+                    torch.testing.assert_close(actual[:, :used], expected[:, :used], rtol=0, atol=0)
+            chunks = [[17, 18], [19], [20, 21, 22], [23, 24]]
+            expected = reference.append_tokens(chunks)
+            for _, cache, _, _ in graphs:
+                torch.testing.assert_close(cache.append_tokens(chunks), expected, rtol=0, atol=0)
+
+    def test_adaptive_rollout_graph_preserves_samples_and_continuations(self):
+        from src.rl_v3 import rollout
+
+        device = torch.device("cuda:0")
+        engine = _adaptive_engine(device)
         omni = LanguageOnlyOmni(engine)
         prompts = [[1, 2, 3], [12, 13, 14, 15]]
 
-        def generate(use_graph):
+        # Four noncontiguous survivors force a second capture at step 16.
+        budgets = [7, 88, 13, 86, 85, 10, 87, 14]
+
+        def generate(use_graph, adaptive_graph_stop=False, *, sampling_stats=True):
             torch.manual_seed(642)
-            cache = EngineDecodeCache(engine, max_new_tokens=100)
+            cache = rollout.EngineDecodeCache(engine, max_new_tokens=100, adaptive_graph_stop=adaptive_graph_stop)
+            self.assertEqual(cache.sweeps.adaptive_graph_stop, adaptive_graph_stop)
             initial = cache.prefill_grouped(prompts, 4)
             telemetry = {}
-            ids, lp, q, snaps, loops = _decode_batched_turn(
-                cache, initial, ep_budgets=[7, 10, 13, 14, 85, 86, 87, 88],
+            ids, lp, q, snaps, loops = rollout._decode_batched_turn(
+                cache, initial, ep_budgets=budgets,
                 stop_ids=frozenset(), temperature=1.0, top_p=1.0, top_k=0,
                 capture_snapshots=True, use_cuda_graph=use_graph, telemetry_out=telemetry,
+                compute_logprobs=sampling_stats, collect_sampling_stats=sampling_stats,
             )
+            self.assertEqual(list(map(len, ids)), budgets)
+            self.assertEqual(telemetry["graph_captures"], 2 if use_graph else 0)
+            self.assertEqual(telemetry["graph_replays"], max(budgets) - 1 if use_graph else 0)
+            expected_skips = telemetry["num_all_k2_steps"] if adaptive_graph_stop else 0
+            self.assertEqual(telemetry["graph_skipped_tails"], expected_skips)
+            setup = telemetry["graph_setup_s"]
+            self.assertTrue(math.isfinite(setup))
+            if use_graph:
+                self.assertGreater(setup, 0.0)
+            else:
+                self.assertEqual(setup, 0.0)
+            stats = (telemetry["entropies"], telemetry["truncated"], telemetry["loop_sums"])
+            rng = torch.get_rng_state().tolist(), torch.cuda.get_rng_state(device).tolist()
             cache.restore_snapshots(snaps)
             after = cache.append_tokens([[seq[-1], 19] for seq in ids])
-            return ids, lp, q, loops, telemetry, after
+            return ids, lp, q, loops, stats, rng, after.cpu()
+
+        def private_bytes():
+            torch.cuda.synchronize(device)
+            torch.cuda.empty_cache()
+            return sum(
+                value for key, value in torch.cuda.memory_stats(device).items()
+                if key.startswith("reserved_bytes_by_private_pools.") and key.endswith(".all.current")
+            )
 
         with inference_context(omni):
-            for block in bank.blocks:
-                block.down_proj.normal_(std=0.03)
             eager = generate(False)
-            captured = generate(True)
-        self.assertEqual(eager[:-1], captured[:-1])
-        torch.testing.assert_close(eager[-1], captured[-1], rtol=0, atol=0)
+            initial_private = private_bytes()
+            for enabled in (False, True):
+                with self.subTest(adaptive_graph_stop=enabled):
+                    captured = generate(True, adaptive_graph_stop=enabled)
+                    self.assertEqual(eager[:-1], captured[:-1])
+                    torch.testing.assert_close(eager[-1], captured[-1], rtol=0, atol=0)
+                    self.assertLessEqual(private_bytes(), initial_private)
+
+                    # Fixed evaluation draws the same tokens and omits probability reductions.
+                    evaluation = generate(True, adaptive_graph_stop=enabled, sampling_stats=False)
+                    self.assertEqual(evaluation[0], eager[0])
+                    self.assertEqual(evaluation[1], evaluation[2])
+                    self.assertFalse(any(value for row in evaluation[1] for value in row))
+                    self.assertFalse(any(evaluation[4][0]))
+                    self.assertEqual(evaluation[3], eager[3])
+                    self.assertEqual(evaluation[4][1:], eager[4][1:])
+                    self.assertEqual(evaluation[5], eager[5])
+                    torch.testing.assert_close(evaluation[-1], eager[-1], rtol=0, atol=0)
+                    self.assertLessEqual(private_bytes(), initial_private)
 
     def test_zero_init_identity_wakeup_and_incremental_decode_parity(self):
         device = torch.device("cuda:0")

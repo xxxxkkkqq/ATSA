@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check short teacher demonstrations against the admitted training split and real RL tools."""
+"""Check demonstrations against the admitted training split and real RL tools."""
 
 from collections import defaultdict
 from contextlib import closing
@@ -13,8 +13,12 @@ from src.rl_v3.envs import (
 )
 from src.rl_v3.objectives import score_rl_v3_episode
 from src.rl_v3.sandbox import is_bwrap_available
-from src.rl_v3.targeted_replay import REPLAY_LIMIT
+from src.rl_v3.targeted_replay import (
+    LOCAL_DEMO_DATE, LOCAL_DEMO_TEACHER, LOCAL_MATH_SOURCE, LOCAL_REPAIR_SOURCE,
+    PROGRAMMATIC_TEMPLATE, REPLAY_LIMIT,
+)
 from src.rl_v3.tasks import TIER_FILES, load_admitted_manifest
+from src.rl_v3.workspace_tasks import read_artifact, valid_modules
 from src.sft_loss_mask import encode_assistant_only_episode
 from tools.phase2b_sources import format_tool_call_block
 
@@ -40,20 +44,53 @@ def _actions(task, row):
         yield "run_python", {"code": row["code"]}, False
 
 
-def _demonstration(task, row, tokenizer, resources):
+def _check_repair_files(session, payload, teacher_edits):
+    """Check every submitted module, including files that should remain untouched."""
+    workspace = session.workspace_dir
+    starter, reference = payload["starter_files"], payload["reference_files"]
+    if workspace is None or not valid_modules(reference) or starter.keys() != reference.keys():
+        raise ValueError("expected matching starter and reference modules")
+    expected = reference
+    if teacher_edits is not None:
+        # Independently authored fixes may differ from upstream. Reconstruct their
+        # declared edits without the workspace tools and require the same file set.
+        expected = starter.copy()
+        for edit in teacher_edits:
+            name, old = edit["path"], edit["old_text"]
+            start = expected[name].find(old)
+            if not old or start < 0 or start != expected[name].rfind(old):
+                raise ValueError(f"ambiguous teacher edit in {name}")
+            expected[name] = expected[name].replace(old, edit["new_text"], 1)
+        for name, original in starter.items():
+            if (expected[name] != original) != (reference[name] != original):
+                raise ValueError(f"unexpected teacher edit scope in {name}")
+
+    expected = {**expected, "smoke_check.py": session.initial_smoke_src}
+    if {path.name for path in workspace.iterdir()} != expected.keys():
+        raise ValueError("unexpected workspace files after repair")
+    for name, code in expected.items():
+        # read_artifact checks regular files and size but normalizes line endings.
+        if read_artifact(workspace, name) is None or (workspace / name).read_bytes() != code.encode():
+            raise ValueError(f"repair differs from expected source in {name}")
+
+
+def _demonstration(task, row, tokenizer, resources, *, actions=None, teacher_edits=None):
     direct = row["direct_answer"]
-    if type(direct) is not bool or (direct and row.get("code")) or (row.get("failed_code") and not row.get("code")):
+    if type(direct) is not bool or (direct and (actions or row.get("code"))) or (row.get("failed_code") and not row.get("code")):
         raise ValueError("invalid tool sequence")
     task = {**task, "direct_answer": direct}
     if direct and task["rl_track"] != "math_tir" and task.get("verifier_type") != "mcq":
-        raise ValueError("explanatory direct answers require a solution prompt")
+        if task.get("source_kind") != "derived_science" or row["answer"] != task["ground_truth"]:
+            raise ValueError("explanatory direct answers require a solution prompt")
     messages = []
     if not direct:
         messages.append({"role": "system", "content": system_prompt_for_task(task)})
     messages.append({"role": "user", "content": render_user_prompt_for_task(task)})
 
     with closing(EpisodeEnvSession(task, resources)) as session:
-        for name, arguments, failed in _actions(task, row):
+        if actions is None:
+            actions = _actions(task, row)
+        for name, arguments, failed in actions:
             action = format_tool_call_block(name, arguments)
             ids = tokenizer.encode(action, add_special_tokens=False)
             result = session.step_turn(action, ids, is_final_allowed_turn=False)
@@ -64,18 +101,21 @@ def _demonstration(task, row, tokenizer, resources):
             if name == "run_python" and not failed and result.observation_text.strip() != task["ground_truth"]:
                 raise ValueError(f"tool output does not match the exact solution for {row['task_id']}")
             messages.append({"role": "assistant", "content": action, "loss": not failed})
-            messages.append({"role": "tool", "content": result.observation_text})
+            messages.append({"role": "tool", "content": result.rollout_observation})
 
         answer = row["answer"]
         final_ids = tokenizer.encode(answer, add_special_tokens=False)
         session.step_turn(answer, final_ids, is_final_allowed_turn=True)
-        if session.protocol_errors or score_rl_v3_episode(task, session) != 1.0:
-            raise ValueError(f"incorrect teacher solution for {row['task_id']}")
+        if session.turns_used > runtime.RL_MAX_TURNS or session.protocol_errors or score_rl_v3_episode(task, session) != 1.0:
+            raise ValueError(f"incorrect demonstration solution for {row['task_id']}")
+        payload = task.get("verifier_payload") or {}
+        if task["rl_track"] == "swe_workspace" and "starter_files" in payload and "reference_files" in payload:
+            _check_repair_files(session, payload, teacher_edits)
         messages.append({"role": "assistant", "content": answer})
 
     episode = encode_assistant_only_episode(tokenizer, messages, max_tokens=REPLAY_LIMIT)
     if any(hi - lo > runtime.RL_MAX_TURN_TOKENS for lo, hi in episode.supervised_ranges):
-        raise ValueError("teacher action exceeds RL turn limit")
+        raise ValueError("demonstration action exceeds RL turn limit")
     return episode
 
 
@@ -105,15 +145,17 @@ def write_verified_demos(path: Path, release: Path, tokenizer, write) -> None:
         if not is_bwrap_available(resources.python_bin):
             raise RuntimeError("tool demonstrations require the training sandbox")
         for row in rows:
-            if row["teacher"] != "gpt-6.3-astra" or row["generated_on"] != "2026-12-25":
+            if row["teacher"] != LOCAL_DEMO_TEACHER or row["generated_on"] != LOCAL_DEMO_DATE:
                 raise ValueError("unexpected local demonstration source")
             if "<|" in json.dumps(row, ensure_ascii=False):
                 raise ValueError("unexpected ChatML delimiter in demonstration")
             task = tasks[row["task_id"]]
-            episode = _demonstration(task, row, tokenizer, resources)
             workspace = task["rl_track"] == "swe_workspace"
+            episode = _demonstration(
+                task, row, tokenizer, resources, teacher_edits=row["edits"] if workspace else None,
+            )
             recovery = workspace or bool(row.get("failed_code"))
-            source = "atsa/local-repair-20261225" if workspace else "atsa/local-math-20261225"
+            source = LOCAL_REPAIR_SOURCE if workspace else LOCAL_MATH_SOURCE
             write(
                 "sft_retry" if recovery else "sft_math", source, row["task_id"], episode.input_ids,
                 teacher=row["teacher"], generated_on=row["generated_on"], instance=row["task_id"],
@@ -186,8 +228,8 @@ def write_transfer_demos(release: Path, tokenizer, rng, previous_ids: set[str], 
             episode = _demonstration(task, row, tokenizer, resources)
             metadata = {
                 "instance": task["task_id"], "template_id": task["template_id"],
-                "generated_on": task["source_date"], "teacher": "gpt-6.3-astra",
-                "authoring": "verified_programmatic_template", "tool_checked": bool(row.get("code")),
+                "generated_on": task["source_date"], "authoring": PROGRAMMATIC_TEMPLATE,
+                "tool_checked": bool(row.get("code")),
             }
             if stage == "sft":
                 ids = episode.input_ids
@@ -198,3 +240,27 @@ def write_transfer_demos(release: Path, tokenizer, rng, previous_ids: set[str], 
                     text += f"\n\nComputational check\n{row['code']}"
                 ids = tokenizer.encode(text, add_special_tokens=False) + [tokenizer.eos_token_id]
             write(f"{stage}_{topic}", task["source_dataset"], task["task_id"], ids, **metadata)
+
+
+def write_direct_science(release: Path, tokenizer, science_records: list[dict], write) -> None:
+    """Pair checked tool examples with the user-only exact-value prompt used in RL."""
+    from tools.verified_rl_science import validate_science
+
+    checked = {row["instance"] for row in science_records if row.get("tool_checked")}
+    with closing(SharedRLToolResources(max_workers=1, knowledge_db_path=None)) as resources:
+        for filename in TIER_FILES.values():
+            with (release / "train" / filename).open() as stream:
+                for task in map(json.loads, stream):
+                    task_id = task["task_id"]
+                    if task_id not in checked or task["rl_track"] != "stem_logic_long":
+                        continue
+                    if task["split"] != "train" or not validate_science(task):
+                        raise ValueError("expected a verified science training task")
+                    row = {"task_id": task_id, "direct_answer": True, "answer": task["ground_truth"]}
+                    episode = _demonstration(task, row, tokenizer, resources)
+                    write(
+                        "sft_science", task["source_dataset"], f"direct:{task_id}", episode.input_ids,
+                        instance=task_id, template_id=task["template_id"], generated_on=task["source_date"],
+                        authoring="verified_exact_value", direct_answer=True, tool_checked=False,
+                        supervised_ranges=episode.supervised_ranges,
+                    )

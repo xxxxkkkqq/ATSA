@@ -477,6 +477,136 @@ def test_snapshot_mask_tracks_original_slots_after_compaction():
                 assert snaps[row] is None
 
 
+def test_task_caps_keep_all_draws_together_and_reserve_only_their_own_prompt_space(monkeypatch):
+    from stages.stage4_rl import train_unified_rl as trainer
+
+    cases = [
+        ("agentic_ood_harness", 4, "", 512), ("math_tir", 2, "arithmetic_v2", 512),
+        ("math_tir", 3, "derived_quantitative", 1024), ("stem_logic_long", 4, "derived_science", 1024),
+        ("swe_workspace", 2, "upstream_git_fix", 2048), ("swe_workspace", 1, "revalidated_python", 1024),
+        ("lean4_formal", 4, "", 4096), ("code_algo", 3, "", 2048), ("math_tir", 4, "", 4096),
+    ]
+    tasks = [dict(_task(str(i), track, tier=tier), source_kind=source) for i, (track, tier, source, _) in enumerate(cases)]
+    for task, (_, _, _, cap) in zip(tasks, cases, strict=True):
+        assert rollout.task_turn_tokens(task, 4096) == cap
+        assert rollout.task_turn_tokens({**task, "ground_truth": "changed"}, 777) == min(cap, 777)
+    calls = []
+
+    def generate(engine, tok, batch, resources, **kwargs):
+        assert kwargs["adaptive_graph_stop"] is True
+        calls.append(kwargs["turn_token_limits"])
+        return [[{"id": t["task_id"]}] * kwargs["group_size"] for t in batch]
+
+    monkeypatch.setattr(trainer, "rollout_multiplexed_wave", generate)
+    args = SimpleNamespace(
+        turn_budget_policy="task", adaptive_graph_stop=True, tasks_per_step=len(tasks), group_size=6, max_turn_tokens=4096,
+        max_episode_tokens=12288, max_long_episode_tokens=24576, long_turn_tokens=4096,
+        max_turns=10, temperature=1.0, top_p=1.0, top_k=0, sandbox_timeout=3.5,
+        partial_test_scale=0, loop_efficiency_bonus=0,
+    )
+    # A 11776-token prompt fits the 512-token task. It would not fit a 4K reservation.
+    prompts = [[1] * (12288 - case[-1]) for case in cases]
+    prompts[-1].append(1)
+    out = trainer._rollout_by_length(
+        None, None, tasks, prompts, None, args=args, eos_ids=frozenset(), dev=torch.device("cpu"), seed=1,
+    )
+    assert calls == [[case[-1] for case in cases[:-1]], [4096]]
+    assert out == [[{"id": task["task_id"]}] * 6 for task in tasks]
+
+
+@pytest.mark.parametrize("policy,tier,ceiling,long_turn,expected", [
+    ("task", 1, 4096, 2560, 512),
+    ("task", 2, 4096, 2560, 1024),
+    ("task", 4, 2048, 4096, 2048),
+    ("fixed", 1, 2048, 4096, 4096),
+    ("fixed", 1, 4096, 2560, 4096),
+])
+def test_long_prompt_admission_and_all_six_draws(monkeypatch, policy, tier, ceiling, long_turn, expected):
+    from stages.stage4_rl import train_unified_rl as trainer
+
+    # The first question misses by one token. Its final token must never be
+    # silently dropped to make it fit, even for a short-answer task.
+    args = SimpleNamespace(
+        turn_budget_policy=policy, adaptive_graph_stop=False, tasks_per_step=1, group_size=6,
+        max_episode_tokens=12288, max_long_episode_tokens=32768,
+        max_turn_tokens=ceiling, long_turn_tokens=long_turn,
+        max_turns=10, temperature=1.0, top_p=1.0, top_k=0, sandbox_timeout=3.5,
+        partial_test_scale=0, loop_efficiency_bonus=0,
+    )
+    exact = [17] * (32768 - expected - 1) + [99]
+    prompts_by_id = {"too_long": [42, *exact], "fits": exact}
+    rows = iter(_task(key, tier=tier) for key in prompts_by_id)
+    sampler = SimpleNamespace(next_task=rows.__next__)
+    monkeypatch.setattr(trainer, "build_track_prompt_ids", lambda tok, task: prompts_by_id[task["task_id"]])
+    tasks, prompts, skipped = trainer._sample_intact_prompts(
+        sampler, None, 1, 32768 - max(ceiling, long_turn),
+        rng=random.Random(31), direct_answer_prob=0.0,
+        task_budget=(32768, ceiling) if policy == "task" else None,
+    )
+    assert skipped == 1 and [task["task_id"] for task in tasks] == ["fits"]
+    assert prompts == [exact]
+
+    def generate(engine, tok, batch, resources, **kwargs):
+        assert batch == tasks and kwargs["prompt_ids"] == [exact]
+        assert kwargs["adaptive_graph_stop"] is False
+        assert kwargs["max_episode_tokens"] == 32768
+        assert kwargs["turn_token_limits"] == [expected] and kwargs["max_turn_tokens"] == expected
+        # A single wave at this length only fits two of the six draws.
+        assert kwargs["group_size"] == 2
+        return [[kwargs["seed"], kwargs["seed"] + 1]]
+
+    monkeypatch.setattr(trainer, "rollout_multiplexed_wave", generate)
+    groups = trainer._rollout_by_length(
+        None, None, tasks, prompts, None, args=args, eos_ids=frozenset(), dev=torch.device("cpu"), seed=45,
+    )
+    assert groups == [[45, 46, 47, 48, 49, 50]]
+
+
+def test_mixed_turn_caps_against_independent_slot_loop(monkeypatch):
+    from stages.stage4_rl.train_unified_rl import _record_turn_usage
+
+    rng = random.Random(20261226)
+    tok = SimpleNamespace(decode=lambda ids, **kw: "2")
+    tasks = [{**_task(str(i)), "direct_answer": True} for i in range(6)]
+    resources = SharedRLToolResources(knowledge_db_path=None)
+    try:
+        for _ in range(16):
+            caps = [rng.choice((2, 4, 17, 33)) for _ in tasks]
+            rows = [rng.choices(range(16), k=33) for _ in range(36)]
+            cache = _TokenTape(rows)
+            monkeypatch.setattr(rollout, "EngineDecodeCache", lambda *args, cache=cache, **kw: cache)
+            timing = {}
+            groups = rollout.rollout_multiplexed_wave(
+                cache.engine, tok, tasks, resources, group_size=6, max_turns=10, max_turn_tokens=33,
+                turn_token_limits=caps, max_episode_tokens=64, prompt_ids=[[8] * (64 - cap) for cap in caps],
+                temperature=0.0, top_p=1.0, eos_ids=frozenset({0}), dev=cache.device, timing=timing,
+            )
+            track = {}
+            lengths = []
+            cuts = 0
+            for i, group in enumerate(groups):
+                _record_turn_usage(group, track, {})
+                for j, episode in enumerate(group):
+                    expected = []
+                    for token in rows[6 * i + j][:caps[i]]:
+                        expected.append(token)
+                        if token == 0:
+                            break
+                    lengths.append(len(expected))
+                    cut = expected[-1] != 0
+                    cuts += len(expected) if cut else 0
+                    assert episode["input_ids"] == [8] * (64 - caps[i]) + expected
+                    assert episode["turn_token_limit"] == caps[i]
+                    assert episode["turn_token_limit_hit"] == cut
+                    assert not episode["context_limit_hit"]
+                    assert len(episode["behavior_logprobs"]) == len(episode["sampling_logprobs"]) == len(expected)
+            assert track["tokens"] == sum(lengths) and track["cut_tokens"] == cuts
+            assert timing["decode_steps"] == max(lengths)
+            assert timing["single_lane_steps"] == max(lengths) - sorted(lengths)[-2]
+    finally:
+        resources.close()
+
+
 def _single_turn_wave(monkeypatch, tok, rows):
     cache = _TokenTape(rows)
     monkeypatch.setattr(rollout, "EngineDecodeCache", lambda *args, **kwargs: cache)
@@ -707,9 +837,36 @@ def test_workspace_records_canonical_actions_and_dispatched_retests(monkeypatch)
     assert "private" not in json.dumps([first, second])
     assert first["swe_actions"] == ["invalid", "run_shell", "run_tests", "final"]
     assert first["workspace_edited"] and first["tested_after_edit"]
+    assert first["public_pass_after_edit"]
     assert second["swe_actions"] == ["run_tests", "invalid", "run_shell", "run_tests"]
     assert second["turn_tool_status"][-1] == "rejected"
     assert second["workspace_edited"] and not second["tested_after_edit"]
+    assert not second["public_pass_after_edit"]
+
+
+def test_submit_after_shell_edits_secondary_module_and_public_failure(monkeypatch):
+    task = _task("repair", "swe_workspace")
+    task["verifier_payload"] = {
+        "starter_files": {"solution.py": "import helper", "helper.py": "x = 1"},
+        "public_test_code": "assert helper.x == 2",
+    }
+
+    def execute(session, action):
+        if action.name == "run_shell":
+            (session.workspace_dir / "helper.py").write_text("x = 2")
+            return "ok", False
+        return "AssertionError", True
+
+    monkeypatch.setattr(EpisodeEnvSession, "_execute_chatml_tool", execute)
+    session = EpisodeEnvSession(task, SimpleNamespace())
+    try:
+        for name in ("bash", "run_tests", "submit"):
+            text = f'<tool_call>{{"name":"{name}","arguments":{{}}}}</tool_call>'
+            result = session.step_turn(text, [1], is_final_allowed_turn=name == "submit")
+        assert session.swe_edited and session.tested_after_edit and not session.public_pass_after_edit
+        assert result.done and result.submitted_answer and not session.ended_on_tool_call
+    finally:
+        session.close()
 
 
 def test_swe_telemetry_ignores_unreadable_modules_and_missing_workspace(monkeypatch):

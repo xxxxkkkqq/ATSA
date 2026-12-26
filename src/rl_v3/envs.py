@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import ast
 import builtins
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from dataclasses import dataclass, field
 import fnmatch
+from fractions import Fraction
 import hashlib
 import json
 import os
@@ -64,6 +66,9 @@ from src.rlvr_verifiers import (
     has_explicit_cot_leak,
 )
 
+DEFAULT_MAX_TRUNCATION_RETRIES = 2
+TRUNCATION_RETRY_LIMITS = (0, 1, 2)
+
 _OPEN_TOOL_CALL_RE = re.compile(r"<tool_call>", re.IGNORECASE)
 _TOOL_PAYLOAD_RE = re.compile(r"<tool_call>\s*(?=\{|<function=)", re.IGNORECASE)
 _QWEN_XML_FN_RE = re.compile(r"<function=([^\s>]+)>\s*", re.IGNORECASE)
@@ -76,6 +81,27 @@ _V4A_PATCH_BLOCK_RE = re.compile(
     r"(\*\*\*\s*Begin Patch\b.*?\*\*\*\s*End Patch)",
     re.DOTALL,
 )
+
+
+def _single_number(text: str, *, answer: bool = False) -> Fraction | None:
+    """Conservative telemetry only. Never evaluate an expression or take a last number."""
+    if len(text) > 256:
+        return None
+    value = text.strip().replace("−", "-")
+    if answer:
+        value = re.sub(r"^final answer:[ \t]*", "", value, flags=re.IGNORECASE)
+        boxed = re.fullmatch(r"\\(?:boxed|fbox)\{(.*)\}", value)
+        if boxed:
+            value = boxed[1].strip()
+        latex = re.fullmatch(r"([+-]?)\\[dt]?frac\{([+-]?[0-9]+)\}\{([0-9]+)\}", value)
+        if latex:
+            value = f"{latex[1]}{latex[2]}/{latex[3]}"
+    if not re.fullmatch(r"[+-]?(?:[0-9]+(?:/[0-9]+|\.[0-9]*)?|\.[0-9]+)", value):
+        return None
+    try:
+        return Fraction(value)
+    except (ValueError, ZeroDivisionError):
+        return None
 
 
 def truncate_tool_output(text: str, limit: int = 3600) -> str:
@@ -899,6 +925,88 @@ def build_track_prompt_ids(tok: Any, task: dict[str, Any]) -> list[int]:
 
 
 @dataclass
+class _UnifiedHunk:
+    old_start: int
+    new_start: int
+    before: list[str] = field(default_factory=list)
+    after: list[str] = field(default_factory=list)
+    old_no_newline: bool = False
+    new_no_newline: bool = False
+
+    @classmethod
+    def read(cls, header: str, lines: deque[str]) -> _UnifiedHunk:
+        match = re.match(r"@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@", header)
+        if not match:
+            raise ValueError("invalid unified diff header")
+        old_line, old_count, new_line, new_count = (int(n or 1) for n in match.groups())
+        # A zero-length range names the line immediately before the insertion point.
+        hunk = cls(old_line - int(old_count > 0), new_line - int(new_count > 0))
+        if min(hunk.old_start, hunk.new_start) < 0 or old_count + new_count == 0:
+            raise ValueError("invalid unified diff range")
+
+        # Consume by count so removed '-- ' and added '++ ' aren't file headers.
+        while len(hunk.before) < old_count or len(hunk.after) < new_count:
+            if not lines or not lines[0].startswith((" ", "+", "-")):
+                raise ValueError("incomplete unified diff hunk")
+            line = lines.popleft()
+            no_newline = bool(lines and lines[0] == r"\ No newline at end of file")
+            if no_newline:
+                lines.popleft()
+            if line[0] != "+":
+                if hunk.old_no_newline or len(hunk.before) == old_count:
+                    raise ValueError("unexpected old line in unified diff")
+                hunk.before.append(line[1:])
+                hunk.old_no_newline = no_newline
+            if line[0] != "-":
+                if hunk.new_no_newline or len(hunk.after) == new_count:
+                    raise ValueError("unexpected new line in unified diff")
+                hunk.after.append(line[1:])
+                hunk.new_no_newline = no_newline
+        return hunk
+
+
+def _apply_unified_hunks(source: str, hunks: list[_UnifiedHunk]) -> str | None:
+    # Read from the immutable original. Earlier edits shift only the output.
+    lines = source.splitlines()
+    result: list[str] = []
+    cursor = old_end = new_end = 0
+    offset = 0
+    no_newline = bool(source and not source.endswith("\n"))
+    for hunk in hunks:
+        gap = hunk.old_start - old_end
+        if gap < 0 or hunk.new_start - new_end != gap:
+            return None
+        old_end = hunk.old_start + len(hunk.before)
+        new_end = hunk.new_start + len(hunk.after)
+        # Carry a relocated match into later hunks, including insertions without context.
+        start = hunk.old_start + offset
+        size = len(hunk.before)
+        if start < cursor or start > len(lines) or lines[start : start + size] != hunk.before:
+            # Allow stale coordinates only when the complete old text is unambiguous.
+            if not size:
+                return None
+            matches = (i for i in range(cursor, len(lines) - size + 1) if lines[i : i + size] == hunk.before)
+            match = next(matches, None)
+            if match is None or next(matches, None) is not None:
+                return None
+            start = match
+            offset = start - hunk.old_start
+        result.extend(lines[cursor:start])
+        result.extend(hunk.after)
+        cursor = start + size
+        if hunk.old_no_newline and (cursor != len(lines) or not no_newline):
+            return None
+        if hunk.new_no_newline and (cursor != len(lines) or hunk is not hunks[-1]):
+            return None
+        if cursor == len(lines) and (hunk.old_no_newline or not size or not hunk.after):
+            no_newline = False
+        if hunk.new_no_newline:
+            no_newline = True
+    result.extend(lines[cursor:])
+    return "\n".join(result) + ("\n" if result and not no_newline else "")
+
+
+@dataclass
 class TurnStepOutcome:
     """Result of evaluating one assistant turn in ``EpisodeEnvSession``."""
 
@@ -907,6 +1015,11 @@ class TurnStepOutcome:
     observation_text: str = ""
     had_error: bool = False
     submitted_answer: str | None = None
+
+    @property
+    def rollout_observation(self) -> str:
+        """Use identical visible feedback in rollouts and teacher demonstrations."""
+        return truncate_tool_output((self.observation_text or "").strip(), 3600)
 
 
 @dataclass
@@ -917,6 +1030,7 @@ class EpisodeEnvSession:
     resources: SharedRLToolResources
     rollout_seed: int = 0
     sandbox_timeout: float = 3.0
+    max_truncation_retries: int = DEFAULT_MAX_TRUNCATION_RETRIES
     track: str = field(init=False)
     harness: HarnessSpec | None = field(init=False)
     workspace_dir: Path | None = field(default=None, init=False)
@@ -927,6 +1041,11 @@ class EpisodeEnvSession:
     swe_edited: bool = field(default=False, init=False)
     # A test was dispatched after an edit, even if it failed or a later edit followed.
     tested_after_edit: bool = field(default=False, init=False)
+    public_pass_after_edit: bool = field(default=False, init=False)
+    first_public_pass_after_edit: bool = field(default=False, init=False)
+    python_called: bool = field(default=False, init=False)
+    python_succeeded: bool = field(default=False, init=False)
+    _last_python_value: Fraction | None = field(default=None, init=False, repr=False)
     tool_input_read: bool = field(default=False, init=False)
     tool_stage_ready: bool = field(default=False, init=False)
     tool_report_ready: bool = field(default=False, init=False)
@@ -946,7 +1065,18 @@ class EpisodeEnvSession:
     _repeat_tool_streak: int = field(default=0, init=False, repr=False)
     _truncation_retries: int = field(default=0, init=False, repr=False)
 
+    @property
+    def python_answer_match(self) -> bool:
+        """Compare the full submission with the most recent successful Python observation."""
+        return (
+            self._last_python_value is not None and not self.ended_on_tool_call
+            and not self.truncated and not self.cot_leaked
+            and _single_number(self.final_answer_text, answer=True) == self._last_python_value
+        )
+
     def __post_init__(self) -> None:
+        if type(self.max_truncation_retries) is not int or self.max_truncation_retries not in TRUNCATION_RETRY_LIMITS:
+            raise ValueError("max_truncation_retries must be 0, 1 or 2")
         self.track = classify_rl_task_track(self.task)
         self.harness = resolve_task_harness(self.task)
         if self.track == "agentic_ood_harness" and self.harness is None:
@@ -958,7 +1088,11 @@ class EpisodeEnvSession:
                 submit_tool_name="submit_answer",
             )
         if self.track == "swe_workspace":
-            self._ensure_workspace()
+            try:
+                self._ensure_workspace()
+            except BaseException:
+                self.close()
+                raise
 
     def _ensure_workspace(self) -> Path:
         if self.workspace_dir is not None and self.workspace_dir.is_dir():
@@ -972,7 +1106,6 @@ class EpisodeEnvSession:
             modules = vp.get("starter_files")
             if modules is not None:
                 if not valid_modules(modules):
-                    self.close()
                     raise ValueError("Invalid workspace module names or contents")
                 for name, code in modules.items():
                     (self.workspace_dir / name).write_text(code, encoding="utf-8")
@@ -1166,7 +1299,8 @@ class EpisodeEnvSession:
         return f"Applied patch to {names}. Run `run_tests` to verify.", False
 
     def _apply_workspace_patch(self, patch_text: str, default_rel: str = "solution.py") -> tuple[str, bool]:
-        raw = (patch_text or "").strip()
+        # A single trailing space can be the last blank context line in a diff.
+        raw = (patch_text or "").lstrip().rstrip("\r\n")
         if not raw:
             return "PatchError: empty patch payload.", True
 
@@ -1196,6 +1330,7 @@ class EpisodeEnvSession:
         move_target: Path | None = None
         cur_rel: str = ""
         cur_hunks: list[list[str]] = []
+        unified_hunks: list[_UnifiedHunk] = []
         cur_add_lines: list[str] = []
 
         def _flush_current() -> str | None:
@@ -1224,9 +1359,16 @@ class EpisodeEnvSession:
             else:
                 return f"FileNotFoundError: `{cur_rel}` not found in `/workspace`."
             active_hunks = [h for h in cur_hunks if h]
-            if not active_hunks and move_target is None:
+            if not active_hunks and not unified_hunks and move_target is None:
                 return f"PatchError: no diff hunks found for `{cur_rel}`."
-            if active_hunks:
+            if unified_hunks:
+                if active_hunks:
+                    return "PatchError: unexpected content outside numbered diff hunks."
+                updated = _apply_unified_hunks(base_text, unified_hunks)
+                if updated is None:
+                    return f"PatchError: invalid range or ambiguous hunk context in {cur_rel!r}."
+                base_text = updated
+            elif active_hunks:
                 patched = self._apply_hunk_lines(base_text.splitlines(), active_hunks)
                 if patched is None:
                     return f"PatchError: hunk context mismatch in `{cur_target.name}`. Call `read_file` first."
@@ -1236,7 +1378,11 @@ class EpisodeEnvSession:
             staged_writes[move_target or cur_target] = base_text
             return None
 
-        for ln in raw.splitlines():
+        patch_lines = deque(raw.splitlines())
+        while patch_lines:
+            ln = patch_lines.popleft()
+            if unified_hunks and (not ln or ln.startswith(("diff --git ", "index "))):
+                continue
             if ln.startswith("*** Begin Patch") or ln.startswith("*** End Patch"):
                 continue
             if ln.startswith("*** Move to:"):
@@ -1263,6 +1409,7 @@ class EpisodeEnvSession:
                 move_target = None
                 cur_rel = rel_p
                 cur_hunks = []
+                unified_hunks = []
                 cur_add_lines = []
                 continue
             if ln.startswith("--- "):
@@ -1282,6 +1429,7 @@ class EpisodeEnvSession:
                 move_target = None
                 cur_rel = raw_p
                 cur_hunks = []
+                unified_hunks = []
                 cur_add_lines = []
                 continue
             if cur_op is None and (ln.startswith("@@") or ln.startswith(("-", "+"))):
@@ -1295,7 +1443,12 @@ class EpisodeEnvSession:
             if cur_op == "add":
                 cur_add_lines.append(ln[1:] if ln.startswith("+") else ln)
             elif cur_op == "update":
-                if ln.startswith("@@"):
+                if re.match(r"@@\s*-\d", ln):
+                    try:
+                        unified_hunks.append(_UnifiedHunk.read(ln, patch_lines))
+                    except ValueError as exc:
+                        return f"PatchError: {exc}.", True
+                elif ln.startswith("@@"):
                     cur_hunks.append([])
                 else:
                     if not cur_hunks:
@@ -1388,7 +1541,7 @@ class EpisodeEnvSession:
                 allow_truncation_retry
                 and not is_final_allowed_turn
                 and not self.had_repetition_collapse
-                and self._truncation_retries < 2
+                and self._truncation_retries < self.max_truncation_retries
             ):
                 self._truncation_retries += 1
                 self.ended_on_tool_call = True
@@ -1452,8 +1605,8 @@ class EpisodeEnvSession:
                 sub_ans = str(value).strip()
                 if sub_ans:
                     break
-            if not sub_ans and self.track == "swe_workspace" and self.workspace_edited:
-                sub_ans = "Submitted updated solution.py."
+            if not sub_ans and self.track == "swe_workspace" and (self.workspace_edited or self.swe_edited):
+                sub_ans = "Submitted updated workspace."
             if sub_ans:
                 self.final_answer_text = sub_ans
                 self.final_answer_token_ids = list(turn_token_ids)
@@ -1503,12 +1656,16 @@ class EpisodeEnvSession:
             return TurnStepOutcome(done=True, is_tool_call=True, had_error=True)
 
         self.tool_calls_count += 1
-        if parsed.name == "run_tests" and self.swe_edited:
-            self.tested_after_edit = True
         try:
             obs, had_err = self._execute_chatml_tool(parsed)
         except (OSError, ValueError, TypeError) as exc:
             obs, had_err = f"ToolExecutionError: {type(exc).__name__}: {exc}", True
+        if parsed.name == "run_tests" and self.swe_edited:
+            # Several files may need to change before the first public test.
+            if not self.tested_after_edit:
+                self.first_public_pass_after_edit = not had_err
+            self.tested_after_edit = True
+            self.public_pass_after_edit |= not had_err
         if self.track == "swe_workspace" and not self.swe_edited:
             # A shell or Python action can change a secondary module. Keep this
             # observation separate from workspace_edited, which affects scoring.
@@ -1554,7 +1711,13 @@ class EpisodeEnvSession:
             code = str(args.get("code") or args.get("script") or args.get("python") or args.get("value") or "").strip()
             if not code:
                 return "ToolCallError: `run_python` requires a non-empty `code` argument.", True
-            return self._run_python_in_workspace(code)
+            self.python_called = True
+            result, failed = self._run_python_in_workspace(code)
+            if not failed:
+                self.python_succeeded = True
+                # A later successful non-numeric output invalidates an earlier value.
+                self._last_python_value = _single_number(result)
+            return result, failed
 
         if parsed.name == "run_shell":
             command = str(args.get("command") or args.get("cmd") or args.get("value") or "").strip()
@@ -1659,7 +1822,7 @@ class EpisodeEnvSession:
                 or args.get("content")
                 or args.get("value")
                 or ""
-            ).strip()
+            )
             def_rel = str(
                 args.get("path")
                 or args.get("file_path")

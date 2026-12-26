@@ -222,13 +222,18 @@ class _ShuffleBucket:
         self.order = list(self.base_indices)
         rng.shuffle(self.order)
 
-    def pop_next(self) -> int:
+    def pop_next(self, eligible: set[int] | None = None) -> int:
         if not self.base_indices:
             raise IndexError("cannot draw from an empty _ShuffleBucket")
         if self.cursor >= len(self.order):
             self.epoch += 1
             self.cursor = 0
             self._reshuffle(self.epoch)
+        if eligible is not None:
+            # Swap within the remaining permutation. The displaced item will
+            # still be drawn exactly once this epoch, including across resume.
+            pos = next(i for i in range(self.cursor, len(self.order)) if self.order[i] in eligible)
+            self.order[self.cursor], self.order[pos] = self.order[pos], self.order[self.cursor]
         val = self.order[self.cursor]
         self.cursor += 1
         return val
@@ -257,6 +262,124 @@ class _ShuffleBucket:
             self.order = order
         if not 0 <= self.cursor <= len(self.order):
             raise ValueError("bucket checkpoint cursor out of range")
+
+
+class ReplayPractice:
+    """One pending turn per source, triggered by actual SFT batches only."""
+
+    _GIT_DRAW_INTERVAL = 24
+    _TRIGGERS = {
+        "sft_quantitative": ("exact_tool", "derived_quantitative"),
+        "sft_science": ("exact_tool", "derived_science"),
+        "sft_edit": ("git_first_fix", "upstream_git_fix"),
+    }
+
+    def __init__(self, sampler: StratifiedCompetenceRLSampler, pools: dict, state: dict | None) -> None:
+        self.covered = {
+            row[key] for rows in pools.values() for row in rows
+            for key in ("instance", "sample_id") if row.get(key)
+        }
+        self.demos: dict[str, tuple[str, dict]] = {}
+        self.candidates: dict[str, dict[tuple[str, str], set[int]]] = {}
+        self.git_singletons: dict[tuple[str, str], str] = {}
+        for pool, (kind, source) in self._TRIGGERS.items():
+            self.candidates[source] = {}
+            for row in pools.get(pool, ()):
+                if row.get("recovery_kind") == kind:
+                    if row["sample_id"] in self.demos or not row.get("template_id"):
+                        raise ValueError("duplicate or incomplete practice demonstration")
+                    self.demos[row["sample_id"]] = (source, row)
+        for track, buckets in sampler._buckets.items():
+            for label, bucket in buckets.items():
+                for index in bucket.base_indices:
+                    task = sampler.tasks[index]
+                    options = self.candidates.get(task.get("source_kind"))
+                    if options is None or task["split"] != "train":
+                        continue
+                    if len(bucket.base_indices) == 1 and task["source_kind"] == "upstream_git_fix":
+                        self.git_singletons[track, label] = task["task_id"]
+                    if task["task_id"] not in self.covered:
+                        options.setdefault((track, label), set()).add(index)
+
+        self.pending: dict[str, list[str]] = {}
+        self.recent_git: dict[str, int] = {}
+        if state is not None:
+            if not isinstance(state, dict) or not isinstance(state.get("pending"), list):
+                raise ValueError("invalid replay practice queue")
+            known = {(source, row["template_id"]) for source, row in self.demos.values()}
+            for entry in state["pending"]:
+                if not isinstance(entry, list) or len(entry) != 2:
+                    raise ValueError("invalid replay practice entry")
+                source, templates = entry
+                if (
+                    not isinstance(source, str) or source in self.pending
+                    or not isinstance(templates, list) or not templates
+                    or any(not isinstance(t, str) or (source, t) not in known for t in templates)
+                    or templates != sorted(set(templates))
+                ):
+                    raise ValueError("invalid replay practice source or templates")
+                self.pending[source] = templates.copy()
+            recent = state.get("recent_git", {})
+            if not isinstance(recent, dict) or any(
+                task_id not in self.git_singletons.values() or type(draw) is not int or not 0 < draw <= sampler._step_counter
+                for task_id, draw in recent.items()
+            ):
+                raise ValueError("invalid Git practice history")
+            self.recent_git = recent.copy()
+
+    def state_dict(self) -> dict[str, Any]:
+        # Serialize FIFO order explicitly, independent of JSON key ordering.
+        return {
+            "pending": [[source, templates.copy()] for source, templates in self.pending.items()],
+            "recent_git": self.recent_git.copy(),
+        }
+
+    def available(self, by_track: dict[str, list[str]], draw: int) -> dict[str, list[str]]:
+        """Avoid letting a singleton monopolize a band once it starts to score."""
+        self.recent_git = {
+            task_id: last for task_id, last in self.recent_git.items() if draw - last < self._GIT_DRAW_INTERVAL
+        }
+        if not self.recent_git:
+            return by_track
+        available = {}
+        for track, labels in by_track.items():
+            keep = [label for label in labels if self.git_singletons.get((track, label)) not in self.recent_git]
+            if keep:
+                available[track] = keep
+        # A band containing only recent singletons must still get its quota.
+        return available or by_track
+
+    def record_sft(self, records: list[dict[str, Any]]) -> None:
+        batch: dict[str, set[str]] = {}
+        for row in records:
+            demo = self.demos.get(row.get("sample_id"))
+            if demo is not None and row == demo[1]:
+                batch.setdefault(demo[0], set()).add(row["template_id"])
+        for source, templates in batch.items():
+            self.pending.setdefault(source, sorted(templates))
+
+    def take(
+        self, by_track: dict[str, list[str]], buckets: dict[str, dict[str, _ShuffleBucket]],
+    ) -> tuple[str, str, set[int], list[str]] | None:
+        if not self.pending:
+            return None
+        # Expire unavailable requests so they cannot block the other sources.
+        source = next(iter(self.pending))
+        templates = self.pending.pop(source)
+        choices = []
+        for (track, label), eligible in self.candidates[source].items():
+            if label not in by_track.get(track, ()):
+                continue
+            bucket = buckets[track][label]
+            # At end of epoch pop_next will start with a fresh permutation.
+            if bucket.cursor < len(bucket.order) and eligible.isdisjoint(bucket.order[bucket.cursor:]):
+                continue
+            draws = bucket.epoch * len(bucket.order) + bucket.cursor
+            choices.append((label.partition(":")[2] not in templates, draws, track, label))
+        if not choices:
+            return None
+        _, _, track, label = min(choices)
+        return track, label, self.candidates[source][track, label], templates
 
 
 class StratifiedCompetenceRLSampler:
@@ -316,6 +439,7 @@ class StratifiedCompetenceRLSampler:
         self.band_draws = [0] * len(SUCCESS_BAND_WEIGHTS)
         self.band_credit = [0.0] * len(SUCCESS_BAND_WEIGHTS)
         self.migration: dict[str, Any] | None = None
+        self.practice: ReplayPractice | None = None
 
         self.tasks: list[dict[str, Any]] = []
         bucket_lists: dict[tuple[str, int], list[int]] = {}
@@ -440,6 +564,12 @@ class StratifiedCompetenceRLSampler:
             DEFAULT_TRACK_WEIGHTS if track_weights is None else track_weights
         )
 
+    def enable_replay_practice(self, pools: dict, state: dict | None = None) -> ReplayPractice:
+        if not self.admitted:
+            raise ValueError("replay practice requires admitted training data")
+        self.practice = ReplayPractice(self, pools, state)
+        return self.practice
+
     def _track_weights(self, raw: dict[str, float]) -> tuple[dict[str, float], dict[str, float]]:
         for track, weight in raw.items():
             if track not in RL_V3_TRACKS:
@@ -500,20 +630,36 @@ class StratifiedCompetenceRLSampler:
         candidates = self._band_candidates(force_track)
         band = self._choose_band(candidates)
         by_track = candidates[band]
+        practice = self.practice if force_track is None else None
+        if practice is not None:
+            by_track = practice.available(by_track, self._step_counter)
         tracks = list(by_track)
         weights = [self.active_track_weights.get(t, 1.0) for t in tracks]
         chosen_track = self._rng.choices(tracks, weights=weights, k=1)[0]
         labels = by_track[chosen_track]
         priorities = [self._tier_competence_weight(chosen_track, label) for label in labels]
         chosen = self._rng.choices(labels, weights=priorities, k=1)[0]
+        # Spend at most every second band-zero slot. The saved band counter
+        # supplies the phase, and ordinary draws still use the same RNG stream.
+        eligible = None
+        templates = None
+        if practice is not None and band == 0 and self.band_draws[0] % 2 == 0:
+            selection = practice.take(by_track, self._buckets)
+            if selection is not None:
+                chosen_track, chosen, eligible, templates = selection
         chosen_tier = int(chosen.partition(":")[0])
         if chosen_track == "math_tir" and ":" not in chosen and self._rng.random() < self.parametric_math_prob:
             task = self._sample_parametric_math_task(chosen_tier)
         else:
-            raw_idx = self._buckets[chosen_track][chosen].pop_next()
+            raw_idx = self._buckets[chosen_track][chosen].pop_next(eligible)
             task = copy.copy(self.tasks[raw_idx])
             task["rl_track"] = chosen_track
             task["difficulty_tier"] = chosen_tier
+        task.pop("replay_practice", None)
+        if templates:
+            task["replay_practice"] = templates
+        if practice is not None and (chosen_track, chosen) in practice.git_singletons:
+            practice.recent_git[task["task_id"]] = self._step_counter
         task["curriculum_band"] = band
         task["curriculum_pass_rate"] = self.pass_rate_ema[f"{chosen_track}:tier{chosen}"]
 

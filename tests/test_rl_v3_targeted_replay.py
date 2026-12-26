@@ -3,6 +3,7 @@
 
 """CPU oracles for H2 replay filtering, isolation, loss positions and exact resume."""
 
+from collections import Counter
 import json
 import random
 from types import SimpleNamespace
@@ -275,8 +276,146 @@ def test_transfer_migration_preserves_draws_and_uses_training_only(tmp_path):
             assert live._pair() == ("sft_" + topic, "cpt_" + cpt)
     with pytest.raises(ValueError, match="streaks"):
         replay.TargetedReplay.restore(None, {**live.state_dict(), "all_wrong": {}}, 0)
+
+    # An append to existing pools keeps both data positions and weakness history.
+    recovery = tmp_path / "recovery"
+    recovery.mkdir()
+    live.cursors["sft_retry"] = 1
+    live.cursors["cpt_patch"] = 1
+    previous = live.state_dict()
+    appended = list(tokens)
+    for name in ("sft_retry", "cpt_patch"):
+        pools[name].append({**pools[name][0], "offset": len(appended)})
+        appended.extend([8, 7, 6, 0])
+    np.array(appended, dtype=np.uint32).tofile(recovery / "tokens.bin")
+    manifest = recovery / "manifest.json"
+    manifest.write_text(json.dumps(info))
+    extended = replay.TargetedReplay.restore(recovery, previous, 0, extend=True)
+    for key in ("draws", "cursors", "all_wrong"):
+        assert extended.state_dict()[key] == previous[key]
+    data, selected = extended._take("sft_retry")
+    assert data.tolist() == [1, 2, 3, 0, 8, 7, 6, 0, 1, 2, 3, 0]
+    assert selected[1]["offset"] == len(tokens)
+    assert replay.TargetedReplay.restore(None, extended.state_dict(), 0).state_dict() == extended.state_dict()
+    pools["cpt_patch"][-1]["offset"] -= 4
+    manifest.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="non-contiguous"):
+        replay.TargetedReplay.restore(recovery, previous, 0, extend=True)
+    pools["sft_retry"][0]["source"] = "rewritten"
+    manifest.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="original records"):
+        replay.TargetedReplay.restore(recovery, previous, 0, extend=True)
     del live
     tokens[2] = 4
     np.array(tokens, dtype=np.uint32).tofile(transfer / "tokens.bin")
     with pytest.raises(ValueError, match="original records"):
         replay.TargetedReplay.restore(transfer, state, 0, extend=True)
+
+
+def _append_release(path, pools, tokens, counts, rng):
+    path.mkdir()
+    for name, count in counts.items():
+        for _ in range(count):
+            index = len(pools[name])
+            size = rng.choice([5, 83, 1024, 2011, 4096])
+            row = {"source": name, "offset": len(tokens), "tokens": size}
+            if name.startswith("sft_"):
+                row["supervised_ranges"] = [[1, size]]
+            if index % 3:
+                row["authoring"] = "template"
+            if index % 3 == 2:
+                row["recovery_kind"] = "turn_limit"
+            pools[name].append(row)
+            tokens.extend([index + 1] * (size - 1) + [0])
+    np.asarray(tokens, dtype=np.uint32).tofile(path / "tokens.bin")
+    manifest = {"schema": replay.REPLAY_SCHEMA, "eos_id": 0, "pools": pools}
+    (path / "manifest.json").write_text(json.dumps(manifest))
+
+
+@pytest.fixture
+def transfer_release(tmp_path):
+    names = ["sft_math", "sft_edit", "sft_retry", "cpt_math", "cpt_patch"]
+    for topic in ("quantitative", "graph", "science"):
+        names.extend([f"sft_{topic}", f"cpt_{topic}"])
+    pools = {name: [] for name in names}
+    tokens = []
+    initial = tmp_path / "initial"
+    _append_release(initial, pools, tokens, dict.fromkeys(names, 4), random.Random(103))
+    return replay.TargetedReplay(initial, 0), pools, tokens
+
+
+def test_repeated_extensions_follow_old_draw_order_and_report_consumed_kinds(tmp_path, transfer_release):
+    stream, pools, tokens = transfer_release
+    rng = random.Random(20261226)
+    stream.draws = 173
+    stream.all_wrong.update(graph=10, quantitative=9, science=2)
+    queues = {}
+    for name in ("sft_retry", "cpt_patch"):
+        cursor = rng.randrange(1, len(pools[name]))
+        stream.cursors[name] = cursor
+        queues[name] = pools[name][cursor:] + pools[name][:cursor]
+
+    # Include additions larger than the existing pool, and untouched pools that
+    # must keep an earlier interleaving across another pool's extension.
+    sizes = [(11, 3), (0, 7), (1, 0)]
+    sizes.extend((rng.randint(1, 7), rng.randint(0, 7)) for _ in range(7))
+    for generation, (retries, patches) in enumerate(sizes):
+        path = tmp_path / f"extended-{generation}"
+        counts = {"sft_retry": retries, "cpt_patch": patches}
+        _append_release(path, pools, tokens, counts, rng)
+        previous = stream.state_dict()
+        stream = replay.TargetedReplay.restore(path, previous, 0, extend=True)
+        assert stream.pools == pools
+        for key in ("draws", "all_wrong", "cursors"):
+            assert stream.state_dict()[key] == previous[key]
+
+        for name, queue in queues.items():
+            # Insert from the end so every insertion point refers to the old
+            # list, even when several new items share the same old neighbor.
+            old_count = len(queue)
+            added = pools[name][old_count:]
+            for j in reversed(range(len(added))):
+                queue.insert(1 + j * old_count // len(added), added[j])
+
+            for _ in range(len(queue) + rng.randrange(8)):
+                if rng.random() < 0.1:
+                    saved = stream.state_dict()
+                    stream = replay.TargetedReplay.restore(None, saved, 0)
+                    assert stream.state_dict() == saved
+                chosen, ids = [], []
+                for item in queue:
+                    if len(ids) + item["tokens"] > 4096:
+                        break
+                    start = item["offset"]
+                    ids.extend(tokens[start:start + item["tokens"]])
+                    chosen.append(item)
+                queue[:] = queue[len(chosen):] + chosen
+                actual, records = stream._take(name)
+                assert records == chosen and actual.tolist() == ids
+                assert pools[name][stream.cursors[name]] == queue[0]
+                marks = Counter()
+                for row in chosen:
+                    if "recovery_kind" in row:
+                        marks["turn_limit"] += 1
+                    elif "authoring" in row:
+                        marks["template"] += 1
+                stats = stream.last_batch[name]
+                assert stats.get("kinds", {}) == marks
+                assert ("kinds" in stats) == bool(marks)
+
+
+def test_rejects_invalid_checkpoint_replay_orders(transfer_release):
+    stream, _, _ = transfer_release
+    saved = stream.state_dict()
+    assert "successors" not in saved
+    for links in (
+        [1, 0, 3, 2],  # Two separate cycles would hide half the examples.
+        [1, 2, 3, 1],  # Starts at zero but can never return there.
+        [1, 2, 3, 4], [1, 2, 3, -1], [True, 2, 3, 0], [1, 2, 0], None,
+    ):
+        with pytest.raises(ValueError, match="successor"):
+            stream.load_state_dict({**saved, "successors": {"sft_retry": links}})
+    for invalid in ([], {"missing_pool": [0]}):
+        with pytest.raises(ValueError, match="successor"):
+            stream.load_state_dict({**saved, "successors": invalid})
+    assert stream.state_dict() == saved

@@ -268,16 +268,22 @@ class ReplayPractice:
     """One pending turn per source, triggered by actual SFT batches only."""
 
     _GIT_DRAW_INTERVAL = 24
-    _CALCULATION_KINDS = ("exact_tool", "checked_calculation", "correct_calculation", "python_short", "python_retry")
+    _CALCULATION_KINDS = (
+        "exact_tool", "checked_calculation", "correct_calculation", "python_short", "python_retry", "program_repair",
+    )
     _MODULE_TEMPLATES = frozenset({
         "swe_workspace.shipping", "swe_workspace.quota", "swe_workspace.orders", "swe_workspace.ranking",
     })
-    _TRIGGERS = {
-        "sft_quantitative": (_CALCULATION_KINDS, "derived_quantitative"),
-        "sft_science": (_CALCULATION_KINDS, "derived_science"),
-        "sft_edit": (("git_first_fix",), "upstream_git_fix"),
-        "sft_retry": (("module_edit_retry", "module_partial_retry"), "generated_multifile"),
-    }
+    _TRANSFER_TEMPLATES = frozenset({
+        "swe_workspace.coverage", "swe_workspace.ledger", "swe_workspace.labels", "swe_workspace.fields",
+    })
+    _TRIGGERS = (
+        ("sft_quantitative", _CALCULATION_KINDS, "derived_quantitative"),
+        ("sft_science", _CALCULATION_KINDS, "derived_science"),
+        ("sft_edit", ("git_first_fix",), "upstream_git_fix"),
+        ("sft_edit", ("module_transfer_clean",), "generated_multifile"),
+        ("sft_retry", ("module_edit_retry", "module_partial_retry", "module_transfer_retry"), "generated_multifile"),
+    )
 
     @classmethod
     def _is_module_task(cls, task: dict) -> bool:
@@ -302,19 +308,22 @@ class ReplayPractice:
         self.candidates: dict[str, dict[tuple[str, str], set[int]]] = {}
         self.git_singletons: dict[tuple[str, str], str] = {}
         self.module_ids: set[str] = set()
-        for pool, (kinds, source) in self._TRIGGERS.items():
+        for pool, kinds, source in self._TRIGGERS:
             # Earlier releases had no practice or reporting channel for generated projects.
             if source == "generated_multifile" and not any(
                 row.get("recovery_kind") in kinds for row in pools.get(pool, ())
             ):
                 continue
-            self.candidates[source] = {}
+            self.candidates.setdefault(source, {})
             for row in pools.get(pool, ()):
                 if row.get("recovery_kind") in kinds:
                     if row["sample_id"] in self.demos or not row.get("template_id"):
                         raise ValueError("duplicate or incomplete practice demonstration")
-                    if source == "generated_multifile" and row["template_id"] not in self._MODULE_TEMPLATES:
-                        raise ValueError("invalid two-module practice template")
+                    if source == "generated_multifile":
+                        transfer = row["recovery_kind"].startswith("module_transfer_")
+                        allowed = self._TRANSFER_TEMPLATES if transfer else self._MODULE_TEMPLATES
+                        if row["template_id"] not in allowed:
+                            raise ValueError("invalid two-module practice template")
                     self.demos[row["sample_id"]] = (source, row)
         for track, buckets in sampler._buckets.items():
             for label, bucket in buckets.items():
@@ -384,12 +393,16 @@ class ReplayPractice:
 
     def record_sft(self, records: list[dict[str, Any]]) -> None:
         batch: dict[str, set[str]] = {}
+        repairs: dict[str, set[str]] = {}
         for row in records:
             demo = self.demos.get(row.get("sample_id"))
             if demo is not None and row == demo[1]:
                 batch.setdefault(demo[0], set()).add(row["template_id"])
+                if row["recovery_kind"] == "program_repair":
+                    repairs.setdefault(demo[0], set()).add(row["template_id"])
         for source, templates in batch.items():
-            self.pending.setdefault(source, sorted(templates))
+            # Prefer the paired targets within this batch, keeping older requests in place.
+            self.pending.setdefault(source, sorted(repairs.get(source, templates)))
 
     def take(
         self, by_track: dict[str, list[str]], buckets: dict[str, dict[str, _ShuffleBucket]],

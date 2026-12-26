@@ -113,13 +113,16 @@ def test_extension_verifies_training_content_even_with_updated_file_manifest(tmp
 ])
 def test_admission_excludes_failed_action_and_closing_token(kind, turns, failed, reason):
     tok = _Tokenizer()
-    ids, ranges = [], []
+    ids = tok.encode("<|im_start|>system\nsystem<|im_end|>\n<|im_start|>user\nquestion<|im_end|>\n")
+    ranges = []
     for i in range(turns):
         ids.extend(tok.encode("<|im_start|>assistant\n"))
         start = len(ids)
         ids.extend(tok.encode(f"action {i}<|im_end|>"))
         ranges.append([start, len(ids)])
-        ids.extend(tok.encode("\n<|im_start|>tool\nfeedback<|im_end|>\n"))
+        ids.extend(tok.encode("\n"))
+        if i + 1 < turns:
+            ids.extend(tok.encode("<|im_start|>tool\nfeedback<|im_end|>\n"))
     lo, hi = ranges[failed]
     kept = ranges[:failed] + ranges[failed + 1:]
     row = dict(recovery_kind=kind, direct_answer=False, turn_limit=1024, supervised_ranges=kept,

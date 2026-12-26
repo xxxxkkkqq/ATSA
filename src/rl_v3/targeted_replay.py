@@ -153,6 +153,35 @@ def _normalize_template_provenance(pools: dict) -> None:
                 row.pop("original_teacher", None)
 
 
+def _starts_pair(row: dict) -> bool:
+    return row.get("recovery_kind") == "program_repair" and row["target_index"] == 0
+
+
+def _check_program_pairs(pool: str, rows: list[dict]) -> None:
+    """Each two-target problem occupies adjacent records in manifest order."""
+    pairs = set()
+    index = 0
+    while index < len(rows):
+        first = rows[index]
+        if first.get("recovery_kind") != "program_repair":
+            index += 1
+            continue
+        pair = first.get("pair_id")
+        second = rows[index + 1] if index + 1 < len(rows) else {}
+        first_target = first.get("target_index")
+        second_target = second.get("target_index")
+        if (
+            pool not in ("sft_quantitative", "sft_science") or not isinstance(pair, str) or not pair or pair in pairs
+            or second.get("recovery_kind") != "program_repair" or second.get("pair_id") != pair
+            or second.get("template_id") != first.get("template_id")
+            or type(first_target) is not int or first_target != 0
+            or type(second_target) is not int or second_target != 1
+        ):
+            raise ValueError(f"invalid program repair target pair in {pool}")
+        pairs.add(pair)
+        index += 2
+
+
 class TargetedReplay:
     """Consume shuffled, pre-tokenized records only on waves that reach CE replay."""
 
@@ -196,6 +225,7 @@ class TargetedReplay:
         for pool, records in self.pools.items():
             if not records:
                 raise ValueError(f"missing targeted replay pool {pool}")
+            _check_program_pairs(pool, records)
             for record in records:
                 start, size = record["offset"], record["tokens"]
                 if not 2 <= size <= REPLAY_LIMIT or not 0 <= start <= len(self.tokens) - size:
@@ -221,21 +251,36 @@ class TargetedReplay:
             return self.successors[name][index]
         return (index + 1) % len(self.pools[name])
 
-    def _interleaved_successors(self, name: str, added: int) -> list[int]:
-        """Keep the next old example first and distribute additions over one old cycle."""
-        old_count = len(self.pools[name])
-        links = [0] * (old_count + added)
-        old = self.cursors[name]
-        inserted = 0
-        for position in range(old_count):
-            tail = old
-            # Addition j follows old position floor(j * old_count / added).
-            while inserted < added and inserted * old_count // added == position:
-                links[tail] = old_count + inserted
-                tail = old_count + inserted
-                inserted += 1
-            old = self._next_index(name, old)
-            links[tail] = old
+    def _interleaved_successors(self, name: str, additions: list[dict]) -> list[int]:
+        """Distribute whole pairs and singletons over one cycle starting at the old cursor."""
+        records = self.pools[name]
+        old_count = len(records)
+        links = [self._next_index(name, index) for index in range(old_count)]
+        links.extend([0] * len(additions))
+        # Keep existing pairs together too, even if we resume on their second question.
+        tails = []
+        index = self.cursors[name]
+        for _ in records:
+            if not _starts_pair(records[index]):
+                tails.append(index)
+            index = links[index]
+
+        groups = []
+        start = old_count
+        for index, row in enumerate(additions, old_count):
+            if _starts_pair(row):
+                links[index] = index + 1
+            else:
+                groups.append((start, index))
+                start = index + 1
+
+        for j, (first, last) in enumerate(groups):
+            position = j * len(tails) // len(groups)
+            tail = tails[position]
+            links[last] = links[tail]
+            links[tail] = first
+            # Multiple new groups can share one insertion point. Keep manifest order.
+            tails[position] = last
         return links
 
     def _extend(self, previous: TargetedReplay) -> None:
@@ -259,9 +304,9 @@ class TargetedReplay:
         if not appended or start != len(self.tokens):
             raise ValueError("missing or unindexed replay extension")
         for name, old in previous.pools.items():
-            added = len(self.pools[name]) - len(old)
-            if added:
-                self.successors[name] = previous._interleaved_successors(name, added)
+            additions = self.pools[name][len(old):]
+            if additions:
+                self.successors[name] = previous._interleaved_successors(name, additions)
             elif name in previous.successors:
                 self.successors[name] = previous.successors[name].copy()
         self.cursors.update(previous.cursors)
@@ -309,6 +354,9 @@ class TargetedReplay:
                 index = links[index]
             if len(seen) != size or index != 0:
                 raise ValueError(f"targeted replay successors must form one cycle in {name}")
+            for index, row in enumerate(self.pools[name]):
+                if _starts_pair(row) and links[index] != index + 1:
+                    raise ValueError(f"targeted replay successors split a program repair pair in {name}")
         self.successors = {name: links.copy() for name, links in successors.items()}
         self.all_wrong = streaks.copy()
         self.cursors = cursors.copy()

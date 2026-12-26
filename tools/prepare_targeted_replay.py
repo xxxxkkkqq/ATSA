@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 import csv
 from datetime import date, datetime
 from functools import partial
+import hashlib
 import json
 from pathlib import Path
 import random
@@ -33,7 +34,7 @@ from src.rl_v3.targeted_replay import (
 )
 from src.rlvr_verifiers import _exact_final_value, extract_all_boxed
 from src.sft_loss_mask import IM_END, IM_START, encode_assistant_only_episode
-from tools.build_verified_rl import _problem_keys, fingerprints
+from tools.build_verified_rl import _canonical, _digest, _problem_keys, fingerprints
 from tools.phase2b_sources import format_tool_call_block
 
 
@@ -557,6 +558,12 @@ _EXACT_REPAIR_COUNTS = {
     ("sft_edit", "git_first_fix"): 18, ("cpt_patch", "git_patch"): 18,
 }
 
+# Digest canonical JSON excluding only local path fields. R10 has no internal
+# checksums and V5 and V6 share the same evaluation file.
+_R10_MANIFEST_SHA256 = "59cc6675ff1a9eab58bddf84bd284fcfe8b4f277721d0121297d5ea3de0fee15"
+_R10_TOKENS_SHA256 = "9fc57fff39f16d1dce3483168bcdda566e1b835836c90bdb6f32aebe8fb4cfce"
+_V6_MANIFEST_SHA256 = "310eb9140bbd1d0868a79e62b3f5fa38fc2ce94fda4bc0d0b204c281753d889f"
+
 
 def _pool_counts(pools: dict) -> dict:
     return {k: {"examples": len(rows), "tokens": sum(r["tokens"] for r in rows),
@@ -781,39 +788,89 @@ def _require_project_extension(release: Path, previous: Path) -> None:
         raise ValueError("incorrect training statistics for project extension")
 
 
+def _tool_assistant_spans(tok, ids, turns: int) -> list[tuple[int, int]]:
+    """Consume the complete ChatML trajectory before trusting any action boundaries."""
+    roles = ("system", "user") + ("assistant", "tool") * (turns - 1) + ("assistant",)
+    headers = {role: tuple(tok.encode(f"{IM_START}{role}\n", add_special_tokens=False))
+               for role in dict.fromkeys(roles)}
+    end = tok.convert_tokens_to_ids(IM_END)
+    newline = tuple(tok.encode("\n", add_special_tokens=False))
+    spans = []
+    cursor = 0
+    for role in roles:
+        header = headers[role]
+        start = cursor + len(header)
+        if tuple(ids[cursor:start]) != header:
+            raise ValueError(f"expected ChatML {role} header at token {cursor}")
+        close = ids.index(end, start)
+        cursor = close + 1 + len(newline)
+        if close == start or header[0] in ids[start:close] or tuple(ids[close + 1:cursor]) != newline:
+            raise ValueError(f"invalid ChatML {role} turn at token {start}")
+        if role == "assistant":
+            spans.append((start, close + 1))
+    if cursor != len(ids):
+        raise ValueError("unexpected tokens after final assistant turn")
+    return spans
+
+
 def _check_tool_targets(tok, ids, row: dict) -> None:
-    """Reconstruct complete assistant turns and exclude the failed action including its close."""
+    """Reconstruct complete assistant turns and exclude every failed action including its close."""
     kind = row["recovery_kind"]
     if kind.endswith("_cpt"):
         if any(key in row for key in ("supervised_ranges", "failure_ranges", "failure_origin", "failure_tokens")):
             raise ValueError("unexpected turn labels on a CPT document")
         return
     turns, failed, origin = {
-        "checked_calculation": (2, None, None),
-        "correct_calculation": (3, 0, "wrong_model"),
-        "python_short": (2, None, None),
-        "python_retry": (3, 0, "python_exception"),
-        "module_edit_retry": (9, 1, "edit_no_match"),
-        "module_partial_retry": (8, 2, "partial_public_test"),
+        "checked_calculation": (2, (), None),
+        "correct_calculation": (3, (0,), "wrong_model"),
+        "python_short": (2, (), None),
+        "python_retry": (3, (0,), "python_exception"),
+        "module_edit_retry": (9, (1,), "edit_no_match"),
+        "module_partial_retry": (8, (2,), "partial_public_test"),
+        "program_repair": (3, (0,), "python_exception"),
+        "module_transfer_clean": (8, (0,), "initial_public_test"),
+        "module_transfer_retry": (9, (0, 3), "partial_public_test"),
     }[kind]
-    header = tuple(tok.encode(f"{IM_START}assistant\n", add_special_tokens=False))
-    end = tok.convert_tokens_to_ids(IM_END)
-    spans = []
-    for index, token in enumerate(ids):
-        if token == header[0] and tuple(ids[index:index + len(header)]) == header:
-            start = index + len(header)
-            spans.append((start, ids.index(end, start) + 1))
-    if (len(spans) != turns or row.get("direct_answer") is not False
-            or any(not 1 < hi - lo <= row["turn_limit"] for lo, hi in spans)):
+    spans = _tool_assistant_spans(tok, ids, turns)
+    limit = row.get("turn_limit")
+    if (row.get("direct_answer") is not False or type(limit) is not int
+            or any(hi - lo > limit for lo, hi in spans)):
         raise ValueError("incomplete or overlong tool recovery trajectory")
-    failures = []
-    if failed is not None:
-        lo, hi = spans.pop(failed)
-        failures.append((lo, hi - 1))
-    if (row.get("failure_origin") != origin or list(map(tuple, row.get("failure_ranges", ()))) != failures
-            or row.get("failure_tokens", []) != [hi - lo for lo, hi in failures]
-            or list(map(tuple, row.get("supervised_ranges", ()))) != spans):
+    failures = [(lo, hi - 1) for i, (lo, hi) in enumerate(spans) if i in failed]
+    targets = [span for i, span in enumerate(spans) if i not in failed]
+    # Manifest JSON treats writer tuples and saved lists alike, but distinguishes 1, 1.0 and true.
+    mask = (row.get("failure_ranges", ()), row.get("failure_tokens", ()), row.get("supervised_ranges"))
+    expected = (failures, [hi - lo for lo, hi in failures], targets)
+    if row.get("failure_origin") != origin or _canonical(mask) != _canonical(expected):
         raise ValueError(f"invalid action mask for {row['instance']}")
+
+
+def _require_program_repair_base(evaluation: Path, original: dict, base: TargetedReplay) -> None:
+    """Pin the published R10 records, masks, order and tokens, independently of local paths."""
+    from src.rl_v3.tasks import load_admitted_manifest
+
+    replay = original.copy()
+    parent_eval = replay.pop("eval_jsonl", None)
+    if (not isinstance(parent_eval, str) or replay.get("pools") != base.pools
+            or _digest(_canonical(replay)) != _R10_MANIFEST_SHA256
+            or hashlib.sha256(base.tokens).hexdigest() != _R10_TOKENS_SHA256):
+        raise ValueError("expected the complete R10 tool recovery replay release (1900 examples)")
+    # Validate both sets of training shards if R10 came from an equivalent copy.
+    for path in {evaluation, Path(parent_eval)}:
+        if path.name != "eval.jsonl":
+            raise ValueError("program repair requires the V6 eval.jsonl")
+        manifest = load_admitted_manifest(path.parent)
+        parent = manifest.get("extension", {}).pop("base", None)
+        if not isinstance(parent, str) or not parent or _digest(_canonical(manifest)) != _V6_MANIFEST_SHA256:
+            raise ValueError("expected the complete V6 project training release")
+
+
+def _fixed_fingerprints(release: Path) -> set:
+    held_out = set()
+    with (release / "eval.jsonl").open() as stream:
+        for task in map(json.loads, stream):
+            held_out.update(fingerprints(task))
+    return held_out
 
 
 def _write_tool_recovery(release: Path, base: TargetedReplay, tok, write) -> None:
@@ -821,10 +878,7 @@ def _write_tool_recovery(release: Path, base: TargetedReplay, tok, write) -> Non
 
     # The new numerical problems exist only in replay. Match them against the
     # deterministic generator and the fixed evaluation before publication.
-    held_out = set()
-    with (release / "eval.jsonl").open() as stream:
-        for task in map(json.loads, stream):
-            held_out.update(fingerprints(task))
+    held_out = _fixed_fingerprints(release)
     expected = {}
     for pool, kind, task, _, error in verified_rl_python_retry._examples():
         if held_out.intersection(fingerprints(task)):
@@ -842,28 +896,74 @@ def _write_tool_recovery(release: Path, base: TargetedReplay, tok, write) -> Non
     if counts != {"python_short": 48, "python_retry": 48, "python_short_cpt": 48,
                   "module_edit_retry": 16, "module_partial_retry": 16, "module_check_cpt": 16}:
         raise ValueError(f"unexpected tool recovery counts: {counts}")
+    writers = (verified_rl_python_retry.write_python_retry_demos, verified_rl_module_retry.write_module_retry_demos)
+    _write_tool_examples(release, base, tok, write, expected, writers)
+
+
+def _write_program_repair(release: Path, base: TargetedReplay, tok, write) -> None:
+    from src.rl_v3.tasks import TIER_FILES
+    from tools import verified_rl_module_transfer, verified_rl_program_repair
+
+    examples = [(pool, kind, task, error) for pool, kind, task, _, error in verified_rl_program_repair._examples()]
+    examples.extend((pool, kind, task, None) for pool, kind, task in verified_rl_module_transfer._examples())
+    counts = Counter((pool, kind) for pool, kind, _, _ in examples)
+    if counts != {("sft_quantitative", "program_repair"): 36, ("sft_science", "program_repair"): 36,
+                  ("sft_edit", "module_transfer_clean"): 16, ("sft_retry", "module_transfer_retry"): 8,
+                  ("cpt_patch", "module_transfer_cpt"): 12}:
+        raise ValueError(f"unexpected program repair counts: {counts}")
+
+    blocked = _fixed_fingerprints(release)
+    for filename in TIER_FILES.values():
+        with (release / "train" / filename).open() as stream:
+            for task in map(json.loads, stream):
+                blocked.update(_problem_keys(task["prompt"]))
+    expected = {}
+    for pool, kind, task, error in examples:
+        keys = fingerprints(task)
+        if task.get("split") != "train" or blocked.intersection(keys):
+            raise ValueError(f"duplicate or held-out program repair task: {task['task_id']}")
+        # Instances in the same family deliberately share a template and question shape.
+        blocked.update(key for key in keys if key[0] not in ("template_id", "template_shape"))
+        expected[task["task_id"]] = (pool, kind, task, error)
+
+    writers = (
+        verified_rl_program_repair.write_program_repair_demos,
+        verified_rl_module_transfer.write_module_transfer_demos,
+    )
+    _write_tool_examples(release, base, tok, write, expected, writers)
+
+
+def _write_tool_examples(release, base, tok, write, expected, writers) -> None:
+    from src.rl_v3.rollout import task_turn_tokens
+
+    order = iter(expected.values())
 
     def checked_write(pool, source, sample_id, ids, **row):
-        instance = row["instance"]
-        if instance not in expected:
+        instance = row.get("instance")
+        example = next(order, None)
+        if example is None:
             raise ValueError(f"invalid or repeated tool recovery instance: {instance}")
-        target, kind, task, error = expected.pop(instance)
+        target, kind, task, error = example
         if (not _checked_template(row) or pool != target or row.get("recovery_kind") != kind
+                or instance != task["task_id"]
                 or sample_id != f"{kind}:{instance}" or source != task["source_dataset"]
                 or row.get("source_kind") != task.get("source_kind", "generated_multifile")
                 or row.get("source_date") != task.get("source_date", "2026-12-25")
                 or row.get("track") != task["rl_track"] or row.get("template_id") != task["template_id"]
-                or row.get("difficulty_tier") != task["difficulty_tier"] or row.get("error_type") != error
-                or row.get("generation") != task.get("generation")
+                or type(row.get("difficulty_tier")) is not int or row["difficulty_tier"] != task["difficulty_tier"]
+                or row.get("error_type") != error or row.get("pair_id") != task.get("pair_id")
+                or _canonical(row.get("generation")) != _canonical(task.get("generation"))
+                or _canonical(row.get("target_index")) != _canonical(task.get("target_index"))
+                or row.get("turn_limit") != (task_turn_tokens(task, REPLAY_LIMIT) if pool.startswith("sft_") else None)
                 or row.get("original_source") != (source if "generation" in task else None)):
             raise ValueError(f"invalid tool recovery provenance: {instance}")
         _check_tool_targets(tok, ids, row)
         write(pool, source, sample_id, ids, **row)
 
-    verified_rl_python_retry.write_python_retry_demos(release, base, tok, checked_write)
-    verified_rl_module_retry.write_module_retry_demos(release, base, tok, checked_write)
-    if expected:
-        raise ValueError(f"missing {len(expected)} tool recovery examples")
+    for writer in writers:
+        writer(release, base, tok, checked_write)
+    if next(order, None) is not None:
+        raise ValueError("missing tool recovery examples")
 
 
 def _extended_pools(args, tok, rng, stream):
@@ -871,14 +971,17 @@ def _extended_pools(args, tok, rng, stream):
     original = json.loads((args.extend_dir / "manifest.json").read_bytes())
     release = args.eval_jsonl.parent
     evaluation = args.eval_jsonl.read_bytes()
-    if Path(original["eval_jsonl"]).read_bytes() != evaluation:
+    program_repair = getattr(args, "program_repair", False)
+    if program_repair:
+        _require_program_repair_base(args.eval_jsonl, original, base)
+    elif Path(original["eval_jsonl"]).read_bytes() != evaluation:
         raise ValueError("extend a replay release with the same fixed evaluation")
     # Use the loader's normalized metadata for both stage detection and the published prefix.
     kinds = {row["recovery_kind"] for rows in base.pools.values() for row in rows if "recovery_kind" in row}
     exact_and_repair = getattr(args, "exact_tools_and_repairs", False)
     calculations = getattr(args, "checked_calculations", False)
     recovery = getattr(args, "tool_recovery", False)
-    if not (calculations or recovery) and kinds.intersection(kind for _, kind in _EXACT_REPAIR_COUNTS):
+    if not (calculations or recovery or program_repair) and kinds.intersection(kind for _, kind in _EXACT_REPAIR_COUNTS):
         raise ValueError("replay release already contains exact tool or repair demonstrations")
     if exact_and_repair or calculations or recovery:
         if (release / "eval.jsonl").read_bytes() != evaluation:
@@ -886,13 +989,15 @@ def _extended_pools(args, tok, rng, stream):
         _require_harness_base(release, base, original, tok, with_exact=calculations, with_calculations=recovery)
         if recovery:
             _require_project_extension(release, Path(original["eval_jsonl"]).parent)
-    elif kinds & {"ood_clean", "ood_repair", "ood_cpt"}:
+    elif not program_repair and kinds & {"ood_clean", "ood_repair", "ood_cpt"}:
         raise ValueError("replay release already contains harness demonstrations")
     stream.write(base.tokens.tobytes())
     previous_ids = {r["sample_id"] for rows in base.pools.values() for r in rows}
     additions = defaultdict(list)
     write = partial(_write_record, stream, additions)
-    if recovery:
+    if program_repair:
+        _write_program_repair(release, base, tok, write)
+    elif recovery:
         _write_tool_recovery(release, base, tok, write)
     elif calculations:
         from tools.verified_rl_checked_calc import write_checked_calculations
@@ -932,7 +1037,9 @@ def _extended_pools(args, tok, rng, stream):
             if row["sample_id"] in previous_ids:
                 raise ValueError(f"duplicate replay extension example in {name}")
             previous_ids.add(row["sample_id"])
-        rng.shuffle(rows)
+        # The paired generator already rotates families and emits each pair in target order.
+        if rows[0].get("recovery_kind") != "program_repair":
+            rng.shuffle(rows)
         base.pools.setdefault(name, []).extend(rows)
     return base.pools
 
@@ -972,6 +1079,8 @@ def main() -> None:
                        help="Extend the exact tool and repair replay with checked calculations and corrected models.")
     stage.add_argument("--tool-recovery", action="store_true",
                        help="Extend the checked calculations with short Python and two-module recovery examples.")
+    stage.add_argument("--program-repair", action="store_true",
+                       help="Extend R10 using V6 with paired Python repairs and replay-only two-module projects.")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int)
     args = parser.parse_args()
@@ -981,11 +1090,15 @@ def main() -> None:
         parser.error("--checked-calculations requires --extend-dir")
     if args.tool_recovery and not args.extend_dir:
         parser.error("--tool-recovery requires --extend-dir")
+    if args.program_repair and not args.extend_dir:
+        parser.error("--program-repair requires --extend-dir")
     if args.seed is None:
-        december_26 = args.exact_tools_and_repairs or args.checked_calculations or args.tool_recovery
+        december_26 = args.exact_tools_and_repairs or args.checked_calculations or args.tool_recovery or args.program_repair
         args.seed = 20261226 if december_26 else 20261225
     if args.tool_recovery and args.seed != 20261226:
         parser.error("--tool-recovery requires --seed 20261226")
+    if args.program_repair and args.seed != 20261226:
+        parser.error("--program-repair requires --seed 20261226")
     if args.out_dir.exists() or args.out_dir.is_symlink():
         parser.error("use a new output directory")
     with tempfile.TemporaryDirectory(dir=args.out_dir.parent, prefix=args.out_dir.name + ".tmp-") as tmp:

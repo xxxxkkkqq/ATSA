@@ -11,7 +11,7 @@ from pathlib import Path
 import random
 import sqlite3
 import subprocess
-from typing import Any
+from typing import TYPE_CHECKING, Any, Iterator
 
 import numpy as np
 from safetensors.torch import load_file
@@ -21,6 +21,9 @@ from src.core.blocks import PackedBatch, build_packed_metadata
 from src.core.ce_loss import build_sweep2_schedule
 from src.omni_data import _extract_episode_targets
 from src.sft_loss_mask import encode_assistant_only_episode
+
+if TYPE_CHECKING:
+    from src.rl_v3.general_replay import GeneralReplayFilter
 
 DEFAULT_EOS_ID = 248044
 
@@ -52,10 +55,25 @@ def _pack_pt_docs_to_gpu(
     return inp_gpu, packed_b, schedule_b, tgt_gpu
 
 
+def _check_replay_filter(state: dict[str, Any], replay_filter: GeneralReplayFilter | None) -> None:
+    # A legacy cursor can opt in at its original physical position.
+    if "general_replay_filter_sha256" in state and (
+        replay_filter is None or state["general_replay_filter_sha256"] != replay_filter.content_sha256
+    ):
+        raise ValueError("general replay filter changed or was disabled across resume")
+
+
 class ShardTokenStream:
     """Memory-mapped uint32 shard stream with zero host-RAM bloat."""
 
-    def __init__(self, shards_dir: Path, split: str = "train", seq_len: int = 8192) -> None:
+    def __init__(
+        self, shards_dir: Path, split: str = "train", seq_len: int = 8192,
+        *, replay_filter: GeneralReplayFilter | None = None,
+    ) -> None:
+        if replay_filter is not None and split != "train":
+            raise ValueError("general replay filter applies only to training shards")
+        self.replay_filter = replay_filter
+        self.tokens_skipped = 0
         manifest = json.loads((shards_dir / "manifest.json").read_text(encoding="utf-8"))
         self.seq_len = int(seq_len)
         if split == "val":
@@ -73,15 +91,24 @@ class ShardTokenStream:
         self._mmap = np.memmap(self.paths[0], dtype=np.uint32, mode="r")
 
     def state_dict(self) -> dict[str, Any]:
-        return {
+        state = {
             "paths": self._shard_fingerprints,
             "seq_len": self.seq_len,
             "shard_i": int(self._shard_i),
             "offset": int(self._offset),
             "shared_boundary": True,
         }
+        if self.replay_filter is not None:
+            state["general_replay_filter_sha256"] = self.replay_filter.content_sha256
+        return state
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        _check_replay_filter(state, self.replay_filter)
+        if "general_replay_filter_sha256" in state and (
+            state.get("shared_boundary") is not True
+            or any(type(state.get(key)) is not int for key in ("shard_i", "offset", "seq_len"))
+        ):
+            raise ValueError("invalid filtered CPT replay cursor")
         expected_paths = self._shard_fingerprints
         if state.get("paths") != expected_paths or int(state.get("seq_len", -1)) != self.seq_len:
             raise ValueError("legacy CPT shard inventory or sequence length changed across resume")
@@ -94,19 +121,40 @@ class ShardTokenStream:
         self._offset = offset if state.get("shared_boundary") else max(0, offset - 1)
         self._mmap = np.memmap(self.paths[shard_i], dtype=np.uint32, mode="r")
 
+    def _retained_spans(self) -> Iterator[tuple[int, int, int]]:
+        for idx, length in enumerate(self._shard_lens):
+            offset = 0
+            while offset < length:
+                skip, take = self._span(idx, offset)
+                if take:
+                    yield idx, offset, take
+                offset += skip + take
+
     def fast_forward(self, skip_chunks: int) -> None:
-        """O(1) arithmetic fast-forward across memory-mapped shards (zero array allocations)."""
+        """Seek from the beginning in retained tokens, without reading the token arrays."""
         if skip_chunks <= 0:
             return
-        tok_skip = (int(skip_chunks) * self.seq_len) % self._total_tokens
-        rem = tok_skip
-        for idx, slen in enumerate(self._shard_lens):
-            if rem < slen:
+        total = self._total_tokens
+        if self.replay_filter is not None:
+            total = sum(size for _, _, size in self._retained_spans())
+        if not total:
+            raise ValueError("no CPT replay tokens left after filtering")
+        rem = (int(skip_chunks) * self.seq_len) % total
+        for idx, start, size in self._retained_spans():
+            if rem < size:
                 self._shard_i = idx
-                self._offset = rem
+                self._offset = start + rem
                 self._mmap = np.memmap(self.paths[idx], dtype=np.uint32, mode="r")
                 return
-            rem -= slen
+            rem -= size
+
+    def _span(self, shard_i: int, offset: int) -> tuple[int, int]:
+        if self.replay_filter is None:
+            return 0, self._shard_lens[shard_i] - offset
+        skip, take = self.replay_filter.cpt_span(shard_i, offset)
+        if min(skip, take) != 0 or not 0 < skip + take <= self._shard_lens[shard_i] - offset:
+            raise ValueError("invalid CPT replay filter span")
+        return skip, take
 
     def next_chunk(self, seq_len: int | None = None) -> np.ndarray:
         need = int(seq_len or self.seq_len) + 1
@@ -114,17 +162,25 @@ class ShardTokenStream:
             raise ValueError("seq_len must be positive")
         out = np.empty(need, dtype=np.int64)
         filled = 0
+        skipped = 0
         while filled < need:
-            avail = len(self._mmap) - self._offset
-            take = min(need - filled, avail)
-            if take > 0:
-                out[filled : filled + take] = self._mmap[self._offset : self._offset + take]
-                self._offset += take
-                filled += take
-            if filled < need:
+            if self._offset == len(self._mmap):
                 self._shard_i = (self._shard_i + 1) % len(self.paths)
                 self._offset = 0
                 self._mmap = np.memmap(self.paths[self._shard_i], dtype=np.uint32, mode="r")
+            skip, avail = self._span(self._shard_i, self._offset)
+            if skip:
+                self._offset += skip
+                self.tokens_skipped += skip
+                skipped += skip
+                if skipped >= self._total_tokens:
+                    raise ValueError("no CPT replay tokens left after filtering")
+                continue
+            skipped = 0
+            take = min(need - filled, avail)
+            out[filled : filled + take] = self._mmap[self._offset : self._offset + take]
+            self._offset += take
+            filled += take
         # The last target is the next window's first input, even at a shard boundary.
         self._offset -= 1
         return out
@@ -732,10 +788,15 @@ class SFTv3ReplayStream:
         seed: int = 20261215,
         *,
         enable_targeted_mix: bool = True,
+        replay_filter: GeneralReplayFilter | None = None,
     ) -> None:
         from transformers import AutoTokenizer
 
         self.sft_dir = Path(sft_dir)
+        self.replay_filter = replay_filter
+        self.rows_skipped = 0
+        self.failed_turns_masked = 0
+        self.short_dialogue_rows_skipped = 0
         self.rng = random.Random(seed + 9001)
         self.seed = int(seed)
         self.enable_targeted_mix = bool(enable_targeted_mix)
@@ -768,7 +829,7 @@ class SFTv3ReplayStream:
             }
             for name, (_fh, _size, fingerprint) in self._handles.items()
         }
-        return {
+        state = {
             "inventory": inventory,
             "seed": self.seed,
             "rng_state": self.rng.getstate(),
@@ -777,8 +838,19 @@ class SFTv3ReplayStream:
             "control_cursor": self._control_cursor,
             "enable_targeted_mix": self.enable_targeted_mix,
         }
+        if self.replay_filter is not None:
+            state["general_replay_filter_sha256"] = self.replay_filter.content_sha256
+        return state
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        _check_replay_filter(state, self.replay_filter)
+        if "general_replay_filter_sha256" in state and (
+            type(state.get("seed")) is not int or "aux_rng_state" not in state
+            or type(state.get("control_cursor")) is not int or not isinstance(state.get("control_order"), list)
+            or any(type(seed) is not int or seed < 0 for seed in state["control_order"])
+            or type(state.get("enable_targeted_mix")) is not bool
+        ):
+            raise ValueError("invalid filtered SFT replay control state")
         inventory = {
             name: {
                 "path": str((self.sft_dir / name).resolve()),
@@ -794,17 +866,23 @@ class SFTv3ReplayStream:
             raise ValueError("SFT v3 replay checkpoint is missing its RNG state")
         if state.get("enable_targeted_mix", self.enable_targeted_mix) != self.enable_targeted_mix:
             raise ValueError("SFT v3 replay mixture changed across resume")
-        self.rng.setstate(state["rng_state"])
         if "aux_rng_state" in state:
             order = list(state["control_order"])
             cursor = int(state["control_cursor"])
             if len(order) != 1024 or len(set(order)) != 1024 or not 0 <= cursor <= len(order):
                 raise ValueError("invalid SFT v3 control replay state")
+            if self.replay_filter is not None and (
+                any(type(seed) is not int or seed < 0 for seed in order)
+                or min(order) % len(order) or max(order) - min(order) != len(order) - 1
+            ):
+                raise ValueError("invalid SFT v3 control replay block")
+            self.rng.setstate(state["rng_state"])
             self._aux_rng.setstate(state["aux_rng_state"])
             self._control_cursor = cursor
             self._control_order = order
             return
         # Older checkpoints saved only the ordinary JSONL sampler.
+        self.rng.setstate(state["rng_state"])
         derived_seed = int(self.rng.getstate()[1][0]) ^ (self.seed + 7919)
         self._aux_rng = random.Random(derived_seed)
         self._control_cursor = 0
@@ -813,13 +891,16 @@ class SFTv3ReplayStream:
 
     def _get_short_dialogues(self) -> Any:
         if not self._short_dialogues_loaded:
-            self._short_dialogues_loaded = True
             try:
                 from src.rl_v3.short_dialogues import ShortDialogues
 
-                self._short_dialogues = ShortDialogues(self.sft_dir, self.tok)
+                self._short_dialogues = ShortDialogues(self.sft_dir, self.tok, replay_filter=self.replay_filter)
+                self.short_dialogue_rows_skipped = self._short_dialogues.rows_skipped
             except Exception:
+                if self.replay_filter is not None:
+                    raise
                 self._short_dialogues = None
+            self._short_dialogues_loaded = True
         return self._short_dialogues
 
     def _sample_control_episode(self, max_len: int) -> tuple[list[int], list[bool]] | None:
@@ -928,18 +1009,31 @@ class SFTv3ReplayStream:
             if not raw:
                 fh.seek(0)
                 raw = fh.readline()
+            # Use the actual row start, including the EOF wrap to byte zero.
+            masked_turns = ()
+            if self.replay_filter is not None:
+                offset = fh.tell() - len(raw)
+                if self.replay_filter.exclude_sft(bname, offset):
+                    self.rows_skipped += 1
+                    continue
+                masked_turns = self.replay_filter.masked_turns(bname, offset)
             if not raw or len(raw) > max_len * 28:
                 continue
             try:
                 rec = json.loads(raw.decode("utf-8", errors="replace"))
                 msgs = rec.get("messages") or []
+                for index in masked_turns:
+                    msgs[index]["loss"] = False
                 ep = encode_assistant_only_episode(
                     self.tok, msgs, tools=rec.get("tools"), forbid_explicit_cot=True
                 )
             except Exception:
+                if self.replay_filter is not None:
+                    raise
                 continue
             ln = len(ep.input_ids)
             if 2 <= ln <= max_len and any(ep.target_mask):
+                self.failed_turns_masked += len(masked_turns)
                 return ep.input_ids, ep.target_mask
         return None
 

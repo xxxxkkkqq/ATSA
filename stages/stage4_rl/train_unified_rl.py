@@ -59,6 +59,7 @@ from src.agentic_rl import DEFAULT_KNOWLEDGE_DB
 from src.core.blocks import VOCAB, build_packed_metadata
 from src.core.ce_loss import build_sweep2_schedule, sharded_tied_ce_loss
 from src.cpt_streams import (
+    DEFAULT_EOS_ID,
     SFTv3ReplayStream,
     ShardTokenStream,
     build_eos_isolated_pt_batch,
@@ -74,6 +75,7 @@ from src.rl_v3.envs import (
     has_unverified_code_signature,
     validate_rl_tokenizer,
 )
+from src.rl_v3.general_replay import GeneralReplayFilter, file_sha256
 from src.rl_v3.objectives import (
     DEFAULT_MIS_THRESHOLD,
     DEFAULT_SAPO_TAU_NEG,
@@ -108,7 +110,7 @@ from src.rl_v3.rollout import (
     rollout_multiplexed_wave,
     task_turn_tokens,
 )
-from src.rl_v3.targeted_replay import TargetedReplay
+from src.rl_v3.targeted_replay import REPLAY_LIMIT, TargetedReplay
 from src.rl_v3.tasks import (
     DEFAULT_AGENTIC_TASKS_PATH,
     DEFAULT_TRACK_WEIGHTS,
@@ -1414,6 +1416,7 @@ def _save_rl_checkpoint(
     with tempfile.TemporaryDirectory(prefix=f".{ckpt_dir.name}-", dir=out_dir) as temporary:
         staging = Path(temporary)
         manifest_meta = {"sampler": type(sampler).__name__, "rollout_round": train_state["rollout_round"]}
+        manifest_meta.update(_replay_filter_metadata(train_state))
         if (round_state or {}).get("verified_replay_config", {}).get("stratified_online_replay"):
             manifest_meta["stratified_online_replay"] = True
         n_tensors = _export_414_safetensors(
@@ -1532,6 +1535,95 @@ def _resolve_stratified_online_replay(args: argparse.Namespace, round_state: dic
     return saved or requested is True
 
 
+def _replay_filter_metadata(state: dict[str, Any]) -> dict[str, Any]:
+    """Derive the manifest fields from the same stream states that will be restored."""
+    metadata = {}
+    saved = state.get("round_state") or {}
+    if not isinstance(saved, dict):
+        raise ValueError("invalid replay round state")
+    general = saved.get("general_replay_filter")
+    if "general_replay_filter" in saved:
+        if (
+            not isinstance(general, dict) or general.keys() != {"directory", "content_sha256"}
+            or not isinstance(general["directory"], str) or not Path(general["directory"]).is_absolute()
+            or not isinstance(general["content_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", general["content_sha256"])
+        ):
+            raise ValueError("invalid general replay filter checkpoint")
+        metadata["general_replay_filter"] = general
+    for name in ("sft_replay", "cpt_replay"):
+        stream = state.get(name) or {}
+        if not isinstance(stream, dict):
+            raise ValueError(f"invalid {name} checkpoint")
+        if general is not None or "general_replay_filter_sha256" in stream:
+            if general is None or stream.get("general_replay_filter_sha256") != general["content_sha256"]:
+                raise ValueError(f"{name} disagrees with saved general replay filter")
+    targeted = saved.get("targeted_replay") or {}
+    if not isinstance(targeted, dict):
+        raise ValueError("invalid targeted replay checkpoint")
+    if "max_failure_tokens" in targeted or "content_sha256" in targeted:
+        limit = targeted.get("max_failure_tokens")
+        digest = targeted.get("content_sha256")
+        if (
+            type(limit) is not int or not 1 <= limit <= REPLAY_LIMIT
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise ValueError("invalid targeted replay failure limit or checksum in checkpoint")
+        metadata.update(targeted_max_failure_tokens=limit, targeted_content_sha256=digest)
+    return metadata
+
+
+def _check_replay_filter_resume(
+    args: argparse.Namespace, state: dict[str, Any], metadata: dict[str, Any],
+) -> None:
+    expected = _replay_filter_metadata(state)
+    fields = ("general_replay_filter", "targeted_max_failure_tokens", "targeted_content_sha256")
+    actual = {key: metadata[key] for key in fields if key in metadata}
+    if actual != expected or type(actual.get("targeted_max_failure_tokens", 0)) is not int:
+        raise ValueError("RL checkpoint manifest disagrees with replay filter configuration")
+    directory = getattr(args, "general_replay_filter", None)
+    if directory is not None and "general_replay_filter" in expected:
+        if str(directory.resolve()) != expected["general_replay_filter"]["directory"]:
+            raise ValueError("general replay filter directory changed across resume")
+    limit = getattr(args, "targeted_max_failure_tokens", None)
+    if limit is not None and limit != expected.get("targeted_max_failure_tokens", limit):
+        raise ValueError("targeted replay failure limit changed across resume")
+
+
+def _load_general_replay_filter(
+    args: argparse.Namespace, round_state: dict[str, Any], targeted_replay: TargetedReplay | None = None,
+) -> tuple[GeneralReplayFilter | None, dict[str, str] | None]:
+    saved = round_state.get("general_replay_filter")
+    directory = getattr(args, "general_replay_filter", None)
+    if directory is None and saved is not None:
+        directory = Path(saved["directory"])
+    if directory is None:
+        return None, None
+    if args.sft_replay_weight <= 0 or args.cpt_replay_weight <= 0 or args.eos_id != DEFAULT_EOS_ID:
+        raise ValueError("general replay filter requires positive SFT and CPT replay weights and EOS 248044")
+    directory = directory.resolve()
+    if not (directory / "manifest.json").is_file():
+        raise ValueError(f"general replay filter manifest missing under {directory}")
+    replay_filter = GeneralReplayFilter.load(
+        directory, sft_dir=args.sft_v3_dir, cpt_dir=args.cpt_dir, tokenizer_dir=args.tokenizer_dir,
+    )
+    manifest = json.loads((directory / "manifest.json").read_bytes())
+    references = manifest["references"]
+    if (targeted_replay is not None
+            and targeted_replay.content_sha256 != references["sources"]["r12"]["content_sha256"]):
+        raise ValueError("targeted replay changed since the general replay overlap audit")
+    admitted = getattr(args, "admitted_rl_dir", None)
+    if admitted is not None and file_sha256(admitted / "manifest.json") != references["sources"]["v6"]["manifest_sha256"]:
+        raise ValueError("admitted RL tasks changed since the general replay overlap audit")
+    if (file_sha256(args.sft_v3_dir / "val.jsonl") != references["validation"]["sft_sha256"]
+            or file_sha256(args.cpt_dir / "val_000.bin") != references["validation"]["cpt_sha256"]):
+        raise ValueError("validation data changed since the general replay overlap audit")
+    config = {"directory": str(directory), "content_sha256": replay_filter.content_sha256}
+    if saved is not None and saved != config:
+        raise ValueError("general replay filter content changed across resume")
+    return replay_filter, config
+
+
 def _check_verified_resume(args: argparse.Namespace, state: dict[str, Any]) -> None:
     """A weights-only or partial recovery would change the learning trajectory."""
     required = ["step", "rollout_round", "optimizer", "kl_controller", "python_rng", "torch_rng", "metadata"]
@@ -1561,6 +1653,7 @@ def _check_verified_resume(args: argparse.Namespace, state: dict[str, Any]) -> N
         or metadata.get("rollout_round", state["rollout_round"]) != state["rollout_round"]
     ):
         raise ValueError("RL checkpoint manifest disagrees with the training state")
+    _check_replay_filter_resume(args, state, metadata)
     _resolve_stratified_online_replay(args, round_state)
     replay_config = round_state.get("verified_replay_config", {})
     if metadata.get("stratified_online_replay", False) is not replay_config.get("stratified_online_replay", False):
@@ -1768,8 +1861,16 @@ def main() -> None:
     parser.add_argument("--cpt-dir", type=Path, default=DEFAULT_CPT_DIR)
     parser.add_argument("--cpt-replay-weight", type=float, default=0.05)
     parser.add_argument(
+        "--general-replay-filter", type=Path, metavar="DIR",
+        help="Exclude indexed SFT rows and complete CPT documents from ordinary replay. Inherited on resume.",
+    )
+    parser.add_argument(
         "--targeted-replay-dir", type=Path,
         help="Use prepared weak-domain examples in half of the existing SFT and CPT replay batches.",
+    )
+    parser.add_argument(
+        "--targeted-max-failure-tokens", type=int,
+        help="Skip targeted examples exceeding this masked failure token budget. Inherited on resume.",
     )
     parser.add_argument(
         "--extend-targeted-replay", action="store_true",
@@ -1957,6 +2058,8 @@ def main() -> None:
         parser.error("--migrate-curriculum requires --resume-checkpoint and --admitted-rl-dir")
     if args.extend_targeted_replay and (args.resume_checkpoint is None or args.targeted_replay_dir is None):
         parser.error("--extend-targeted-replay requires --resume-checkpoint and --targeted-replay-dir")
+    if args.targeted_max_failure_tokens is not None and not 1 <= args.targeted_max_failure_tokens <= REPLAY_LIMIT:
+        parser.error(f"--targeted-max-failure-tokens must be between 1 and {REPLAY_LIMIT}")
     if (args.fixed_eval_every or 0) < 0 or (args.fixed_eval_per_track or 0) < 0:
         parser.error("--fixed-eval-every and --fixed-eval-per-track must be nonnegative")
     if args.fixed_eval_on_resume and args.resume_checkpoint is None:
@@ -2033,6 +2136,10 @@ def main() -> None:
         state = torch.load(args.resume_checkpoint / "train_state.pt", map_location="cpu", weights_only=False)
         if args.admitted_rl_dir is not None:
             _check_verified_resume(args, state)
+        else:
+            manifest_path = args.resume_checkpoint / "manifest.json"
+            manifest = json.loads(manifest_path.read_bytes()) if manifest_path.is_file() else {}
+            _check_replay_filter_resume(args, state, manifest.get("metadata", {}))
         round_state = state.get("round_state") or {}
 
     args.stratified_online_replay = _resolve_stratified_online_replay(args, round_state)
@@ -2073,11 +2180,29 @@ def main() -> None:
     targeted_replay = TargetedReplay.restore(
         args.targeted_replay_dir, round_state.get("targeted_replay"), args.eos_id,
         extend=args.migrate_curriculum or args.extend_targeted_replay,
+        max_failure_tokens=args.targeted_max_failure_tokens,
     )
     if targeted_replay is not None:
         if args.sft_replay_weight <= 0 or args.cpt_replay_weight <= 0:
             parser.error("targeted replay requires positive SFT and CPT replay weights")
-        print(f"[targeted replay] {targeted_replay.directory} draws={targeted_replay.draws}", flush=True)
+        status = f"[targeted replay] {targeted_replay.directory} draws={targeted_replay.draws}"
+        if getattr(targeted_replay, "max_failure_tokens", None) is not None:
+            status += (
+                f" max_failure_tokens={targeted_replay.max_failure_tokens}"
+                f" content_sha256={targeted_replay.content_sha256}"
+                f" excluded={sum(map(len, targeted_replay.excluded_indices.values()))}"
+            )
+        print(status, flush=True)
+    replay_filter, filter_config = _load_general_replay_filter(args, round_state, targeted_replay)
+    if replay_filter is not None:
+        print(f"[general replay filter] {json.dumps(filter_config)}", flush=True)
+    migrate_replay_filters = state is not None and (
+        (replay_filter is not None and "general_replay_filter" not in round_state)
+        or (
+            args.targeted_max_failure_tokens is not None
+            and "max_failure_tokens" not in (round_state.get("targeted_replay") or {})
+        )
+    )
 
     eval_state = round_state.get("fixed_eval") or {}
     if args.fixed_eval_every is None:
@@ -2106,10 +2231,20 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
     sft_replay = (
-        SFTv3ReplayStream(args.sft_v3_dir, args.tokenizer_dir, seed=args.seed)
+        SFTv3ReplayStream(args.sft_v3_dir, args.tokenizer_dir, seed=args.seed, replay_filter=replay_filter)
         if args.sft_replay_weight > 0.0 and args.sft_v3_dir.is_dir()
         else None
     )
+    cpt_replay = (
+        ShardTokenStream(args.cpt_dir, split="train", seq_len=4096, replay_filter=replay_filter)
+        if args.cpt_replay_weight > 0.0 and (args.cpt_dir / "manifest.json").is_file()
+        else None
+    )
+    if state is not None:
+        if sft_replay is not None and state.get("sft_replay") is not None:
+            sft_replay.load_state_dict(state["sft_replay"])
+        if cpt_replay is not None and state.get("cpt_replay") is not None:
+            cpt_replay.load_state_dict(state["cpt_replay"])
     tok = sft_replay.tok if sft_replay is not None else AutoTokenizer.from_pretrained(
         str(args.tokenizer_dir), trust_remote_code=True, local_files_only=True,
     )
@@ -2199,16 +2334,6 @@ def main() -> None:
             flush=True,
         )
 
-    cpt_replay = (
-        ShardTokenStream(args.cpt_dir, split="train", seq_len=4096)
-        if args.cpt_replay_weight > 0.0 and (args.cpt_dir / "manifest.json").is_file()
-        else None
-    )
-    if state is not None:
-        if sft_replay is not None and state.get("sft_replay") is not None:
-            sft_replay.load_state_dict(state["sft_replay"])
-        if cpt_replay is not None and state.get("cpt_replay") is not None:
-            cpt_replay.load_state_dict(state["cpt_replay"])
         del state
     resources = SharedRLToolResources(
         max_workers=args.sandbox_workers,
@@ -2293,6 +2418,7 @@ def main() -> None:
                 ] if empty_rounds else [],
                 "verified_replay": verified_replay.state_dict(),
                 "verified_replay_rng": verified_replay_rng.getstate(),
+                **({"general_replay_filter": filter_config} if filter_config is not None else {}),
                 "targeted_replay": targeted_replay.state_dict() if targeted_replay is not None else None,
                 "replay_practice": practice.state_dict() if practice is not None else None,
                 "turn_budget": {
@@ -2628,6 +2754,19 @@ def main() -> None:
                 log_rec["online_sampled"] = int(step_metrics["online_sampled"])
             if verified_replay.stratified:
                 log_rec["online_replay"] = verified_replay.take_round_metrics()
+            if replay_filter is not None:
+                log_rec["general_replay_filter"] = {
+                    "content_sha256": replay_filter.content_sha256,
+                    "used": "sft_ce" in step_metrics and (targeted_replay is None or not targeted_replay.last_batch),
+                    "sft_rows_skipped": sft_replay.rows_skipped,
+                    "sft_failed_turns_masked": sft_replay.failed_turns_masked,
+                    "short_dialogue_rows_skipped": sft_replay.short_dialogue_rows_skipped,
+                    "cpt_tokens_skipped": cpt_replay.tokens_skipped,
+                }
+                sft_replay.rows_skipped = 0
+                sft_replay.failed_turns_masked = 0
+                sft_replay.short_dialogue_rows_skipped = 0
+                cpt_replay.tokens_skipped = 0
             if targeted_replay is not None and did_update:
                 log_rec["targeted_replay"] = targeted_replay.last_batch
                 if practice is not None and "sft_ce" in step_metrics:
@@ -2674,7 +2813,7 @@ def main() -> None:
             save_by_step = policy_updated and (step == 1 or step % args.save_every == 0)
             save_by_round = args.save_every_rounds > 0 and rollout_round - last_saved_round >= args.save_every_rounds
             first_migrated_round = rollout_round == start_round + 1 and (
-                args.migrate_curriculum or args.extend_targeted_replay or migrate_online_replay
+                args.migrate_curriculum or args.extend_targeted_replay or migrate_online_replay or migrate_replay_filters
             )
             save_for_eval = policy_updated and evaluation_due()
             if save_by_step or save_by_round or first_migrated_round or save_for_eval:

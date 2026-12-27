@@ -7,7 +7,10 @@ import json
 from pathlib import Path
 import random
 import re
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+if TYPE_CHECKING:
+    from src.rl_v3.general_replay import GeneralReplayFilter
 
 
 _SOURCES = ("dolci-instruct-sft-opus5.5", "dolci-think-sft-opus5.5")
@@ -36,8 +39,11 @@ class _Pair(NamedTuple):
 
 
 class ShortDialogues:
-    def __init__(self, sft_dir: Path, tokenizer: Any) -> None:
+    def __init__(
+        self, sft_dir: Path, tokenizer: Any, *, replay_filter: "GeneralReplayFilter | None" = None,
+    ) -> None:
         self._pairs: list[_Pair] = []
+        self.rows_skipped = 0
         path = sft_dir / "train_b_2k.jsonl"
         if not path.is_file():
             return
@@ -46,6 +52,9 @@ class ShortDialogues:
         with path.open("rb") as stream:
             for line in stream:
                 if b"dolci-" not in line:
+                    continue
+                if replay_filter is not None and replay_filter.exclude_sft(path.name, stream.tell() - len(line)):
+                    self.rows_skipped += 1
                     continue
                 try:
                     row = json.loads(line)

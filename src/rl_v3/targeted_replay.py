@@ -37,6 +37,8 @@ _CHATML_HEADERS = {
     "tool": (_IM_START, 13766, _NEWLINE),
 }
 _TOOL_OPEN, _TOOL_CLOSE = 248058, 248059
+_TRACEBACK_PREFIX = (6347, 1371, 318, 3444, 3110, 1562, 1483, 1590)
+_EXIT_CODE_PREFIX = (58, 13259, 1970)
 MODEL_CHECK_LAYOUTS = {
     "model_check": (4, (0,), "wrong_model"),
     "model_confirm": (4, (), None),
@@ -72,6 +74,13 @@ _TRANSFER_TOPICS = ("quantitative", "graph", "science")
 _TOPIC_BY_SOURCE = {f"derived_{topic}": topic for topic in _TRANSFER_TOPICS}
 _TRANSFER_POOLS = {f"{stage}_{topic}" for topic in _TRANSFER_TOPICS for stage in ("sft", "cpt")}
 _ALL_WRONG_GROUPS = 10
+# Original demonstrations can have masked context without an annotated failure.
+# These later recovery formats, including OOD rows without an origin, require it.
+_FAILURE_KINDS = frozenset({
+    "clean_repair", "repeat_error", "turn_limit", "ood_repair", "correct_calculation",
+    "python_retry", "program_repair", "module_partial_retry", "module_edit_retry",
+    "module_transfer_clean", "module_transfer_retry", "model_check", *GIT_CONTRACT_KINDS,
+})
 
 
 def _canonical_bytes(value: Any) -> bytes:
@@ -106,11 +115,14 @@ def _valid_ranges(ranges: Any, size: int) -> bool:
 
 def _tool_assistant_spans(
     ids, headers, end: int, newline: tuple[int, ...], *, check_donor_tokens: bool = False,
+    direct_answer: bool = False,
 ) -> list[tuple[int, int]]:
     """Consume the complete ChatML trajectory before trusting any action boundaries."""
     # Two prompt messages, one observation per call and one final answer.
     turns = (ids.count(end) - 1) // 2
     roles = ("system", "user") + ("assistant", "tool") * (turns - 1) + ("assistant",)
+    if direct_answer:
+        roles = ("user", "assistant")
     spans = []
     cursor = 0
     for role in roles:
@@ -317,6 +329,68 @@ def _starts_pair(row: dict) -> bool:
     return row.get("recovery_kind") in PAIRED_REPLAY_KINDS and row["target_index"] == 0
 
 
+def _legacy_failure_receipt(ids: list[int], start: int) -> bool:
+    # Qwen token IDs for 'Traceback (most recent call last):' or '[exit code N]'.
+    if tuple(ids[start:start + len(_TRACEBACK_PREFIX)]) == _TRACEBACK_PREFIX:
+        return True
+    if tuple(ids[start:start + len(_EXIT_CODE_PREFIX)]) != _EXIT_CODE_PREFIX:
+        return False
+    cursor = start + len(_EXIT_CODE_PREFIX)
+    if ids[cursor] not in (220, 471):  # space or space followed by a minus sign
+        return False
+    cursor += 1
+    nonzero = False
+    while 15 <= ids[cursor] <= 24:  # decimal digit tokens
+        nonzero |= ids[cursor] != 15
+        cursor += 1
+    return nonzero and ids[cursor] == 60  # ']'
+
+
+def _legacy_failure_length(record: dict, ids: list[int], spans: list[tuple[int, int]]) -> int:
+    """Older demonstrations recorded the failure in the tool receipt only."""
+    supervised = {tuple(span) for span in record["supervised_ranges"]}
+    if not supervised.issubset(spans) or spans[-1] not in supervised:
+        raise ValueError("incomplete assistant turn or supervised non-assistant content")
+    total = 0
+    for lo, hi in spans[:-1]:
+        # hi follows the assistant close. Skip the newline and the tool header.
+        start = hi + 1 + len(_CHATML_HEADERS["tool"])
+        if _legacy_failure_receipt(ids, start):
+            if (lo, hi) in supervised:
+                raise ValueError("legacy failed action has loss enabled")
+            total += hi - lo
+    if (record.get("run_date") or record.get("recovery") is True) and not total:
+        raise ValueError("missing failure receipt on legacy recovery")
+    return total
+
+
+def _failure_length(record: dict, tokens: np.ndarray) -> int:
+    """Check declared and legacy ChatML failures, counting each close once."""
+    start = record["offset"]
+    ids = tokens[start:start + record["tokens"]].tolist()
+    annotated = record.get("recovery_kind") in _FAILURE_KINDS or any(
+        key in record for key in ("failure_ranges", "failure_tokens", "failure_origin", "error_type")
+    )
+    if not annotated and ("supervised_ranges" not in record or _IM_START not in ids):
+        return 0
+    spans = _tool_assistant_spans(
+        ids, _CHATML_HEADERS, _IM_END, (_NEWLINE,), direct_answer=record.get("direct_answer") is True,
+    )
+    if not annotated:
+        return _legacy_failure_length(record, ids, spans)
+    ranges = record.get("failure_ranges")
+    lengths = record.get("failure_tokens")
+    if ("supervised_ranges" not in record or not _valid_ranges(ranges, record["tokens"] - 1)
+            or not isinstance(lengths, list) or any(type(n) is not int for n in lengths)
+            or lengths != [hi - lo for lo, hi in ranges]):
+        raise ValueError(f"invalid or missing failure lengths for {record.get('sample_id')}")
+    declared = [(lo, hi + 1) for lo, hi in ranges]
+    declared.extend((lo, hi) for lo, hi in record["supervised_ranges"])
+    if sorted(declared) != spans or tuple(record["supervised_ranges"][-1]) != spans[-1]:
+        raise ValueError(f"invalid failure or supervision boundaries for {record.get('sample_id')}")
+    return sum(lengths) + len(lengths)
+
+
 def _check_program_pairs(pool: str, rows: list[dict]) -> None:
     """Each two-target problem occupies adjacent records in manifest order."""
     pairs = set()
@@ -350,23 +424,32 @@ class TargetedReplay:
     @classmethod
     def restore(
         cls, directory: Path | None, state: dict[str, Any] | None, eos_id: int,
-        *, extend: bool = False,
+        *, extend: bool = False, max_failure_tokens: int | None = None,
     ) -> TargetedReplay | None:
         if directory is None:
             if state is None:
+                if max_failure_tokens is not None:
+                    raise ValueError("a failure limit requires targeted replay")
                 return None
             directory = Path(state["directory"])
-        replay = cls(directory, eos_id)
+        if state is not None and max_failure_tokens is None:
+            max_failure_tokens = state.get("max_failure_tokens")
+        replay = cls(directory, eos_id, max_failure_tokens=max_failure_tokens)
         if state is not None:
             if extend and state["directory"] != str(replay.directory):
-                previous = cls(Path(state["directory"]), eos_id)
+                previous = cls(Path(state["directory"]), eos_id, max_failure_tokens=max_failure_tokens)
                 previous.load_state_dict(state)
                 replay._extend(previous)
             else:
                 replay.load_state_dict(state)
         return replay
 
-    def __init__(self, directory: Path, eos_id: int) -> None:
+    def __init__(self, directory: Path, eos_id: int, *, max_failure_tokens: int | None = None) -> None:
+        if max_failure_tokens is not None and (
+            type(max_failure_tokens) is not int or not 1 <= max_failure_tokens <= REPLAY_LIMIT
+        ):
+            raise ValueError("invalid targeted replay max_failure_tokens")
+        self.max_failure_tokens = max_failure_tokens
         self.directory = directory.resolve()
         manifest = json.loads((self.directory / "manifest.json").read_bytes())
         if (not isinstance(manifest, dict) or manifest.get("schema") != REPLAY_SCHEMA
@@ -386,14 +469,18 @@ class TargetedReplay:
             if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
                 raise ValueError(f"invalid targeted replay pool {name}")
         # Check the on-disk attribution before normalizing legacy teacher labels in memory.
+        self.content_sha256 = manifest.get("content_sha256")
         if "content_sha256" in manifest or any(
             _requires_tool_checks(row) for rows in self.pools.values() for row in rows
         ):
             if manifest.get("content_sha256") != replay_content_sha256(manifest, self.tokens):
                 raise ValueError("missing or incorrect targeted replay content_sha256")
+        elif max_failure_tokens is not None:
+            self.content_sha256 = replay_content_sha256(manifest, self.tokens)
         _normalize_template_provenance(self.pools)
         self.has_transfer = _TRANSFER_POOLS.issubset(self.pools)
         self.all_wrong = dict.fromkeys(_TRANSFER_TOPICS, 0) if self.has_transfer else {}
+        self.excluded_indices: dict[str, set[int]] = {}
         for pool, records in self.pools.items():
             _check_program_pairs(pool, records)
             for record in records:
@@ -410,6 +497,23 @@ class TargetedReplay:
                     doc = self.tokens[start : start + size]
                     if doc[-1] != eos_id or np.any(doc[:-1] == eos_id):
                         raise ValueError("targeted CPT record must be one EOS-terminated document")
+            excluded = set()
+            if max_failure_tokens is not None:
+                for index, record in enumerate(records):
+                    if pool.startswith("cpt_"):
+                        if any(key in record for key in ("failure_ranges", "failure_tokens", "failure_origin",
+                                                         "error_type", "supervised_ranges")):
+                            raise ValueError("unexpected failure or SFT annotations in CPT replay")
+                        continue
+                    if eos_id == _FIRST_SPECIAL_ID and self.tokens[record["offset"]] != _IM_START:
+                        raise ValueError("missing initial ChatML header in targeted SFT replay")
+                    if _failure_length(record, self.tokens) > max_failure_tokens:
+                        excluded.add(index)
+                        if record.get("recovery_kind") in PAIRED_REPLAY_KINDS:
+                            excluded.add(index + 1 if _starts_pair(record) else index - 1)
+                if len(excluded) == len(records):
+                    raise ValueError(f"failure limit excludes the entire targeted replay pool {pool}")
+            self.excluded_indices[pool] = excluded
         self.cursors = dict.fromkeys(self.pools, 0)
         # Cursors always address the original manifest. Only extended pools
         # need a custom cycle to spread new examples across their older peers.
@@ -495,11 +599,18 @@ class TargetedReplay:
             state["all_wrong"] = self.all_wrong.copy()
         if self.successors:
             state["successors"] = {name: links.copy() for name, links in self.successors.items()}
+        if self.max_failure_tokens is not None:
+            state.update(max_failure_tokens=self.max_failure_tokens, content_sha256=self.content_sha256)
         return state
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         if state["directory"] != str(self.directory) or state["inventory"] != self.inventory:
             raise ValueError("targeted replay inventory changed across resume")
+        if "max_failure_tokens" in state or "content_sha256" in state:
+            limit = state.get("max_failure_tokens")
+            if (type(limit) is not int or limit != self.max_failure_tokens
+                    or state.get("content_sha256") != self.content_sha256):
+                raise ValueError("targeted replay failure limit or content changed across resume")
         cursors = state["cursors"]
         if type(state["draws"]) is not int or state["draws"] < 0 or cursors.keys() != self.pools.keys() or any(
             type(index) is not int or not 0 <= index < len(self.pools[name]) for name, index in cursors.items()
@@ -566,10 +677,21 @@ class TargetedReplay:
         chosen = []
         arrays = []
         kinds = Counter()
-        # Leave the first non-fitting document for the next batch.
-        while len(chosen) < len(records) and records[index]["tokens"] <= remaining:
+        indices, skipped, visited = [], [], []
+        # Visit at most one original cycle. Leave the first eligible non-fitting
+        # document for next time, even when excluded records preceded it.
+        for _ in records:
+            if index in self.excluded_indices[name]:
+                visited.append(index)
+                skipped.append(index)
+                index = self._next_index(name, index)
+                continue
             record = records[index]
             start, size = record["offset"], record["tokens"]
+            if size > remaining:
+                break
+            visited.append(index)
+            indices.append(index)
             arrays.append(self.tokens[start : start + size])
             chosen.append(record)
             kind = record.get("recovery_kind") or record.get("authoring")
@@ -577,13 +699,22 @@ class TargetedReplay:
                 kinds[kind] += 1
             remaining -= size
             index = self._next_index(name, index)
-        self.cursors[name] = index
         self.last_batch[name] = {
             "sources": sorted({item["source"] for item in chosen}),
             "examples": len(chosen), "tokens": REPLAY_LIMIT - remaining,
         }
         if kinds:
             self.last_batch[name]["kinds"] = dict(kinds)
+        if self.max_failure_tokens is not None:
+            self.last_batch[name].update(
+                indices=indices, skipped_indices=skipped, draw=self.draws,
+                cursor_before=self.cursors[name], cursor_after=index,
+                content_sha256=self.content_sha256, max_failure_tokens=self.max_failure_tokens,
+                successors_sha256=hashlib.sha256(_canonical_bytes(self.successors)).hexdigest(),
+            )
+            if skipped:
+                self.last_batch[name]["visited_indices"] = visited
+        self.cursors[name] = index
         return np.concatenate(arrays, dtype=np.int64), chosen
 
     def next_pair(self, dev: torch.device) -> tuple[tuple, np.ndarray] | None:

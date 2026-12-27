@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU acceptance tests for the training loop, evaluation barriers and journal repair."""
 
+import errno
 import json
 import random
+import shutil
 
 import pytest
 import torch
@@ -159,3 +161,96 @@ def test_mismatched_or_empty_evaluation_receipt_prevents_progress(tmp_path):
         with pytest.raises(ValueError):
             run_session(root, **inputs(attempts, start=3), resume=True, until_step=4)
         assert not attempts and len((root / "metrics.jsonl").read_bytes().splitlines()) == 3
+
+
+def checkpoint_steps(root):
+    return sorted(int(path.name.split("-")[1]) for path in (root / "checkpoints").glob("step-*"))
+
+
+def test_retention_is_bound_to_a_new_run(tmp_path):
+    root = tmp_path / "all"
+    for count in (True, 1, 2.5):
+        with pytest.raises(ValueError):
+            run_session(root, **inputs([]), keep_steps=count)
+    assert not root.exists()
+    run_session(root, **inputs([]), until_step=6)
+    assert checkpoint_steps(root) == [3, 3, 4, 4, 5, 6, 6]
+    with pytest.raises(ValueError):
+        run_session(root, **inputs([], start=6), resume=True, keep_steps=2)
+    bounded = tmp_path / "bounded"
+    run_session(bounded, **inputs([]), until_step=6, keep_steps=2)
+    for count in (None, 3):
+        with pytest.raises(ValueError):
+            run_session(bounded, **inputs([], start=6), resume=True, keep_steps=count)
+    assert checkpoint_steps(bounded) == [4, 4, 5, 6, 6]
+
+
+def test_rotation_retains_distinct_steps_and_two_passed_pairs(tmp_path):
+    root = tmp_path / "bounded"
+    control = inputs([])
+    run_session(tmp_path / "control", **control)
+    events = []
+    passed = []
+    for step in range(1, 19):
+        options = inputs(events, start=step - 1)
+        options["save_every"] = 1
+        run_session(root, **options, keep_steps=2, resume=step > 1, until_step=step)
+        if step in dict(EXPECTED):
+            passed.append(step)
+        recent = set(range(max(1, step - 1), step + 1)) | set(passed[-2:])
+        assert checkpoint_steps(root) == sorted([*recent, *passed[-2:]])
+    assert events == EXPECTED
+    assert_same_training(control, options)
+
+
+def test_pending_save_survives_rejection_and_insufficient_space(tmp_path, monkeypatch):
+    root = tmp_path / "retry"
+    events = []
+    with pytest.raises(ValueError, match="unsuccessful evaluation"):
+        run_session(root, **inputs(events, fail=11), keep_steps=2)
+    assert checkpoint_steps(root) == [6, 6, 8, 8, 10, 11]
+    before = (root / "metrics.jsonl").read_bytes()
+    with monkeypatch.context() as fault:
+        full = shutil.disk_usage(root)._replace(free=0)
+        fault.setattr(shutil, "disk_usage", lambda _: full)
+        with pytest.raises(OSError) as error:
+            run_session(root, **inputs(events, start=11), keep_steps=2, resume=True)
+        assert error.value.errno == errno.ENOSPC
+    assert checkpoint_steps(root) == [6, 6, 8, 8, 10, 11]
+    assert (root / "metrics.jsonl").read_bytes() == before
+    run_session(root, **inputs(events, start=11), resume=True, until_step=11, keep_steps=2)
+    assert checkpoint_steps(root) == [8, 8, 10, 11, 11]
+    assert events[-3:] == [(11, "light")] * 3
+
+
+def test_rotation_does_not_claim_unrelated_files_or_damaged_state(tmp_path):
+    root = tmp_path / "run"
+    other = run_session(tmp_path / "other", **inputs([]), until_step=2, keep_steps=2)
+    first = run_session(root, **inputs([]), until_step=1, keep_steps=2)["checkpoint"]
+    second = run_session(root, **inputs([], start=1), until_step=2, resume=True,
+                         keep_steps=2)["checkpoint"]
+    (first / "state.pt").write_bytes(b"damaged")
+    (second / "note").write_bytes(b"keep")
+    foreign = shutil.copytree(other["checkpoint"], first.parent / other["checkpoint"].name)
+    link = first.parent / "step-foreign"
+    link.symlink_to(other["checkpoint"], target_is_directory=True)
+    run_session(root, **inputs([], start=2), resume=True, keep_steps=2)
+    assert (first / "state.pt").read_bytes() == b"damaged"
+    assert (second / "note").read_bytes() == b"keep"
+    assert link.is_symlink() and (link / "state.pt").read_bytes() == (foreign / "state.pt").read_bytes()
+
+
+def test_corrupt_last_pair_replays_from_an_earlier_step(tmp_path):
+    continuous = inputs([])
+    run_session(tmp_path / "control", **continuous)
+    root = tmp_path / "bounded"
+    run_session(root, **inputs([]), until_step=11, keep_steps=2)
+    for path in (root / "checkpoints").glob("step-000000000011-*"):
+        (path / "state.pt").write_bytes(b"truncated")
+    events = []
+    options = inputs(events, start=10)
+    result = run_session(root, **options, resume=True, keep_steps=2)
+    assert len(result["skipped"]) == 2
+    assert all((path / "state.pt").read_bytes() == b"truncated" for path in result["skipped"])
+    assert events == EXPECTED[4:]
+    assert_same_training(continuous, options)

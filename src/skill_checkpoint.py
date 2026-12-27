@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import random
 import shutil
+import stat
 import tempfile
 
 import torch
@@ -192,8 +193,26 @@ def _state_hash(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def _candidates(root):
-    return sorted((p for p in root.glob("step-*") if p.is_dir()), reverse=True)
+def _owned(path, session):
+    # A different run may have exactly the same model, config and metric prefix.
+    # Check the run-specific binding before following or moving any candidate.
+    try:
+        if not stat.S_ISDIR(path.lstat().st_mode):
+            return False
+        for name in ("manifest.json", "state.pt"):
+            if not stat.S_ISREG((path / name).lstat().st_mode):
+                return False
+        meta = json.loads((path / "manifest.json").read_bytes())
+        return meta["session"] == session and _name_for(meta) == path.name
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def _candidates(root, session=None):
+    paths = root.glob("step-*")
+    if session is None:
+        return sorted((path for path in paths if path.is_dir()), reverse=True)
+    return sorted((path for path in paths if _owned(path, session)), reverse=True)
 
 
 def _name_for(metadata):
@@ -211,6 +230,55 @@ def _read(path):
             or _state_hash(binary) != meta["sha256"]):
         raise ValueError("Damaged checkpoint")
     return meta, clock
+
+
+def _isolated(path):
+    if {file.name for file in path.iterdir()} != {"state.pt", "manifest.json"}:
+        return False
+    return all((path / name).lstat().st_nlink == 1 for name in ("state.pt", "manifest.json"))
+
+
+def _retained_steps(clocks, keep_steps):
+    steps, passed = set(), set()
+    for clock in clocks:
+        steps.add(clock.step)
+        if clock.step == clock.last_passed:
+            passed.add(clock.step)
+    return set(sorted(steps, reverse=True)[:keep_steps]) | set(sorted(passed, reverse=True)[:2])
+
+
+def _rotate(root, current, log_path, session, keep_steps):
+    """Retire only intact, owned publications on the current log branch."""
+    _count(keep_steps, 2)
+    if not isinstance(session, str) or not re.fullmatch("[0-9a-f]{64}", session) or root.is_symlink():
+        raise ValueError("Rotation requires a dedicated session and checkpoint directory")
+    with _directory(root, lock=True) as root_fd:
+        valid = {}
+        for path in _candidates(root, session):
+            try:
+                meta, clock = _read(path)
+                _, checksum = _log_prefix(log_path, clock.step, meta["plan_digest"],
+                                          _count(meta["log_offset"], 1))
+                if checksum == meta["log_sha256"]:
+                    valid[path] = clock
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+        if current not in valid:
+            raise ValueError("Newest checkpoint failed verification before rotation")
+        keep = _retained_steps(valid.values(), keep_steps)
+        for path, clock in valid.items():
+            if clock.step in keep or path == current:
+                continue
+            if not _owned(path, session) or not _isolated(path):
+                continue
+            # Never recursively remove an unknown file. Unlink the large binary
+            # first so even an interrupted retirement leaves little disk usage.
+            with _directory(path) as fd:
+                (path / "state.pt").unlink()
+                (path / "manifest.json").unlink()
+                os.fsync(fd)
+            path.rmdir()
+            os.fsync(root_fd)
 
 
 def _wrapper_state(tensor):
@@ -272,7 +340,8 @@ def _load_binary(binary, include_cuda):
 
 
 def _check_publication(root, meta, state):
-    for path in _candidates(root):
+    matched_pending = False
+    for path in _candidates(root, meta.get("session")):
         if path.name < f"step-{meta['step']:012d}-":
             break
         try:
@@ -289,12 +358,15 @@ def _check_publication(root, meta, state):
             if expected == meta:
                 original = torch.load(path / "state.pt", weights_only=True, map_location="cpu", mmap=True)
                 if _same_state(original, state):
+                    matched_pending = True
                     continue
         raise FileExistsError(f"Conflicting checkpoint at {path.name}")
+    if "session" in meta and meta["clock"]["payload"]["last_passed"] == meta["step"] and not matched_pending:
+        raise ValueError("Missing intact pending checkpoint for this evaluation")
 
 
 def save_checkpoint(root, *, model, optimizer, scheduler, sampler, audit, clock,
-                    plan_digest, log_path, include_cuda=False):
+                    plan_digest, log_path, include_cuda=False, session=None):
     """Publish a new immutable directory after flushing the log and all checkpoint files.
 
     Call with the training loop quiescent, at a committed update. For a second
@@ -336,6 +408,8 @@ def save_checkpoint(root, *, model, optimizer, scheduler, sampler, audit, clock,
             meta = dict(version=1, step=step, clock=clock_state, plan_digest=plan_digest,
                         log_offset=offset, log_sha256=log_sha, bytes=binary.stat().st_size,
                         sha256=_state_hash(binary), nonce=staging.name)
+            if session is not None:
+                meta["session"] = session
             _check_publication(root, meta, checked)
             with (staging / "manifest.json").open("x") as handle:
                 json.dump(meta, handle, sort_keys=True, allow_nan=False)
@@ -377,7 +451,8 @@ def _validate(path, log_path, model, optimizer, scheduler, sampler, include_cuda
     return state, audit, clock, digest, offset
 
 
-def restore_checkpoint(root, *, model, optimizer, scheduler, sampler, log_path, include_cuda=False):
+def restore_checkpoint(root, *, model, optimizer, scheduler, sampler, log_path,
+                       include_cuda=False, session=None):
     """Restore the newest intact state. Reconcile the log to log_offset before appending.
 
     Corrupt candidates are skipped before mutating live objects. A failure inside
@@ -388,13 +463,14 @@ def restore_checkpoint(root, *, model, optimizer, scheduler, sampler, log_path, 
     if not root.is_dir():
         raise ValueError("Missing checkpoint root")
     with _directory(root, lock=True):
-        for path in _candidates(root):
+        for path in _candidates(root, session):
             try:
                 state, audit, clock, digest, offset = _validate(
                     path, log_path, model, optimizer, scheduler, sampler, include_cuda)
             except (OSError, ValueError, KeyError, TypeError, RuntimeError, EOFError,
                     AttributeError, pickle.UnpicklingError):
-                skipped.append(path)
+                if session is None or _isolated(path):
+                    skipped.append(path)
                 continue
             model.load_state_dict(state["model"], strict=True)
             for name, module in model.named_modules():

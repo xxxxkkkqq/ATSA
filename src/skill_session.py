@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -13,11 +14,14 @@ import random
 import shutil
 import tempfile
 import time
+import uuid
 
 import torch
 
 from src.core.ce_loss import sharded_tied_ce_loss
-from src.skill_checkpoint import _binding, _directory, _name_for, restore_checkpoint, save_checkpoint
+from src.skill_checkpoint import (
+    _binding, _directory, _name_for, _rotate, restore_checkpoint, save_checkpoint,
+)
 from src.skill_replay_step import _count, _digest, _number
 from src.skill_training import forward_packed, train_step
 
@@ -163,7 +167,7 @@ def _protocol(config, sampler, audit, clock, engine, optimizer, scheduler, max_n
 def run_session(directory, *, engine, optimizer, scheduler, sampler, audit, records, clock,
                 check, evaluate, config, max_norm, save_every, resume=False, until_step=None,
                 include_cuda=False, forward_fn=forward_packed, ce_fn=sharded_tied_ce_loss,
-                now=time.monotonic):
+                now=time.monotonic, keep_steps=None):
     """Run up to an absolute step, using freshly constructed objects on restart.
 
     The caller records data, parent, code, optimizer, scheduler and evaluation
@@ -171,12 +175,17 @@ def run_session(directory, *, engine, optimizer, scheduler, sampler, audit, reco
     step, kind) must return a boolean 'passed' and a nonempty 'metrics' dict.
     A failed or interrupted evaluation remains pending on disk. After any
     exception discard the live objects and restore from a complete checkpoint.
+
+    By default preserve every checkpoint. Set keep_steps >= 2 on a fresh run
+    to retain all revisions of the latest N saved steps and the two latest
+    passed evaluation steps. Supply the same value when resuming the run.
     """
     if not callable(check) or not callable(evaluate) or type(resume) is not bool:
         raise ValueError("Window and evaluation gates are required")
     protocol = _protocol(config, sampler, audit, clock, engine, optimizer, scheduler,
                          max_norm, save_every, include_cuda)
-    identity = _digest(protocol)
+    if keep_steps is not None:
+        _count(keep_steps, 2)
     end = sampler._ends[-1] if until_step is None else _count(until_step, 1)
     if end > sampler._ends[-1]:
         raise ValueError("Requested step exceeds the schedule")
@@ -192,8 +201,19 @@ def run_session(directory, *, engine, optimizer, scheduler, sampler, audit, reco
     with _directory(root) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         checkpoint, skipped, tail = None, (), None
+        previous = json.loads(protocol_path.read_bytes()) if resume else {}
+        if keep_steps is not None:
+            if checkpoints.is_symlink():
+                raise ValueError("Expected a local checkpoint directory")
+            run_id = previous.get("run_id") if resume else uuid.uuid4().hex
+            if not isinstance(run_id, str) or uuid.UUID(hex=run_id).hex != run_id:
+                raise ValueError("Retention requires a new session")
+            protocol.update(keep_steps=keep_steps, run_id=run_id)
+        identity = _digest(protocol)
+        if keep_steps is not None:
+            state["session"] = identity
         if resume:
-            if _digest(json.loads(protocol_path.read_bytes())) != identity:
+            if _digest(previous) != identity:
                 raise ValueError("Session configuration changed")
             with metrics.open("rb") as handle:
                 if json.loads(handle.readline())["protocol"] != identity:
@@ -221,13 +241,27 @@ def run_session(directory, *, engine, optimizer, scheduler, sampler, audit, reco
             metrics.touch(exist_ok=False)
             os.fsync(fd)
 
+        def publish():
+            if keep_steps is not None and checkpoint is not None:
+                # A full save must fit before we release any rollback state.
+                if shutil.disk_usage(checkpoints).free < (checkpoint / "state.pt").stat().st_size:
+                    raise OSError(errno.ENOSPC, "Insufficient space for another checkpoint")
+            saved = save_checkpoint(checkpoints, **state, audit=audit, clock=clock,
+                                    plan_digest=plan_digest)
+            if keep_steps is not None:
+                _check_receipts(evaluations, clock, identity, metrics)
+                _rotate(checkpoints, saved, metrics, identity, keep_steps)
+            return saved
+
+        if resume and keep_steps is not None:
+            # Complete a rotation interrupted after publication and before cleanup.
+            _rotate(checkpoints, checkpoint, metrics, identity, keep_steps)
         while clock.pending or clock.step < end:
             if clock.pending:
                 _evaluate(engine, evaluate, clock, evaluations, identity, checkpoint, include_cuda)
                 if _runtime(include_cuda) != protocol["runtime"]:
                     raise ValueError("Evaluation changed the training runtime settings")
-                checkpoint = save_checkpoint(checkpoints, **state, audit=audit, clock=clock,
-                                             plan_digest=plan_digest)
+                checkpoint = publish()
                 continue
 
             start = now()
@@ -245,7 +279,6 @@ def run_session(directory, *, engine, optimizer, scheduler, sampler, audit, reco
                        samples=[(s.source, s.task_id, s.assisted) for s in plan.samples])
             _write(metrics, row)
             if clock.pending or step == end or step % save_every == 0:
-                checkpoint = save_checkpoint(checkpoints, **state, audit=audit, clock=clock,
-                                             plan_digest=plan_digest)
+                checkpoint = publish()
         return dict(step=clock.step, audit=audit, clock=clock, checkpoint=checkpoint,
                     skipped=skipped, tail=tail)

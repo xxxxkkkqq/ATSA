@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from contextlib import nullcontext
+from copy import deepcopy
 import hashlib
 from itertools import pairwise
 import json
@@ -55,7 +56,7 @@ import torch
 from transformers import AutoTokenizer
 
 from src.agentic_rl import DEFAULT_KNOWLEDGE_DB
-from src.core.blocks import build_packed_metadata
+from src.core.blocks import VOCAB, build_packed_metadata
 from src.core.ce_loss import build_sweep2_schedule, sharded_tied_ce_loss
 from src.cpt_streams import (
     SFTv3ReplayStream,
@@ -86,6 +87,15 @@ from src.rl_v3.objectives import (
     sharded_selected_logprobs_any,
     sharded_turn_gspo_kl_loss,
 )
+from src.rl_v3.online_replay import (
+    REPLAY_METADATA_FIELDS,
+    base_task_id,
+    replay_eligible,
+    replay_metadata,
+    retention_victim,
+    sample_stratified,
+)
+from src.rl_v3.replay_quality import assess_replay, validate_replay_entry
 from src.rl_v3.rollout import (
     BUDGET_HIT_FIELDS,
     PYTHON_EVENTS,
@@ -103,6 +113,7 @@ from src.rl_v3.tasks import (
     DEFAULT_AGENTIC_TASKS_PATH,
     DEFAULT_TRACK_WEIGHTS,
     RL_V3_TRACKS,
+    ReplayPractice,
     SUCCESS_BAND_WEIGHTS,
     StratifiedCompetenceRLSampler,
     TieredRLTaskSampler,
@@ -441,19 +452,43 @@ def _build_packed_microbatches(
 
 
 class VerifiedTrajectoryReplayBuffer:
-    """Verified CE replay with FIFO removal and separate weighted sampling.
+    """Online CE replay. The default preserves the original FIFO and draw sequence.
 
-    As in DeepMind Reverb's prioritized table with a FIFO remover, preference
-    at sampling time does not pin high-priority items in the buffer forever.
+    Stratified mode admits audited CE masks only. Inherited six-field entries
+    retain their checkpoint order until retirement and never enter a draw.
     """
 
-    def __init__(self, capacity: int = 128, max_episode_tokens: int = runtime.RL_MAX_EPISODE_TOKENS) -> None:
+    _FIFO_FIELDS = frozenset({"key", "track", "prompt_style", "tool_calls", "input_ids", "target_mask"})
+    _AUDITED_FIELDS = _FIFO_FIELDS | REPLAY_METADATA_FIELDS | {"evidence"}
+
+    def __init__(
+        self, capacity: int = 128, max_episode_tokens: int = runtime.RL_MAX_EPISODE_TOKENS, *,
+        stratified: bool = False, tokenizer: Any = None, train_tasks: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.capacity = max(1, int(capacity))
         self.max_episode_tokens = max(256, int(max_episode_tokens))
+        self.stratified = stratified
+        self.tokenizer = tokenizer
+        self._tasks = None
+        if stratified and train_tasks is not None:
+            self._tasks = {task["task_id"]: task for task in train_tasks if task.get("split") == "train"}
+            if len(self._tasks) != len(train_tasks):
+                raise ValueError("online replay requires unique training task IDs")
         self._entries: dict[str, dict[str, Any]] = {}
+        self._decisions: Counter[str] = Counter()
+        self._quarantined_by_track: dict[str, Counter[str]] = {}
+        self._quarantined_by_source: dict[str, Counter[str]] = {}
+        self._retention: Counter[str] = Counter()
+        self._draws: list[dict[str, Any]] = []
+        self._admitted: Counter[str] = Counter()
 
     def __len__(self) -> int:
         return len(self._entries)
+
+    def has_candidates(self) -> bool:
+        if self.stratified:
+            return any(replay_eligible(entry) for entry in self._entries.values())
+        return bool(self._entries)
 
     @staticmethod
     def _task_key(task: dict[str, Any]) -> str:
@@ -472,7 +507,11 @@ class VerifiedTrajectoryReplayBuffer:
         is_informal = 1 if int(entry.get("prompt_style", 0)) in (1, 2) else 0
         return (is_tool * 2 + is_informal, -len(entry["input_ids"]))
 
-    def consider_group(self, task: dict[str, Any], episodes: list[dict[str, Any]]) -> bool:
+    def consider_group(
+        self, task: dict[str, Any], episodes: list[dict[str, Any]], *, step: int = 0, rollout_round: int = 0,
+    ) -> bool:
+        if self.stratified:
+            return self._consider_audited_group(task, episodes, step, rollout_round)
         best: dict[str, Any] | None = None
         style = int(task.get("prompt_style") or 0)
         track = str(task.get("rl_track") or classify_rl_task_track(task))
@@ -515,6 +554,147 @@ class VerifiedTrajectoryReplayBuffer:
         self._entries[key] = best
         return True
 
+    @staticmethod
+    def _source(task: dict[str, Any]) -> str:
+        if isinstance(task.get("template_id"), str) and ReplayPractice._is_module_task(task):
+            return "generated_multifile"
+        source = task.get("source_kind") or task.get("source_dataset")
+        return source if isinstance(source, str) and source else task["rl_track"]
+
+    @staticmethod
+    def _matches_training_task(task: dict[str, Any], original: dict[str, Any]) -> bool:
+        # The sampler varies prompt style, harness and curriculum labels. Bind the
+        # actual problem and grading data to the release, including on practice draws.
+        if task.get("source_kind") != original.get("source_kind"):
+            if task.get("source_kind") != "generated_multifile" or not ReplayPractice._is_module_task(original):
+                return False
+        fields = (
+            "task_id", "split", "rl_track", "difficulty_tier", "template_id", "source_id", "source_dataset",
+            "prompt", "ground_truth", "verifier_type", "verifier_payload", "generation",
+        )
+        return all(task.get(field) == original.get(field) for field in fields)
+
+    def _valid_audited_entry(self, entry: dict[str, Any]) -> bool:
+        if (
+            entry.keys() != self._AUDITED_FIELDS
+            or not validate_replay_entry(entry)
+            or not replay_eligible(entry)
+            or len(entry["input_ids"]) > self.max_episode_tokens
+        ):
+            return False
+        if self._tasks is None:
+            return True
+        task = self._tasks.get(base_task_id(entry["key"]))
+        return (
+            task is not None
+            and entry["track"] == task["rl_track"]
+            and entry["tier"] == task["difficulty_tier"]
+            and entry["family"] == task["template_id"]
+        )
+
+    @staticmethod
+    def _quality(entry: dict[str, Any]) -> tuple[bool, bool, bool]:
+        return "evidence" in entry, entry.get("recovered", False), entry.get("verified_process", False)
+
+    def _consider_audited_group(
+        self, task: dict[str, Any], episodes: list[dict[str, Any]], step: int, rollout_round: int,
+    ) -> bool:
+        if self.tokenizer is None:
+            raise ValueError("stratified online replay admission requires a tokenizer")
+        task_id = task.get("task_id")
+        original = task
+        if self._tasks is not None:
+            original = self._tasks.get(task_id) if isinstance(task_id, str) else None
+        valid_source = original is not None and self._matches_training_task(task, original)
+        track = task.get("rl_track") if task.get("rl_track") in RL_V3_TRACKS else "unknown"
+        source = self._source(original) if valid_source and track != "unknown" else "unknown"
+
+        def reject(reason: str) -> None:
+            self._decisions[reason] += 1
+            self._quarantined_by_track.setdefault(track, Counter())[reason] += 1
+            self._quarantined_by_source.setdefault(source, Counter())[reason] += 1
+
+        best = None
+        for ep in episodes:
+            if ep.get("reward") != 1.0 or isinstance(ep["reward"], bool):
+                self._decisions["unsolved"] += 1
+                continue
+            if not valid_source:
+                reject("invalid_source")
+                continue
+            decision = assess_replay(
+                task, ep, self.tokenizer, max_episode_tokens=self.max_episode_tokens,
+                step=step, rollout_round=rollout_round,
+            )
+            if not decision.accepted:
+                reject(decision.reason)
+                continue
+            candidate = {
+                "key": self._task_key(task), "track": task["rl_track"],
+                "prompt_style": int(task.get("prompt_style") or 0), "tool_calls": ep["tool_calls"],
+                "input_ids": ep["input_ids"].copy(), "target_mask": decision.target_mask,
+                "evidence": decision.evidence,
+            }
+            candidate.update(replay_metadata(
+                task, candidate, step=step, rollout_round=rollout_round,
+                recovered=decision.recovery, verified_process=decision.verified_process,
+            ))
+            if not self._valid_audited_entry(candidate):
+                reject("invalid_entry")
+                continue
+            self._decisions["accepted"] += 1
+            self._admitted[source] += 1
+            if best is not None:
+                self._retention["within_group_duplicate"] += 1
+            if best is None or self._quality(candidate) > self._quality(best):
+                best = candidate
+        if best is None:
+            return False
+
+        key = best["key"]
+        existing = self._entries.get(key)
+        if existing is not None and self._quality(best) <= self._quality(existing):
+            self._retention["kept_existing"] += 1
+            return False
+
+        contenders = self._entries
+        if existing is not None:
+            # Replacing a key frees its slot, but upgrading a FIFO row can add a
+            # third audited style. Compete against the other audited rows first.
+            contenders = {k: row for k, row in self._entries.items() if k != key and "evidence" in row}
+        victim = retention_victim(contenders, best, self.capacity)
+        if victim == key:
+            self._retention["rejected"] += 1
+            return False
+
+        self._retention["replaced" if existing is not None else "inserted"] += 1
+        retirements = [key] if existing is not None else []
+        if victim is not None:
+            retirements.append(victim)
+        for retired_key in retirements:
+            retired = self._entries.pop(retired_key)
+            self._retention["audited_retired" if "evidence" in retired else "legacy_retired"] += 1
+        self._entries[key] = best
+        return True
+
+    def take_round_metrics(self) -> dict[str, Any]:
+        eligible = [row for row in self._entries.values() if replay_eligible(row)]
+        metrics = {
+            "decisions": dict(self._decisions), "accepted_by_source": dict(self._admitted),
+            "quarantined_by_track": self._quarantined_by_track,
+            "quarantined_by_source": self._quarantined_by_source,
+            "retention": dict(self._retention), "legacy": len(self) - len(eligible),
+            "eligible": len(eligible), "distinct_tasks": len({base_task_id(row["key"]) for row in eligible}),
+            "recovered": sum(row["recovered"] for row in eligible), "draws": self._draws,
+        }
+        self._decisions.clear()
+        self._quarantined_by_track = {}
+        self._quarantined_by_source = {}
+        self._admitted.clear()
+        self._retention.clear()
+        self._draws = []
+        return metrics
+
     def sample_batch(
         self,
         rng: random.Random,
@@ -526,24 +706,42 @@ class VerifiedTrajectoryReplayBuffer:
     ) -> tuple[torch.Tensor, Any, Any, torch.Tensor] | None:
         if seq_len is None:
             seq_len = self.max_episode_tokens
-        remaining = seq_len
-        chosen: list[dict[str, Any]] = []
-        # A correct final value can accompany invalid reasoning. Transfer replay
-        # supplies checked math/STEM demonstrations separately. Keep the full FIFO.
         pool = list(self._entries.values())
-        if exclude_answer_only:
-            pool = [entry for entry in pool if entry["track"] not in {"math_tir", "stem_logic_long"}]
-        for draw in range(2):
-            pool = [entry for entry in pool if len(entry["input_ids"]) <= remaining]
-            if draw == 0 and stats is not None:
+        if self.stratified:
+            # Process-checked math/STEM is eligible even alongside transfer replay.
+            pool = [row for row in pool if replay_eligible(row) and len(row["input_ids"]) <= seq_len]
+            chosen = sample_stratified(pool, rng, seq_len)
+            for row in chosen:
+                task_id = base_task_id(row["key"])
+                source = self._source(self._tasks[task_id]) if self._tasks is not None else row["track"]
+                self._draws.append({
+                    "task_hash": hashlib.blake2b(task_id.encode(), digest_size=8).hexdigest(),
+                    "track": row["track"], "source": source, "family": row["family"],
+                    "tier": row["tier"], "length_bin": row["length_bin"], "step": row["step"],
+                    "rollout_round": row["rollout_round"], "recovered": row["recovered"],
+                    "verified_process": row["verified_process"], "kind": row["evidence"]["kind"],
+                    "masked_turns": len(row["evidence"]["masked_turns"]),
+                    "targets": sum(row["target_mask"][1:]),
+                })
+            if stats is not None:
                 stats["online_candidates"] = len(pool)
-            if not pool:
-                break
-            weights = [1 + self._priority(entry)[0] for entry in pool]
-            index = rng.choices(range(len(pool)), weights=weights, k=1)[0]
-            selected = pool.pop(index)
-            chosen.append(selected)
-            remaining -= len(selected["input_ids"])
+        else:
+            # Transfer replay supplies checked math/STEM demonstrations separately.
+            if exclude_answer_only:
+                pool = [entry for entry in pool if entry["track"] not in {"math_tir", "stem_logic_long"}]
+            remaining = seq_len
+            chosen = []
+            for draw in range(2):
+                pool = [entry for entry in pool if len(entry["input_ids"]) <= remaining]
+                if draw == 0 and stats is not None:
+                    stats["online_candidates"] = len(pool)
+                if not pool:
+                    break
+                weights = [1 + self._priority(entry)[0] for entry in pool]
+                index = rng.choices(range(len(pool)), weights=weights, k=1)[0]
+                selected = pool.pop(index)
+                chosen.append(selected)
+                remaining -= len(selected["input_ids"])
         if stats is not None:
             stats["online_sampled"] = len(chosen)
         if not chosen:
@@ -570,21 +768,55 @@ class VerifiedTrajectoryReplayBuffer:
         return inp_gpu, packed_b, schedule_b, tgt_gpu
 
     def state_dict(self) -> list[dict[str, Any]]:
-        return list(self._entries.values())
+        rows = list(self._entries.values())
+        return deepcopy(rows) if self.stratified else rows
 
-    def load_state_dict(self, state: Any, *, strict: bool = False) -> None:
+    def load_state_dict(
+        self, state: Any, *, strict: bool = False, step: int | None = None, rollout_round: int | None = None,
+    ) -> None:
         restored: dict[str, dict[str, Any]] = {}
+        audited_by_task: Counter[str] = Counter()
+        strict = strict or self.stratified
         if not isinstance(state, list):
             if strict:
                 raise ValueError("missing verified replay checkpoint")
             self._entries.clear()
             return
+        if not self.stratified and any(
+            isinstance(item, dict) and ("evidence" in item or REPLAY_METADATA_FIELDS.intersection(item))
+            for item in state
+        ):
+            raise ValueError("annotated online replay cannot be restored as FIFO")
+        if strict and len(state) > self.capacity:
+            raise ValueError("verified replay would lose entries on resume; check capacity")
         for item in state[-self.capacity :]:
             if not isinstance(item, dict):
+                continue
+            if self.stratified and item.keys() != self._FIFO_FIELDS:
+                if (
+                    not self._valid_audited_entry(item)
+                    or (step is not None and item["step"] > step)
+                    or (rollout_round is not None and item["rollout_round"] > rollout_round)
+                ):
+                    raise ValueError("invalid verified replay entry, evidence, training source or clock")
+                task_id = base_task_id(item["key"])
+                audited_by_task[task_id] += 1
+                if audited_by_task[task_id] > 2:
+                    raise ValueError("more than two audited online replay entries for one task")
+                restored[item["key"]] = deepcopy(item)
                 continue
             key = str(item.get("key") or "")
             ids = item.get("input_ids")
             mask = item.get("target_mask")
+            if self.stratified and (
+                not isinstance(item["key"], str) or not item["key"].strip()
+                or item["track"] not in RL_V3_TRACKS
+                or type(item["prompt_style"]) is not int or item["prompt_style"] not in (0, 1, 2)
+                or type(item["tool_calls"]) is not int or item["tool_calls"] < 0
+                or not isinstance(ids, list) or any(type(i) is not int or not 0 <= i < VOCAB for i in ids)
+                or not isinstance(mask, list) or any(type(flag) is not bool for flag in mask)
+            ):
+                raise ValueError("invalid legacy online replay entry")
             if (
                 key
                 and isinstance(ids, list)
@@ -788,17 +1020,16 @@ def _run_wave_ppo_updates(
             mb["group_index"] = group_index
             packed_groups.append(mb)
 
+    stratified_online = verified_replay is not None and verified_replay.stratified
+    online_enabled = verified_replay is not None and verified_replay_weight > 0.0 and verified_replay.has_candidates()
     replay_enabled = (
         (sft_replay is not None and sft_replay_weight > 0.0)
         or (cpt_replay is not None and cpt_replay_weight > 0.0)
-        or (
-            verified_replay is not None
-            and len(verified_replay) > 0
-            and verified_replay_weight > 0.0
-        )
+        or online_enabled
     )
+    online_stats = {"online_candidates": 0.0, "online_sampled": 0.0} if stratified_online else {}
     if not packed_groups and not replay_enabled:
-        return 0.0, 0.0, 0.0, False, {}
+        return 0.0, 0.0, 0.0, False, online_stats
 
     if packed_groups and policy_reference_tokens <= 0:
         raise ValueError("policy_reference_tokens must be positive")
@@ -828,7 +1059,7 @@ def _run_wave_ppo_updates(
         if packed_groups else 1.0
     )
     replay_ce: dict[str, float] = {}
-    agg_metrics: dict[str, float] = {}
+    agg_metrics: dict[str, float] = dict(online_stats)
     if packed_groups:
         agg_metrics["policy_scale"] = policy_scale
     has_replay_ctx = hasattr(engine, "sweep2_replay_context")
@@ -915,7 +1146,7 @@ def _run_wave_ppo_updates(
             optimizer.zero_grad(set_to_none=True)
             if did_any_update:
                 break
-            return 0.0, 0.0, 0.0, False, {"mis_drop_frac": 1.0, "effective_groups": 0.0}
+            return 0.0, 0.0, 0.0, False, {**online_stats, "mis_drop_frac": 1.0, "effective_groups": 0.0}
 
         # Apply anti-forgetting SFT/CPT replay once per wave (on PPO epoch 0)
         if ep_i == 0:
@@ -955,13 +1186,11 @@ def _run_wave_ppo_updates(
                     replay_ce["cpt_ce"] = float(closs.item())
                     has_obj = True
 
-            if (
-                verified_replay is not None
-                and len(verified_replay) > 0
-                and verified_replay_weight > 0.0
-            ):
+            if online_enabled:
                 sample_options = {}
-                if getattr(targeted_replay, "has_transfer", False) is True:
+                if stratified_online:
+                    sample_options = {"stats": agg_metrics}
+                elif getattr(targeted_replay, "has_transfer", False) is True:
                     sample_options = {"exclude_answer_only": True, "stats": agg_metrics}
                 v_batch = verified_replay.sample_batch(
                     replay_rng or random.Random(kl_probe_seed),
@@ -1184,12 +1413,15 @@ def _save_rl_checkpoint(
     }
     with tempfile.TemporaryDirectory(prefix=f".{ckpt_dir.name}-", dir=out_dir) as temporary:
         staging = Path(temporary)
+        manifest_meta = {"sampler": type(sampler).__name__, "rollout_round": train_state["rollout_round"]}
+        if (round_state or {}).get("verified_replay_config", {}).get("stratified_online_replay"):
+            manifest_meta["stratified_online_replay"] = True
         n_tensors = _export_414_safetensors(
             engine,
             staging,
             step=step,
             bridge_parent=bridge_parent,
-            extra_meta={"sampler": type(sampler).__name__, "rollout_round": train_state["rollout_round"]},
+            extra_meta=manifest_meta,
         )
         (staging / "sampler_state.json").write_bytes(sampler_bytes)
         if warp_anchor is not None:
@@ -1272,6 +1504,34 @@ def _build_task_sampler(
     return sampler
 
 
+def _resolve_stratified_online_replay(args: argparse.Namespace, round_state: dict[str, Any]) -> bool:
+    """Old checkpoints can opt in. Once enabled, the admission policy is sticky."""
+    config = round_state.get("verified_replay_config", {})
+    if not isinstance(config, dict):
+        raise ValueError("invalid verified replay configuration")
+    if "verified_replay_config" in round_state:
+        fields = {"capacity", "max_episode_tokens"}
+        if (
+            config.keys() not in (fields, fields | {"stratified_online_replay"})
+            or type(config["capacity"]) is not int or config["capacity"] <= 0
+            or type(config["max_episode_tokens"]) is not int or config["max_episode_tokens"] < 256
+            or type(config.get("stratified_online_replay", False)) is not bool
+        ):
+            raise ValueError("invalid verified replay configuration")
+    saved = config.get("stratified_online_replay", False)
+    requested = getattr(args, "stratified_online_replay", None)
+    if saved and requested is False:
+        raise ValueError("cannot disable stratified online replay on resume")
+    rows = round_state.get("verified_replay", [])
+    if not isinstance(rows, list):
+        raise ValueError("invalid verified replay checkpoint")
+    if not saved and any(
+        isinstance(row, dict) and ("evidence" in row or REPLAY_METADATA_FIELDS.intersection(row)) for row in rows
+    ):
+        raise ValueError("annotated online replay entries require the saved stratified replay configuration")
+    return saved or requested is True
+
+
 def _check_verified_resume(args: argparse.Namespace, state: dict[str, Any]) -> None:
     """A weights-only or partial recovery would change the learning trajectory."""
     required = ["step", "rollout_round", "optimizer", "kl_controller", "python_rng", "torch_rng", "metadata"]
@@ -1301,7 +1561,10 @@ def _check_verified_resume(args: argparse.Namespace, state: dict[str, Any]) -> N
         or metadata.get("rollout_round", state["rollout_round"]) != state["rollout_round"]
     ):
         raise ValueError("RL checkpoint manifest disagrees with the training state")
-    replay_config = round_state.get("verified_replay_config")
+    _resolve_stratified_online_replay(args, round_state)
+    replay_config = round_state.get("verified_replay_config", {})
+    if metadata.get("stratified_online_replay", False) is not replay_config.get("stratified_online_replay", False):
+        raise ValueError("RL checkpoint manifest disagrees with stratified online replay configuration")
     if replay_config and (
         replay_config["capacity"] != args.verified_rl_buffer_size
         or replay_config["max_episode_tokens"] != args.max_episode_tokens
@@ -1523,6 +1786,10 @@ def main() -> None:
         help="CE replay weight on online kernel/sandbox-verified RL trajectories (0 disables).",
     )
     parser.add_argument(
+        "--stratified-online-replay", action=argparse.BooleanOptionalAction, default=None,
+        help="Audit new online CE trajectories and stratify retention and draws. Inherited on resume.",
+    )
+    parser.add_argument(
         "--verified-rl-buffer-size",
         type=int,
         default=128,
@@ -1705,12 +1972,12 @@ def main() -> None:
         item.num_loops == 4 and item.early_stop_eps > 0 for item in k_schedule
     ):
         parser.error("--adaptive-graph-stop-k3 requires an Adaptive-K schedule entry with K_max=4 and eps > 0")
-    if (
-        args.sft_replay_weight < 0.0
-        or args.cpt_replay_weight < 0.0
-        or args.verified_rl_replay_weight < 0.0
-    ):
-        parser.error("replay weights must be non-negative")
+    if any(not math.isfinite(w) or w < 0 for w in (
+        args.sft_replay_weight, args.cpt_replay_weight, args.verified_rl_replay_weight,
+    )):
+        parser.error("replay weights must be finite and non-negative")
+    if args.verified_rl_buffer_size < 1:
+        parser.error("--verified-rl-buffer-size must be positive")
     if args.sft_replay_weight > 0.0 and not (args.sft_v3_dir / "manifest.json").is_file():
         parser.error(f"SFT replay requested but corpus manifest is missing under: {args.sft_v3_dir}")
     if args.cpt_replay_weight > 0.0 and not (args.cpt_dir / "manifest.json").is_file():
@@ -1768,6 +2035,15 @@ def main() -> None:
             _check_verified_resume(args, state)
         round_state = state.get("round_state") or {}
 
+    args.stratified_online_replay = _resolve_stratified_online_replay(args, round_state)
+    if args.stratified_online_replay and args.admitted_rl_dir is None:
+        parser.error("--stratified-online-replay requires a verified training split via --admitted-rl-dir")
+    migrate_online_replay = (
+        args.resume_checkpoint is not None
+        and args.stratified_online_replay
+        and not round_state.get("verified_replay_config", {}).get("stratified_online_replay", False)
+    )
+
     saved_budget = round_state.get("turn_budget", {})
     if args.turn_budget_policy is None:
         args.turn_budget_policy = saved_budget.get("policy", "fixed")
@@ -1822,16 +2098,6 @@ def main() -> None:
         if not isinstance(sampler, StratifiedCompetenceRLSampler) or not sampler.admitted or targeted_replay is None:
             parser.error("--replay-practice requires a verified stratified curriculum and targeted replay")
         practice = sampler.enable_replay_practice(targeted_replay.pools, saved_practice)
-    verified_replay = VerifiedTrajectoryReplayBuffer(
-        capacity=args.verified_rl_buffer_size,
-        max_episode_tokens=args.max_episode_tokens,
-    )
-    verified_replay.load_state_dict(
-        round_state.get("verified_replay", []), strict=args.admitted_rl_dir is not None,
-    )
-    if args.admitted_rl_dir is not None and len(verified_replay):
-        verified_replay.check_eval_disjoint(args.admitted_rl_dir / "eval.jsonl")
-
     runtime.configure_torch(torch)
     bridge_parent = args.omni_bridge_parent or args.init_checkpoint
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -1848,6 +2114,18 @@ def main() -> None:
         str(args.tokenizer_dir), trust_remote_code=True, local_files_only=True,
     )
     validate_rl_tokenizer(tok, args.tokenizer_dir)
+    verified_replay = VerifiedTrajectoryReplayBuffer(
+        capacity=args.verified_rl_buffer_size, max_episode_tokens=args.max_episode_tokens,
+        stratified=args.stratified_online_replay, tokenizer=tok,
+        train_tasks=sampler.tasks if args.stratified_online_replay else None,
+    )
+    verified_replay.load_state_dict(
+        round_state.get("verified_replay", []), strict=args.admitted_rl_dir is not None,
+        step=state["step"] if state is not None else None,
+        rollout_round=state.get("rollout_round") if state is not None else None,
+    )
+    if args.admitted_rl_dir is not None and len(verified_replay):
+        verified_replay.check_eval_disjoint(args.admitted_rl_dir / "eval.jsonl")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = args.out_dir / "metrics.jsonl"
 
@@ -2025,6 +2303,7 @@ def main() -> None:
                 "verified_replay_config": {
                     "capacity": verified_replay.capacity,
                     "max_episode_tokens": verified_replay.max_episode_tokens,
+                    **({"stratified_online_replay": True} if verified_replay.stratified else {}),
                 },
                 "total_generated": total_generated,
                 "total_effective": total_effective,
@@ -2133,7 +2412,7 @@ def main() -> None:
                     sampler.record_outcome(t_obj, rew)
                     if targeted_replay is not None:
                         targeted_replay.record_outcome(t_obj, rew)
-                    verified_replay.consider_group(t_obj, grp)
+                    verified_replay.consider_group(t_obj, grp, step=step, rollout_round=rollout_round)
                     ep_advs, turn_advs, sig = compute_turn_credit_advantages(
                         rew,
                         grp,
@@ -2347,6 +2626,8 @@ def main() -> None:
             if "online_candidates" in step_metrics:
                 log_rec["online_candidates"] = int(step_metrics["online_candidates"])
                 log_rec["online_sampled"] = int(step_metrics["online_sampled"])
+            if verified_replay.stratified:
+                log_rec["online_replay"] = verified_replay.take_round_metrics()
             if targeted_replay is not None and did_update:
                 log_rec["targeted_replay"] = targeted_replay.last_batch
                 if practice is not None and "sft_ce" in step_metrics:
@@ -2392,7 +2673,9 @@ def main() -> None:
                 )
             save_by_step = policy_updated and (step == 1 or step % args.save_every == 0)
             save_by_round = args.save_every_rounds > 0 and rollout_round - last_saved_round >= args.save_every_rounds
-            first_migrated_round = (args.migrate_curriculum or args.extend_targeted_replay) and rollout_round == start_round + 1
+            first_migrated_round = rollout_round == start_round + 1 and (
+                args.migrate_curriculum or args.extend_targeted_replay or migrate_online_replay
+            )
             save_for_eval = policy_updated and evaluation_due()
             if save_by_step or save_by_round or first_migrated_round or save_for_eval:
                 checkpoint = save_progress()

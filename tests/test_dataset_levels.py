@@ -3,10 +3,14 @@
 """Regression tests for exposure attribution and self-reported task levels."""
 
 from collections import Counter
+from copy import deepcopy
 from hashlib import blake2b
+import json
+import sys
 
 import pytest
 
+from tools import audit_dataset_levels as audit
 from tools.audit_dataset_levels import (
     exposure,
     first_row_weight,
@@ -165,3 +169,265 @@ def test_identified_groups_are_distinct_from_scheduled_practice_and_all_high_sou
     assert result["scheduled_practice_by_level"] == {"L5": sample}
     assert result["l4_l6_proxy_lower"] == result["l4_l6_proxy_upper"] == row["by_source"]["source"]
     assert result["targeted_logged_batches"] == {"unindexed": 1}
+
+
+@pytest.fixture
+def replay_window():
+    # Use the real draw schedule with small in-memory pools and no tokenizer or model.
+    replay = object.__new__(audit.TargetedReplay)
+    replay.content_sha256 = "a" * 64
+    replay.max_failure_tokens = 256
+    replay.has_transfer = False
+    replay.draws = 0
+    replay.cursors = {"sft_math": 0, "cpt_math": 0}
+    sft = {"tokens": 10, "supervised_ranges": [[2, 5]], "source": "sft"}
+    replay.pools = {"sft_math": [sft, sft, sft], "cpt_math": [{"tokens": 8, "source": "cpt"}]}
+    replay.excluded_indices = {"sft_math": {1}, "cpt_math": set()}
+    common = dict(
+        content_sha256=replay.content_sha256, max_failure_tokens=256, draw=13,
+        successors_sha256="d" * 64, cursor_before=0, cursor_after=0,
+    )
+    row = {
+        "rollout_round": 10, "step": 7, "updated": 1, "replay_only_update": 0,
+        "total_groups": 0, "by_source": {}, "curriculum": {}, "sft_ce": 0.5, "cpt_ce": 0.3,
+        "general_replay_filter": {"content_sha256": "b" * 64, "used": False},
+        "targeted_replay": {
+            "sft_math": dict(common, examples=2, tokens=20, targets=6, indices=[0, 2], sources=["sft"],
+                             skipped_indices=[1], visited_indices=[0, 1, 2]),
+            "cpt_math": dict(common, examples=1, tokens=8, targets=7, indices=[0], sources=["cpt"],
+                             skipped_indices=[]),
+        },
+    }
+    return row, dict(filter_sha256="b" * 64, replay=replay)
+
+
+@pytest.mark.parametrize("changes", [
+    {"content_sha256": "c" * 64}, {"max_failure_tokens": 255}, {"max_failure_tokens": 256.0},
+    {"indices": None}, {"indices": [0]}, {"indices": [0, 0]}, {"indices": [0, 1]},
+    {"indices": [0, 3]}, {"indices": [-1, 0]}, {"indices": [False, 2]}, {"indices": [0, 2.0]},
+    {"examples": 2.0}, {"tokens": 21}, {"targets": 5},
+    {"cursor_before": 1}, {"cursor_after": 4}, {"cursor_after": False},
+    {"skipped_indices": []}, {"visited_indices": [0, 1, 1, 2]},
+])
+def test_damaged_targeted_replay_is_rejected(replay_window, changes):
+    row, binding = replay_window
+    row["targeted_replay"]["sft_math"].update(changes)
+    with pytest.raises(ValueError, match="sft_math at round 10"):
+        exposure([row], {}, **binding)
+
+
+@pytest.mark.parametrize("missing", ["sft_math", "cpt_math"])
+def test_one_pool_cannot_stand_in_for_a_complete_draw(replay_window, missing):
+    row, binding = replay_window
+    del row["targeted_replay"][missing]
+    with pytest.raises(ValueError, match="pool pairing"):
+        exposure([row], {}, **binding)
+
+
+def test_in_range_cursor_must_still_permit_a_single_cycle(replay_window):
+    row, binding = replay_window
+    row["targeted_replay"]["sft_math"]["cursor_after"] = 2
+    with pytest.raises(ValueError, match="multiple replay predecessors"):
+        exposure([row], {}, **binding)
+
+
+def test_draw_order_and_pool_cursors_span_intervening_draws(replay_window):
+    row, binding = replay_window
+    replay = binding["replay"]
+    rows = [deepcopy(row) for _ in range(5)]
+    for offset, rec in enumerate(rows):
+        rec["rollout_round"] += offset
+        rec["step"] += offset
+        if offset % 2:
+            rec["targeted_replay"] = {}
+            rec["general_replay_filter"]["used"] = True
+        for batch in rec["targeted_replay"].values():
+            batch["draw"] += offset
+    middle = rows[2]["targeted_replay"]
+    for source, name in (("sft_math", "sft_retry"), ("cpt_math", "cpt_patch")):
+        replay.pools[name] = replay.pools[source]
+        replay.excluded_indices[name] = replay.excluded_indices[source]
+        middle[name] = middle.pop(source)
+    assert exposure(rows, {}, **binding)["targeted_logged_batches"] == {"indexed": 6}
+    final = rows[-1]["targeted_replay"]["sft_math"]
+    final.update(cursor_before=2, cursor_after=2, visited_indices=[2, 0, 1], indices=[2, 0])
+    # Rotating a complete cycle is valid on its own, but breaks the earlier cursor.
+    assert exposure(rows[-1:], {}, **binding)["targeted_logged_batches"] == {"indexed": 2}
+    with pytest.raises(ValueError, match="discontinuous cursor"):
+        exposure(rows, {}, **binding)
+    assert replay.draws == 0 and replay.cursors == {"sft_math": 0, "cpt_math": 0}
+
+
+def test_sparse_draws_use_the_logged_schedule_and_local_cursors(replay_window):
+    row, binding = replay_window
+    replay = binding["replay"]
+    replay.has_transfer = True
+    replay.all_wrong = {"science": 0}
+    idle = dict(row, rollout_round=11, updated=0)
+    del idle["targeted_replay"], idle["sft_ce"], idle["cpt_ce"]
+    first = dict(row, targeted_replay={},
+                 general_replay_filter=dict(row["general_replay_filter"], used=True))
+    # Draw 17 is adaptive, and the trigger is absent from metrics. Both topics are legal.
+    adaptive = deepcopy(row)
+    adaptive.update(rollout_round=12, updated=0, replay_only_update=1)
+    for batch in adaptive["targeted_replay"].values():
+        batch["draw"] = 17
+    for subset in ([adaptive], [first, idle, adaptive]):
+        assert exposure(subset, {}, **binding)["targeted_logged_batches"] == {"indexed": 2}
+    for prefix in ("sft", "cpt"):
+        name = f"{prefix}_science"
+        source = f"{prefix}_math"
+        replay.pools[name] = replay.pools[source]
+        replay.excluded_indices[name] = replay.excluded_indices[source]
+        adaptive["targeted_replay"][name] = adaptive["targeted_replay"].pop(source)
+    result = exposure([adaptive], {}, **binding)
+    assert result["targeted_examples_by_pool"] == {"sft_science": 2, "cpt_science": 1}
+    assert replay.draws == 0 and replay.cursors == {"sft_math": 0, "cpt_math": 0}
+
+
+@pytest.mark.parametrize("changes", [
+    {"tokens": []}, {"targets": []}, {"tokens": 0}, {"targets": 0},
+    {"tokens": 4097}, {"targets": 1.0}, {"tokens": True}, {"targets": False},
+    {"tokens": 4, "targets": 3}, {"kinds": {"retry": True}}, {"kinds": {"retry": 3}},
+])
+def test_legacy_optional_counts_must_be_valid_when_present(replay_window, changes):
+    row, binding = replay_window
+    del row["general_replay_filter"]
+    row["targeted_replay"] = {"sft_math": dict(examples=2, **changes)}
+    with pytest.raises(ValueError, match="legacy replay"):
+        exposure([row], {}, allow_legacy=True, **binding)
+
+
+def test_legacy_cpt_target_count_excludes_one_token_per_document(replay_window):
+    row, binding = replay_window
+    del row["general_replay_filter"]
+    sft = dict(examples=2, tokens=20, targets=6, kinds={"retry": 1})
+    cpt = dict(examples=2, tokens=16, targets=14)
+    row["targeted_replay"] = {"sft_math": sft, "cpt_math": cpt}
+    result = exposure([row], {}, allow_legacy=True, **binding)
+    assert result["targeted_logged_batches"] == {"unindexed": 2}
+    cpt["targets"] = 13
+    with pytest.raises(ValueError, match="legacy replay counts in cpt_math"):
+        exposure([row], {}, allow_legacy=True, **binding)
+
+
+def test_filter_usage_distinguishes_general_targeted_and_idle_rounds(replay_window):
+    row, binding = replay_window
+    general = row["general_replay_filter"]
+    for value in (True, 0, None):
+        general["used"] = value
+        with pytest.raises(ValueError, match="usage mismatch"):
+            exposure([row], {}, **binding)
+    general["used"] = False
+    row["targeted_replay"] = {}
+    with pytest.raises(ValueError, match="usage mismatch"):
+        exposure([row], {}, **binding)
+    general["used"] = True
+    assert exposure([row], {}, **binding)["replay_binding"]["targeted_replay"] == "no_batches"
+    general["used"] = False
+    row["updated"] = 0
+    del row["sft_ce"], row["cpt_ce"], row["targeted_replay"]
+    assert exposure([row], {}, **binding)["replay_binding"]["targeted_replay"] == "no_batches"
+
+
+def test_consecutive_general_draws_fail_before_any_indexed_batch(replay_window):
+    row, binding = replay_window
+    general = dict(row, targeted_replay={},
+                   general_replay_filter=dict(row["general_replay_filter"], used=True))
+    idle = dict(row, rollout_round=11, updated=0)
+    del idle["targeted_replay"], idle["sft_ce"], idle["cpt_ce"]
+    assert exposure([general, idle], {}, **binding)["replay_binding"]["targeted_replay"] == "no_batches"
+    for prefix in ([general], [general, idle]):
+        last = dict(general, rollout_round=10 + len(prefix), step=8)
+        with pytest.raises(ValueError, match="Consecutive general replay draws"):
+            exposure([*prefix, last], {}, **binding)
+
+
+@pytest.mark.parametrize("general", [False, True])
+@pytest.mark.parametrize("field", ["sft_ce", "cpt_ce"])
+def test_versioned_draws_require_finite_nonnegative_losses(replay_window, general, field):
+    row, binding = replay_window
+    if general:
+        row["targeted_replay"] = {}
+        row["general_replay_filter"]["used"] = True
+    del row[field]
+    with pytest.raises(ValueError, match=field):
+        exposure([row], {}, **binding)
+    for value in (None, True, "0", [], -0.1, float("inf"), float("nan"), 10**400):
+        row[field] = value
+        with pytest.raises(ValueError, match=field):
+            exposure([row], {}, **binding)
+    row[field] = 0
+    assert exposure([row], {}, **binding)["counts"]["rounds"] == 1
+
+
+def test_missing_draw_and_idle_round_cannot_be_interchanged(replay_window):
+    row, binding = replay_window
+    del row["targeted_replay"], row["sft_ce"], row["cpt_ce"]
+    with pytest.raises(ValueError, match="Inconsistent replay draw"):
+        exposure([row], {}, **binding)
+    row["updated"] = 0
+    assert exposure([row], {}, **binding)["counts"]["updates"] == 0
+    row["cpt_ce"] = 1.0
+    with pytest.raises(ValueError, match="Unexpected cpt_ce"):
+        exposure([row], {}, **binding)
+
+
+def test_only_fully_unversioned_legacy_windows_can_be_unbound(replay_window):
+    row, binding = replay_window
+    legacy = dict(row, rollout_round=9, targeted_replay={"sft_math": {"examples": 2}})
+    del legacy["general_replay_filter"], legacy["sft_ce"], legacy["cpt_ce"]
+    with pytest.raises(ValueError, match="Missing general replay filter"):
+        exposure([legacy], {}, **binding)
+    binding["allow_legacy"] = True
+    result = exposure([legacy], {}, **binding)
+    assert result["replay_binding"] == {
+        "general_filter": "unbound_legacy", "targeted_replay": "unbound_legacy",
+    }
+    with pytest.raises(ValueError, match="Mixed legacy"):
+        exposure([legacy, row], {}, **binding)
+    for field in ("indices", "content_sha256", "max_failure_tokens"):
+        batch = row["targeted_replay"]["sft_math"]
+        value = batch.pop(field)
+        with pytest.raises(ValueError, match="sft_math at round 10"):
+            exposure([row], {}, **binding)
+        batch[field] = value
+        legacy["targeted_replay"]["sft_math"] = {"examples": 2, field: value}
+        with pytest.raises(ValueError, match="without filter"):
+            exposure([legacy], {}, **binding)
+    row["general_replay_filter"] = None
+    with pytest.raises(ValueError, match="filter mismatch"):
+        exposure([row], {}, **binding)
+
+
+def test_cli_binds_filter_on_targeted_draws_only_inside_window(tmp_path, replay_window, monkeypatch):
+    row, binding = replay_window
+    previous = dict(row, rollout_round=9, step=6, targeted_replay={},
+                    general_replay_filter={"content_sha256": "c" * 64, "used": True})
+    metrics = tmp_path / "metrics.jsonl"
+    metrics.write_text("".join(json.dumps(rec) + "\n" for rec in (previous, row)))
+    out = tmp_path / "out"
+    (tmp_path / "manifest.json").write_bytes(b"{}")
+    digest = audit.file_sha256(tmp_path / "manifest.json")
+    replay = binding["replay"]
+    refs = {"v7": {"manifest_sha256": digest}, "r14": {"content_sha256": replay.content_sha256}}
+    manifest = {"content_sha256": "c" * 64, "references": {"sources": refs},
+                "inputs": {"sft": {"manifest.json": digest}}}
+    monkeypatch.setattr(audit, "read_filter", lambda path: (manifest, {}))
+    monkeypatch.setattr(audit, "TargetedReplay", lambda *args, **kwargs: replay)
+    monkeypatch.setattr(audit, "rl_inventory", lambda path: ({"advanced_math": {}}, {}))
+    monkeypatch.setattr(audit, "targeted_inventory", lambda *args, **kwargs: {})
+    monkeypatch.setattr(audit, "sft_summary", lambda *args: {})
+    argv = ["levels", "--metrics", str(metrics), "--start-round", "10", "--end-round", "10",
+            "--out-dir", str(out)]
+    for option in ("rl", "targeted-replay", "sft", "filter", "cache"):
+        argv.extend([f"--{option}-dir", str(tmp_path)])
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(ValueError, match="filter mismatch at round 10"):
+        audit.main()
+    assert not out.exists()
+    manifest["content_sha256"] = binding["filter_sha256"]
+    audit.main()
+    report = json.loads((out / "summary.json").read_bytes())["exposure"]
+    assert report["targeted_logged_batches"] == {"indexed": 2}
+    assert report["replay_binding"] == {"general_filter": "matched", "targeted_replay": "matched"}

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import Counter, defaultdict
+from copy import copy
 import gzip
 from hashlib import blake2b, sha256
 import json
@@ -26,10 +27,10 @@ import warnings
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.rl_v3.general_replay import BUCKETS, canonical, file_sha256
-from src.rl_v3.targeted_replay import TargetedReplay
+from src.rl_v3.targeted_replay import REPLAY_LIMIT, TargetedReplay
 from src.rl_v3.tasks import TIER_FILES, load_admitted_manifest
 from src.rlvr_verifiers import _lean_declarations, _lean_tokens
-from tools.analyze_replay_exposure import _window
+from tools.analyze_replay_exposure import _audit_indices, _check_pair, _check_partial_cycle, _window
 from tools.build_verified_rl_tasks import generated_task
 from tools.verified_rl_graph import validate_graph
 from tools.verified_rl_quantitative import validate_quantitative
@@ -482,7 +483,6 @@ def targeted_level(record: dict, tasks: dict, *, checked_layout: bool = False) -
 def _check_math_record(record: dict, task: dict, tokens) -> str:
     """Rebuild the admitted program, exact receipt, answer and both complete loss spans."""
     from src.rl_v3.envs import render_user_prompt_for_task, system_prompt_for_task
-    from src.rl_v3.targeted_replay import REPLAY_LIMIT
     from src.sft_loss_mask import encode_assistant_only_episode
     from tools.build_verified_rl_admission import _math_tokenizer
     from tools.phase2b_sources import format_tool_call_block
@@ -544,7 +544,148 @@ def targeted_inventory(replay: TargetedReplay, tasks: dict, *, advanced_math: bo
     return pools
 
 
-def exposure(rows, tasks: dict) -> dict:
+def _check_legacy_batch(name: str, batch: dict, rnd: int) -> None:
+    # Each episode needs at least one target. Its first token has no predictor.
+    where = f"{name} at round {rnd}"
+    if batch.keys() - {"sources", "examples", "tokens", "kinds", "targets"}:
+        raise ValueError(f"Unexpected targeted replay metadata without filter in {where}")
+    examples = batch.get("examples")
+    tokens = batch.get("tokens", REPLAY_LIMIT)
+    targets = batch.get("targets", examples)
+    if (
+        any(type(n) is not int for n in (examples, tokens, targets))
+        or not 0 < examples <= targets <= tokens - examples
+        or tokens > REPLAY_LIMIT
+        or (
+            name.startswith("cpt_")
+            and "tokens" in batch
+            and "targets" in batch
+            and targets != tokens - examples
+        )
+    ):
+        raise ValueError(f"Invalid legacy replay counts in {where}")
+    kinds = batch.get("kinds", {})
+    if (
+        not isinstance(kinds, dict)
+        or any(type(n) is not int or n <= 0 for n in kinds.values())
+        or sum(kinds.values()) > examples
+    ):
+        raise ValueError(f"Invalid legacy replay kind counts in {where}")
+
+
+class _ReplayBinding:
+    """Check one window without consuming the caller's replay stream."""
+
+    def __init__(self, replay: TargetedReplay, filter_sha256: str, allow_legacy: bool):
+        # _audit_indices advances the observed cursors. Share the immutable pools.
+        self.replay = copy(replay)
+        self.replay.cursors = {}
+        self.replay.draws = 0
+        self.filter_sha256 = filter_sha256
+        self.allow_legacy = allow_legacy
+        self.legacy = None
+        self.successors_sha256 = None
+        self.edges = defaultdict(dict)
+
+    def check(self, row: dict) -> None:
+        rnd = row["rollout_round"]
+        batches = row.get("targeted_replay", {})
+        if not isinstance(batches, dict):
+            raise ValueError(f"Invalid targeted replay at round {rnd}")
+        legacy = "general_replay_filter" not in row
+        if self.legacy is not None and self.legacy != legacy:
+            raise ValueError(f"Mixed legacy and versioned replay at round {rnd}")
+        self.legacy = legacy
+        for name, batch in batches.items():
+            if name not in self.replay.pools or not isinstance(batch, dict):
+                raise ValueError(f"Invalid targeted replay pool {name} at round {rnd}")
+        if legacy:
+            if not self.allow_legacy:
+                raise ValueError(f"Missing general replay filter at round {rnd}")
+            for name, batch in batches.items():
+                _check_legacy_batch(name, batch, rnd)
+            return
+
+        # The trainer logs the active filter even on targeted draws (used=false).
+        general = row["general_replay_filter"]
+        if not isinstance(general, dict) or general.get("content_sha256") != self.filter_sha256:
+            raise ValueError(f"General replay filter mismatch at round {rnd}")
+        has_draw = "targeted_replay" in row
+        if has_draw != bool(row["updated"] or row.get("replay_only_update")):
+            raise ValueError(f"Inconsistent replay draw at round {rnd}")
+        for field in ("sft_ce", "cpt_ce"):
+            if has_draw:
+                loss = row.get(field)
+                if type(loss) not in (int, float) or not 0 <= loss <= sys.float_info.max:
+                    raise ValueError(f"Missing or invalid {field} at round {rnd}")
+            elif field in row:
+                raise ValueError(f"Unexpected {field} on idle round {rnd}")
+        if general.get("used") is not (has_draw and not batches):
+            raise ValueError(f"General replay filter usage mismatch at round {rnd}")
+        if has_draw:
+            self._check_draw(batches, rnd)
+
+    def _check_draw(self, batches: dict, rnd: int) -> None:
+        # General draws have an empty dict. Idle rounds consume no draw.
+        self.replay.draws += 1
+        if self.successors_sha256 is None:
+            if not batches:
+                # Only the first draw may be general before an indexed pair anchors the order.
+                if self.replay.draws > 1:
+                    raise ValueError(f"Consecutive general replay draws at round {rnd}")
+                return
+            first = next(iter(batches.values()))
+            digest = first.get("successors_sha256")
+            draw = first.get("draw")
+            if (
+                not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or type(draw) is not int
+                or draw < self.replay.draws
+            ):
+                raise ValueError(
+                    f"Invalid initial replay draw or successor binding at round {rnd}"
+                )
+            self.successors_sha256 = digest
+            self.replay.draws = draw
+        _check_pair(self.replay, batches)
+        for name, batch in batches.items():
+            try:
+                expected = _audit_indices(
+                    self.replay, name, batch, self.edges[name], self.successors_sha256
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid targeted replay in {name} at round {rnd}: {exc}"
+                ) from exc
+            # Canonical JSON distinguishes bool, float and int even when Python equates them.
+            if canonical(expected) != canonical(batch):
+                raise ValueError(f"Targeted replay pack mismatch in {name} at round {rnd}")
+
+    def summary(self, has_batches: bool) -> dict:
+        for name, links in self.edges.items():
+            _check_partial_cycle(name, links, len(self.replay.pools[name]))
+        status = "unbound_legacy" if self.legacy else "matched"
+        return {
+            "general_filter": status,
+            "targeted_replay": status if has_batches else "no_batches",
+        }
+
+
+def exposure(
+    rows,
+    tasks: dict,
+    *,
+    filter_sha256: str | None = None,
+    replay: TargetedReplay | None = None,
+    allow_legacy: bool = False,
+) -> dict:
+    """Bind a CLI window to its inventories, allowing historical V6/R12 logs by request."""
+    if (filter_sha256 is None) != (replay is None):
+        raise ValueError("Replay binding requires both a filter digest and targeted replay")
+    binding = None
+    if replay is not None and filter_sha256 is not None:
+        binding = _ReplayBinding(replay, filter_sha256, allow_legacy)
     by_source = defaultdict(set)
     by_hash = {}
     for task, (source, level, track, template) in tasks.items():
@@ -565,6 +706,8 @@ def exposure(rows, tasks: dict) -> dict:
     online_ids = set()
     counts = Counter()
     for rec in rows:
+        if binding is not None:
+            binding.check(rec)
         counts["rounds"] += 1
         counts["updates"] += rec["updated"]
         balances = {
@@ -625,7 +768,7 @@ def exposure(rows, tasks: dict) -> dict:
             targeted_batches["indexed" if indexed else "unindexed"] += 1
     lower = sum((measured[level] for level in sorted(HIGH)), mixed_high)
     upper = lower + uncertain + measured[UNKNOWN]
-    return {
+    result = {
         "counts": counts,
         "distinct_identified_tasks": len(known_ids),
         "distinct_practice_tasks": len(practice_ids),
@@ -641,6 +784,9 @@ def exposure(rows, tasks: dict) -> dict:
         "targeted_examples_by_pool": targeted,
         "targeted_logged_batches": targeted_batches,
     }
+    if binding is not None and counts["rounds"]:
+        result["replay_binding"] = binding.summary(bool(targeted_batches))
+    return result
 
 
 def main() -> None:
@@ -672,7 +818,13 @@ def main() -> None:
     rl, tasks = rl_inventory(args.rl_dir)
     if ("advanced_math" in rl) != (rl_key == "v7"):
         raise ValueError("Advanced math inventory and filter references disagree")
-    telemetry = exposure(_window(args.metrics, args.start_round, args.end_round), tasks)
+    telemetry = exposure(
+        _window(args.metrics, args.start_round, args.end_round),
+        tasks,
+        filter_sha256=manifest["content_sha256"],
+        replay=replay,
+        allow_legacy=rl_key == "v6",
+    )
     targeted = targeted_inventory(replay, tasks, advanced_math=rl_key == "v7")
     sft = sft_summary(args.sft_dir, args.cache_dir, manifest, exclusions)
     summary = {

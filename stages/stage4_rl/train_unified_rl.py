@@ -76,6 +76,7 @@ from src.rl_v3.envs import (
     validate_rl_tokenizer,
 )
 from src.rl_v3.general_replay import GeneralReplayFilter, file_sha256
+from src.rl_v3.goedel_quarantine import GoedelReplayFilter
 from src.rl_v3.objectives import (
     DEFAULT_MIS_THRESHOLD,
     DEFAULT_SAPO_TAU_NEG,
@@ -1600,7 +1601,8 @@ def _check_replay_filter_resume(
     if actual != expected or type(actual.get("targeted_max_failure_tokens", 0)) is not int:
         raise ValueError("RL checkpoint manifest disagrees with replay filter configuration")
     directory = getattr(args, "general_replay_filter", None)
-    if directory is not None and "general_replay_filter" in expected and not getattr(args, "migrate_curriculum", False):
+    migrating = getattr(args, "migrate_curriculum", False) or getattr(args, "extend_general_replay_filter", False)
+    if directory is not None and "general_replay_filter" in expected and not migrating:
         if str(directory.resolve()) != expected["general_replay_filter"]["directory"]:
             raise ValueError("general replay filter directory changed across resume")
     limit = getattr(args, "targeted_max_failure_tokens", None)
@@ -1632,6 +1634,16 @@ def _load_general_replay_filter(
 ) -> tuple[GeneralReplayFilter | None, dict[str, str] | None]:
     saved = round_state.get("general_replay_filter")
     directory = getattr(args, "general_replay_filter", None)
+    admitted = getattr(args, "admitted_rl_dir", None)
+    extend = getattr(args, "extend_general_replay_filter", False)
+    if extend and (
+        saved is None or directory is None or directory.resolve() == Path(saved["directory"]).resolve()
+        or getattr(args, "resume_checkpoint", None) is None or getattr(args, "migrate_curriculum", False)
+        or getattr(args, "extend_targeted_replay", False) or admitted is None or args.rl_dir.resolve() != admitted.resolve()
+        or targeted_replay is None
+        or (round_state.get("targeted_replay") or {}).get("content_sha256") != targeted_replay.content_sha256
+    ):
+        raise ValueError("--extend-general-replay-filter requires a new index on the same V7/R14 checkpoint")
     if directory is None and saved is not None:
         directory = Path(saved["directory"])
     if directory is None:
@@ -1642,7 +1654,8 @@ def _load_general_replay_filter(
     if not (directory / "manifest.json").is_file():
         raise ValueError(f"general replay filter manifest missing under {directory}")
     corpus = dict(sft_dir=args.sft_v3_dir, cpt_dir=args.cpt_dir, tokenizer_dir=args.tokenizer_dir)
-    replay_filter = GeneralReplayFilter.load(directory, **corpus)
+    filter_type = GoedelReplayFilter if extend else GeneralReplayFilter
+    replay_filter = filter_type.load(directory, **corpus)
     references = replay_filter.manifest["references"]
     sources = references["sources"]
     advanced = "v7" in sources
@@ -1652,7 +1665,6 @@ def _load_general_replay_filter(
     if (targeted_replay is not None
             and targeted_replay.content_sha256 != sources[targeted_key]["content_sha256"]):
         raise ValueError("targeted replay changed since the general replay overlap audit")
-    admitted = getattr(args, "admitted_rl_dir", None)
     if admitted is not None and file_sha256(admitted / "manifest.json") != sources[rl_key]["manifest_sha256"]:
         raise ValueError("admitted RL tasks changed since the general replay overlap audit")
     if advanced:
@@ -1663,7 +1675,12 @@ def _load_general_replay_filter(
             or file_sha256(args.cpt_dir / "val_000.bin") != references["validation"]["cpt_sha256"]):
         raise ValueError("validation data changed since the general replay overlap audit")
     config = {"directory": str(directory), "content_sha256": replay_filter.content_sha256}
-    if saved is not None and saved != config:
+    if extend:
+        previous = GeneralReplayFilter.load(Path(saved["directory"]), **corpus)
+        if previous.content_sha256 != saved["content_sha256"]:
+            raise ValueError("Goedel quarantine parent changed since the checkpoint")
+        replay_filter.verify_quarantine(previous)
+    elif saved is not None and saved != config:
         if not advanced or not getattr(args, "migrate_curriculum", False) or saved["directory"] == str(directory):
             raise ValueError("general replay filter content changed across resume")
         previous = GeneralReplayFilter.load(Path(saved["directory"]), **corpus)
@@ -1913,7 +1930,11 @@ def main() -> None:
     parser.add_argument("--cpt-replay-weight", type=float, default=0.05)
     parser.add_argument(
         "--general-replay-filter", type=Path, metavar="DIR",
-        help="Filter ordinary SFT/CPT replay. Inherited on resume. Only --migrate-curriculum may extend the index.",
+        help="Filter ordinary SFT/CPT replay. Inherited on resume unless explicitly migrated or extended.",
+    )
+    parser.add_argument(
+        "--extend-general-replay-filter", action="store_true",
+        help="Apply the reviewed Goedel SFT exclusions once when resuming the same V7/R14 curriculum.",
     )
     parser.add_argument(
         "--targeted-replay-dir", type=Path,
@@ -2248,7 +2269,8 @@ def main() -> None:
     if replay_filter is not None:
         print(f"[general replay filter] {json.dumps(filter_config)}", flush=True)
     migrate_replay_filters = state is not None and (
-        (replay_filter is not None and "general_replay_filter" not in round_state)
+        args.extend_general_replay_filter
+        or (replay_filter is not None and "general_replay_filter" not in round_state)
         or (
             args.targeted_max_failure_tokens is not None
             and "max_failure_tokens" not in (round_state.get("targeted_replay") or {})

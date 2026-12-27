@@ -8,6 +8,8 @@ Set ATSA_RL_STRESS_CHECKPOINT to a complete RL step directory. Select 4 (default
 synthetic labels drive backward passes only. This test never writes a checkpoint.
 """
 
+from argparse import Namespace
+import json
 import math
 import os
 from pathlib import Path
@@ -20,11 +22,21 @@ from safetensors.torch import load_file
 import torch
 
 from src import runtime_config as runtime
-from src.cpt_streams import SFTv3ReplayStream, ShardTokenStream
+from src.cpt_streams import DEFAULT_EOS_ID, SFTv3ReplayStream, ShardTokenStream
 from src.rl_v3 import rollout
 from src.rl_v3.objectives import compute_turn_credit_advantages
+from src.rl_v3.targeted_replay import TargetedReplay
 from src.rlvr_core import HostWARPAnchorBuffer
-from stages.stage4_rl.train_unified_rl import VerifiedTrajectoryReplayBuffer, _run_wave_ppo_updates
+from stages.stage4_rl.train_unified_rl import (
+    VerifiedTrajectoryReplayBuffer,
+    _check_replay_filter_resume,
+    _load_general_replay_filter,
+    _run_wave_ppo_updates,
+)
+
+
+SFT_WEIGHT = 0.10
+CPT_WEIGHT = 0.05
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA source decode required")
@@ -102,6 +114,33 @@ def _full_wave(engine, *, task_count, prompt_size, turns):
     return episodes
 
 
+def _restore_stress_streams(checkpoint: Path, state: dict) -> tuple[SFTv3ReplayStream, ShardTokenStream]:
+    args = Namespace(
+        resume_checkpoint=checkpoint, eos_id=DEFAULT_EOS_ID,
+        sft_v3_dir=runtime.SFT_V3_DIR, cpt_dir=runtime.CPT_DIR, tokenizer_dir=runtime.DONOR_DIR,
+        sft_replay_weight=SFT_WEIGHT, cpt_replay_weight=CPT_WEIGHT,
+    )
+    manifest_path = checkpoint / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes()) if manifest_path.is_file() else {}
+    _check_replay_filter_resume(args, state, manifest.get("metadata", {}))
+
+    # Resolve the audited task release from the saved targeted pool. The stress
+    # wave itself always exercises ordinary SFT and CPT, regardless of draw parity.
+    saved = state.get("round_state") or {}
+    targeted = None
+    if "general_replay_filter" in saved:
+        targeted = TargetedReplay.restore(None, saved.get("targeted_replay"), DEFAULT_EOS_ID)
+        if targeted is not None:
+            release = json.loads((targeted.directory / "manifest.json").read_bytes())
+            args.admitted_rl_dir = Path(release["eval_jsonl"]).parent
+    replay_filter, _ = _load_general_replay_filter(args, saved, targeted)
+    sft = SFTv3ReplayStream(args.sft_v3_dir, args.tokenizer_dir, seed=state["metadata"]["seed"], replay_filter=replay_filter)
+    cpt = ShardTokenStream(args.cpt_dir, split="train", seq_len=4096, replay_filter=replay_filter)
+    sft.load_state_dict(state["sft_replay"])
+    cpt.load_state_dict(state["cpt_replay"])
+    return sft, cpt
+
+
 @pytest.mark.skipif(not os.environ.get("ATSA_RL_STRESS_CHECKPOINT"), reason="opt-in GPU stress")
 def test_production_12k_ppo_and_replay():
     checkpoint = Path(os.environ["ATSA_RL_STRESS_CHECKPOINT"])
@@ -116,10 +155,7 @@ def test_production_12k_ppo_and_replay():
     optimizer, _ = rollout.configure_rl_v3_optimizer(engine)
     state = torch.load(checkpoint / "train_state.pt", map_location="cpu", weights_only=False)
     optimizer.load_state_dict(state["optimizer"])
-    sft = SFTv3ReplayStream(runtime.SFT_V3_DIR, runtime.DONOR_DIR, seed=state["metadata"]["seed"])
-    sft.load_state_dict(state["sft_replay"])
-    cpt = ShardTokenStream(runtime.CPT_DIR, split="train", seq_len=4096)
-    cpt.load_state_dict(state["cpt_replay"])
+    sft, cpt = _restore_stress_streams(checkpoint, state)
     del state
     anchor = HostWARPAnchorBuffer(engine)
     try:
@@ -158,9 +194,9 @@ def test_production_12k_ppo_and_replay():
         torch.cuda.reset_peak_memory_stats(dev)
         policy_loss, tokens, replay_loss, updated, metrics = _run_wave_ppo_updates(
             engine, optimizer, [(group, advantages, turn_advantages)],
-            sft_replay=sft, sft_replay_weight=0.10, cpt_replay=cpt, cpt_replay_weight=0.05,
+            sft_replay=sft, sft_replay_weight=SFT_WEIGHT, cpt_replay=cpt, cpt_replay_weight=CPT_WEIGHT,
             verified_replay=replay, verified_replay_weight=0.05, replay_rng=random.Random(1),
-            eos_id=248044, clip_low=None, clip_high=None, dev=dev, warp_anchor=anchor,
+            eos_id=DEFAULT_EOS_ID, clip_low=None, clip_high=None, dev=dev, warp_anchor=anchor,
             loss_mode="sapo", dual_clip_c=3.0, kl_beta=0.02, kl_target=0.0,
             ppo_epochs=2, grad_clip_norm=1.0, kl_probe_episodes=group[:1],
         )
@@ -168,6 +204,7 @@ def test_production_12k_ppo_and_replay():
         anchor.wait_ema()
         assert updated and metrics["ppo_epochs_run"] == 2
         assert tokens == sum(sum(ep["target_mask"]) for ep in group)
+        assert {"sft_ce", "cpt_ce", "online_ce"} <= metrics.keys()
         assert metrics["grad_norm"] > 0 and replay_loss > 0
         assert all(math.isfinite(value) for value in [policy_loss, replay_loss, *metrics.values()])
         print(f"PPO tokens={tokens} replay_loss={replay_loss:.4f} "

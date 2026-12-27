@@ -36,7 +36,9 @@ from src.rl_v3.targeted_replay import (
 from src.rl_v3.tasks import MODEL_CHECK_KINDS, PAIRED_REPLAY_KINDS
 from src.rlvr_verifiers import _exact_final_value, extract_all_boxed
 from src.sft_loss_mask import IM_END, IM_START, encode_assistant_only_episode
-from tools.build_verified_rl import _canonical, _digest, _problem_keys, fingerprints
+from tools.build_verified_rl import (
+    _canonical, _digest, _problem_keys, _within, fingerprints, read_advanced_math_holdout, require_v6_manifest,
+)
 from tools.phase2b_sources import format_tool_call_block
 
 
@@ -566,7 +568,7 @@ _R10_MANIFEST_SHA256 = "59cc6675ff1a9eab58bddf84bd284fcfe8b4f277721d0121297d5ea3
 _R10_TOKENS_SHA256 = "9fc57fff39f16d1dce3483168bcdda566e1b835836c90bdb6f32aebe8fb4cfce"
 _R11_MANIFEST_SHA256 = "bf9e5ab9ae54edb16d1a6dba337f5e6338c3ced5177c6ad809ee8e9ec6653709"
 _R11_TOKENS_SHA256 = "be19c86acceacf508c9201b56f385c4d6cb5d545ce4b3efacaebfc4364eb9ed2"
-_V6_MANIFEST_SHA256 = "310eb9140bbd1d0868a79e62b3f5fa38fc2ce94fda4bc0d0b204c281753d889f"
+_R12_CONTENT_SHA256 = "31206d704d9d5d56d7807b26a55eda82e51ac5d777043fa18e56ba5963e2db51"
 
 
 def _pool_counts(pools: dict) -> dict:
@@ -752,11 +754,10 @@ def _check_calculations(additions: dict, base: TargetedReplay) -> None:
         raise ValueError(f"unexpected checked calculation replay counts: {counts}")
 
 
-def _require_project_extension(release: Path, previous: Path) -> None:
-    """Use the Git-only extension of the release that supplied the checked calculations."""
+def _require_training_extension(release: Path, previous: Path, *, count: int, eligible, label: str) -> tuple[dict, dict]:
+    """Check the entire prefix and the exact admitted suffix of every training tier."""
     from src.rl_v3.tasks import TIER_FILES, load_admitted_manifest
     from tools.build_verified_rl import FILES, _statistics
-    from tools.verified_rl_repairs import _eligible
 
     parent = load_admitted_manifest(previous)
     current = load_admitted_manifest(release)
@@ -764,7 +765,7 @@ def _require_project_extension(release: Path, previous: Path) -> None:
     if (set(parent["files"]) != set(FILES) or current["files"].keys() != parent["files"].keys()
             or extension.get("base_files") != parent["files"] or current["settings"] != parent["settings"]
             or current["files"]["eval.jsonl"] != parent["files"]["eval.jsonl"] or current["eval"] != parent["eval"]):
-        raise ValueError("expected the same base files, settings and fixed evaluation for project extension")
+        raise ValueError(f"expected the same base files, settings and fixed evaluation for {label} extension")
 
     # Preserve task order within every tier. A new manifest alone cannot attest to the old prefix.
     additions = []
@@ -772,15 +773,15 @@ def _require_project_extension(release: Path, previous: Path) -> None:
         with (previous / "train" / name).open("rb") as old, (release / "train" / name).open("rb") as new:
             for line in old:
                 if new.readline() != line:
-                    raise ValueError(f"project extension changed the original training rows in {name}")
+                    raise ValueError(f"{label} extension changed the original training rows in {name}")
             for task in map(json.loads, new):
-                if len(additions) >= 22 or not _eligible(task):
-                    raise ValueError(f"unexpected project extension task in {name}: {task['task_id']}")
+                if len(additions) >= count or not eligible(task):
+                    raise ValueError(f"unexpected {label} extension task in {name}: {task['task_id']}")
                 additions.append(task)
 
     added = _statistics(additions)
-    if len(additions) != 22 or extension.get("added") != added:
-        raise ValueError("expected the verified 22-project extension of the checked calculation source")
+    if len(additions) != count or extension.get("added") != added:
+        raise ValueError(f"expected the verified {count}-{label} extension")
     expected = {}
     for key, delta in added.items():
         prior = parent["train"][key]
@@ -788,11 +789,38 @@ def _require_project_extension(release: Path, previous: Path) -> None:
             expected[key] = dict(Counter(prior) + Counter(delta))
         else:
             expected[key] = prior + delta
-    if current["train"] != expected or expected["by_origin"].get("upstream_git_fix") != 80:
+    if current["train"] != expected:
+        raise ValueError(f"incorrect training statistics for {label} extension")
+    return parent, current
+
+
+def _require_project_extension(release: Path, previous: Path) -> None:
+    """Use the Git-only extension of the release that supplied the checked calculations."""
+    from tools.verified_rl_repairs import _eligible
+
+    _, current = _require_training_extension(release, previous, count=22, eligible=_eligible, label="project")
+    if current["train"]["by_origin"].get("upstream_git_fix") != 80:
         raise ValueError("incorrect training statistics for project extension")
 
 
+def _require_advanced_math_base(evaluation: Path, original: dict, base: TargetedReplay) -> list[dict]:
+    from tools.verified_rl_advanced_math import RL_COUNT, validate_advanced_math
+
+    if (base.content_sha256 != _R12_CONTENT_SHA256 or original.get("pools") != base.pools
+            or not isinstance(original.get("eval_jsonl"), str)):
+        raise ValueError("expected the complete R12 balanced model check replay")
+    parent_eval = Path(original["eval_jsonl"])
+    if parent_eval.name != "eval.jsonl" or evaluation.name != "eval.jsonl":
+        raise ValueError("advanced math requires the original fixed evaluation file")
+    parent, current = _require_training_extension(
+        evaluation.parent, parent_eval.parent, count=RL_COUNT, eligible=validate_advanced_math, label="advanced math",
+    )
+    require_v6_manifest(parent)
+    return read_advanced_math_holdout(evaluation.parent, current)
+
+
 _TOOL_LAYOUTS = {
+    "advanced_math": (2, (), None),
     "checked_calculation": (2, (), None),
     "correct_calculation": (3, (0,), "wrong_model"),
     "python_short": (2, (), None),
@@ -847,10 +875,7 @@ def _require_v6_base(evaluation: Path, original: dict, base: TargetedReplay, *, 
     for path in {evaluation, Path(parent_eval)}:
         if path.name != "eval.jsonl":
             raise ValueError("replay extension requires the V6 eval.jsonl")
-        manifest = load_admitted_manifest(path.parent)
-        parent = manifest.get("extension", {}).pop("base", None)
-        if not isinstance(parent, str) or not parent or _digest(_canonical(manifest)) != _V6_MANIFEST_SHA256:
-            raise ValueError("expected the complete V6 project training release")
+        require_v6_manifest(load_admitted_manifest(path.parent))
 
 
 def _fixed_fingerprints(release: Path) -> set:
@@ -906,16 +931,22 @@ def _write_program_repair(release: Path, base: TargetedReplay, tok, write) -> No
     _write_tool_examples(release, base, tok, write, _index_examples(release, examples), writers)
 
 
-def _index_examples(release: Path, examples) -> dict:
-    """Admit new problems outside V6 or exact copies of its selected Git tasks."""
+def _index_examples(release: Path, examples, *, probes=()) -> dict:
+    """Admit distinct problems or exact copies of selected Git training tasks."""
     from src.rl_v3.tasks import TIER_FILES
 
     held_out = _fixed_fingerprints(release)
+    for probe in probes:
+        held_out.update(fingerprints(probe))
     blocked = set()
     git_tasks = {}
     for filename in TIER_FILES.values():
         with (release / "train" / filename).open() as stream:
             for task in map(json.loads, stream):
+                # Training and demonstration instances share these seven families.
+                if task.get("source_kind") == "advanced_math":
+                    blocked.update(_within(fingerprints(task)))
+                    continue
                 blocked.add(("id", _digest(task["task_id"])))
                 blocked.update(_problem_keys(task["prompt"]))
                 if task.get("source_kind") == "upstream_git_fix":
@@ -934,7 +965,7 @@ def _index_examples(release: Path, examples) -> dict:
             if blocked.intersection(keys):
                 raise ValueError(f"duplicate replay problem: {instance}")
             # Instances in the same family deliberately share a template and question shape.
-            blocked.update(key for key in keys if key[0] not in ("template_id", "template_shape"))
+            blocked.update(_within(keys))
         expected[sample_id] = (pool, kind, task, error)
     return expected
 
@@ -979,6 +1010,16 @@ def _write_model_check(release: Path, base: TargetedReplay, tok, write) -> None:
     _write_tool_examples(release, base, tok, write, _index_examples(release, examples), writers, git_plans=plans)
 
 
+def _write_advanced_math(release: Path, base: TargetedReplay, tok, write, probes: list[dict]) -> None:
+    from tools.verified_rl_advanced_math import advanced_math_demos, write_advanced_math_demos
+
+    examples = [("sft_math", "advanced_math", task, None) for task in advanced_math_demos()]
+    if not examples or any(task.get("math_role") != "demo" for _, _, task, _ in examples):
+        raise ValueError("expected separately parameterized math demonstrations")
+    expected = _index_examples(release, examples, probes=probes)
+    _write_tool_examples(release, base, tok, write, expected, [write_advanced_math_demos])
+
+
 def _write_tool_examples(release, base, tok, write, expected, writers, *, git_plans=None) -> None:
     from src.rl_v3.rollout import task_turn_tokens
     from tools.verified_rl_repairs import _PROVENANCE
@@ -992,9 +1033,9 @@ def _write_tool_examples(release, base, tok, write, expected, writers, *, git_pl
             raise ValueError(f"invalid or repeated tool recovery instance: {instance}")
         target, kind, task, error = example
         contract = kind in GIT_CONTRACT_KINDS
-        r12 = kind in MODEL_CHECK_KINDS or contract
-        generated_on = "2026-12-27" if r12 else "2026-12-26"
-        policy = "task-v2" if r12 else "task"
+        use_v2 = kind in MODEL_CHECK_KINDS or contract or kind == "advanced_math"
+        generated_on = "2026-12-27" if use_v2 else "2026-12-26"
+        policy = "task-v2" if use_v2 else "task"
         limit = task_turn_tokens(task, REPLAY_LIMIT, policy) if pool.startswith("sft_") else None
         if (not _checked_template(row, generated_on) or pool != target or row.get("recovery_kind") != kind
                 or instance != task["task_id"]
@@ -1009,12 +1050,15 @@ def _write_tool_examples(release, base, tok, write, expected, writers, *, git_pl
                 or row.get("turn_limit") != limit
                 or row.get("original_source") != (source if "generation" in task else None)):
             raise ValueError(f"invalid tool recovery provenance: {instance}")
-        if r12:
+        if use_v2:
             prompt = build_track_prompt_ids(tok, task)
             if (list(ids[:len(prompt)]) != prompt or "error_type" in row
                     or ("model_error" in row) != (kind == "model_check")
                     or row.get("model_error") != task.get("model_error")):
-                raise ValueError(f"invalid model check prompt or error: {instance}")
+                raise ValueError(f"invalid tool prompt or error: {instance}")
+        if kind == "advanced_math" and (row.get("capability_level") != task["capability_level"]
+                                        or row.get("template_author") != task["template_author"]):
+            raise ValueError(f"invalid advanced math level or provenance: {instance}")
         if contract and any(_canonical(row.get(key)) != _canonical(task[key]) for key in _PROVENANCE):
             raise ValueError(f"invalid Git contract provenance: {instance}")
         _check_tool_targets(tok, ids, row, git_plans.get(sample_id) if git_plans else None)
@@ -1053,8 +1097,10 @@ def _extended_pools(args, tok, rng, stream):
     evaluation = args.eval_jsonl.read_bytes()
     program_repair = getattr(args, "program_repair", False)
     model_check = getattr(args, "model_check", False)
-    requires_v6_base = program_repair or model_check
-    if requires_v6_base:
+    advanced_math = getattr(args, "advanced_math", False)
+    if advanced_math:
+        probes = _require_advanced_math_base(args.eval_jsonl, original, base)
+    elif program_repair or model_check:
         _require_v6_base(args.eval_jsonl, original, base, model_check=model_check)
     elif Path(original["eval_jsonl"]).read_bytes() != evaluation:
         raise ValueError("extend a replay release with the same fixed evaluation")
@@ -1063,7 +1109,8 @@ def _extended_pools(args, tok, rng, stream):
     exact_and_repair = getattr(args, "exact_tools_and_repairs", False)
     calculations = getattr(args, "checked_calculations", False)
     recovery = getattr(args, "tool_recovery", False)
-    if not (calculations or recovery or requires_v6_base) and kinds.intersection(
+    later_stage = program_repair or model_check or advanced_math
+    if not (calculations or recovery or later_stage) and kinds.intersection(
         kind for _, kind in _EXACT_REPAIR_COUNTS
     ):
         raise ValueError("replay release already contains exact tool or repair demonstrations")
@@ -1073,13 +1120,15 @@ def _extended_pools(args, tok, rng, stream):
         _require_harness_base(release, base, original, tok, with_exact=calculations, with_calculations=recovery)
         if recovery:
             _require_project_extension(release, Path(original["eval_jsonl"]).parent)
-    elif not requires_v6_base and kinds & {"ood_clean", "ood_repair", "ood_cpt"}:
+    elif not later_stage and kinds & {"ood_clean", "ood_repair", "ood_cpt"}:
         raise ValueError("replay release already contains harness demonstrations")
     stream.write(base.tokens.tobytes())
     previous_ids = {r["sample_id"] for rows in base.pools.values() for r in rows}
     additions = defaultdict(list)
     write = partial(_write_record, stream, additions)
-    if model_check:
+    if advanced_math:
+        _write_advanced_math(release, base, tok, write, probes)
+    elif model_check:
         _write_model_check(release, base, tok, write)
     elif program_repair:
         _write_program_repair(release, base, tok, write)
@@ -1126,13 +1175,15 @@ def _extended_pools(args, tok, rng, stream):
         kind = rows[0].get("recovery_kind")
         if kind in MODEL_CHECK_KINDS:
             rows = _interleave_model_pairs(name, rows)
-        elif kind not in PAIRED_REPLAY_KINDS:
+        elif kind not in PAIRED_REPLAY_KINDS and kind != "advanced_math":
             rng.shuffle(rows)
         base.pools.setdefault(name, []).extend(rows)
     return base.pools
 
 
 def prepare(args: argparse.Namespace, out: Path) -> dict:
+    if getattr(args, "advanced_math", False) and (not args.extend_dir or args.seed != 20261227):
+        raise ValueError("--advanced-math requires --extend-dir and --seed 20261227")
     if getattr(args, "model_check", False) and (not args.extend_dir or args.seed != 20261227):
         raise ValueError("--model-check requires --extend-dir and --seed 20261227")
     tok = AutoTokenizer.from_pretrained(str(args.tokenizer_dir), trust_remote_code=True, local_files_only=True)
@@ -1144,7 +1195,9 @@ def prepare(args: argparse.Namespace, out: Path) -> dict:
     counts = _pool_counts(pools)
     manifest = {"schema": REPLAY_SCHEMA, "eos_id": tok.eos_token_id, "seed": args.seed,
                 "eval_jsonl": str(args.eval_jsonl.resolve()), "counts": counts, "pools": pools}
-    if getattr(args, "model_check", False):
+    if getattr(args, "advanced_math", False):
+        manifest["parent"] = {"content_sha256": _R12_CONTENT_SHA256}
+    if getattr(args, "model_check", False) or getattr(args, "advanced_math", False):
         manifest["content_sha256"] = replay_content_sha256(manifest, (out / "tokens.bin").read_bytes())
     (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False) + "\n")
     previous = TargetedReplay(args.extend_dir, tok.eos_token_id).state_dict() if args.extend_dir else None
@@ -1175,6 +1228,8 @@ def main() -> None:
                        help="Extend R10 using V6 with paired Python repairs and replay-only two-module projects.")
     stage.add_argument("--model-check", action="store_true",
                        help="Extend R11 using V6 with paired numerical model checks and Git contract repairs.")
+    stage.add_argument("--advanced-math", action="store_true",
+                       help="Append separately checked Python demonstrations to R12 using the V6 math extension.")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int)
     args = parser.parse_args()
@@ -1186,11 +1241,12 @@ def main() -> None:
         parser.error("--tool-recovery requires --extend-dir")
     if args.program_repair and not args.extend_dir:
         parser.error("--program-repair requires --extend-dir")
-    if args.model_check:
+    if args.model_check or args.advanced_math:
+        option = "--model-check" if args.model_check else "--advanced-math"
         if not args.extend_dir:
-            parser.error("--model-check requires --extend-dir")
+            parser.error(f"{option} requires --extend-dir")
         if args.seed not in (None, 20261227):
-            parser.error("--model-check requires --seed 20261227")
+            parser.error(f"{option} requires --seed 20261227")
         args.seed = 20261227
     elif args.seed is None:
         december_26 = args.exact_tools_and_repairs or args.checked_calculations or args.tool_recovery or args.program_repair

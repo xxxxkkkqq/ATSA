@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ast
+from functools import cache
 import json
 from pathlib import Path
 import re
@@ -412,6 +413,30 @@ def _validate_tool(row: dict, resources: SharedRLToolResources) -> None:
         session.close()
 
 
+@cache
+def _math_tokenizer():
+    from transformers import AutoTokenizer
+    from src.rl_v3.envs import validate_rl_tokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(str(runtime.DONOR_DIR), trust_remote_code=True, local_files_only=True)
+    validate_rl_tokenizer(tokenizer, runtime.DONOR_DIR)
+    return tokenizer
+
+
+def _validate_advanced_math(row: dict, resources: SharedRLToolResources) -> None:
+    from tools.verified_rl_advanced_math import advanced_math_holdout, checked_math_episode, validate_advanced_math
+
+    if row["split"] == "eval":
+        encoded = json.dumps(row, sort_keys=True, allow_nan=False)
+        require(any(encoded == json.dumps(probe, sort_keys=True) for probe in advanced_math_holdout()),
+                "advanced_math_holdout_mismatch")
+    else:
+        require(validate_advanced_math(row), "advanced_math_mismatch")
+    if not is_bwrap_available(resources.python_bin):
+        raise RuntimeError("Advanced math admission requires working bubblewrap isolation")
+    checked_math_episode(row, resources, _math_tokenizer())
+
+
 def validate_task(row: dict[str, Any], resources: SharedRLToolResources) -> None:
     """Recompute labels and run references. Unrecognized task formats fail closed."""
     for key in ("source_dataset","source_id","task_id","template_id","prompt"):
@@ -447,6 +472,8 @@ def validate_task(row: dict[str, Any], resources: SharedRLToolResources) -> None
         from tools.verified_rl_quantitative import validate_quantitative
 
         require(validate_quantitative(row), "quantitative_mismatch")
+    elif row.get("source_kind") == "advanced_math":
+        _validate_advanced_math(row, resources)
     elif row.get("source_kind") == "revalidated_math":
         from tools.verified_rl_math_sources import validate_legacy_math
 

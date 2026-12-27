@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
-from typing import Iterable
+from typing import Callable, Iterable
 
 
 BUCKETS = tuple(f"train_b_{size}.jsonl" for size in ("2k", "8k", "32k", "long"))
@@ -105,6 +105,7 @@ def create_index(
     references: dict,
     stats: dict,
     records: Iterable[dict],
+    validate: Callable[[Path], None] | None = None,
 ) -> None:
     """Stream the evidence and publish a complete directory in a single rename."""
     if path.exists():
@@ -128,6 +129,8 @@ def create_index(
         }
         manifest["content_sha256"] = sha256(canonical(manifest)).hexdigest()
         (directory / "manifest.json").write_bytes(canonical(manifest) + b"\n")
+        if validate is not None:
+            validate(directory)
         directory.rename(path)
 
 
@@ -164,6 +167,8 @@ class GeneralReplayFilter:
 
     def __init__(self, content_sha256: str, buckets: list[str], lengths: list[int]) -> None:
         self.content_sha256 = content_sha256
+        self.manifest: dict = {}
+        self._verified_parent: str | None = None
         self._sft = {name: set() for name in buckets}
         self._masks: dict[tuple[str, int], tuple[int, ...]] = {}
         self._shards = list(accumulate(lengths, initial=0))
@@ -185,6 +190,7 @@ class GeneralReplayFilter:
         buckets = [name for name in BUCKETS if name in inputs["sft"]]
         shards = _shards(cpt_dir)
         result = cls(digest, buckets, [s["tokens"] for s in shards])
+        result.manifest = manifest
         excluded = 0
         excluded_bytes = dict.fromkeys(buckets, 0)
         masked_targets = 0
@@ -252,6 +258,41 @@ class GeneralReplayFilter:
                 or cpt_stats["kept_tokens"] != result._shards[-1] - excluded):
             raise ValueError("Inconsistent general replay filter totals")
         return result
+
+    def verify_extension(self, previous: GeneralReplayFilter) -> None:
+        """Permit old physical cursors only after validating the complete V6/R12 -> V7/R14 transition."""
+        before, after = previous.manifest, self.manifest
+        old, new = before["references"], after["references"]
+        if (new.get("parent_content_sha256") != previous.content_sha256
+                or previous.content_sha256 == self.content_sha256
+                or new["sources"].keys() - old["sources"].keys() != {"v7", "r14"}
+                or any(canonical(new["sources"].get(k)) != canonical(v) for k, v in old["sources"].items())
+                or any(canonical(new[k]) != canonical(old[k]) for k in ("swe_instances", "validation"))
+                or any(new["unique_texts"].get(k) != v for k, v in old["unique_texts"].items())
+                or before["inputs"] != after["inputs"]):
+            raise ValueError("general replay extension changed its parent, references or inputs")
+        # The builder, index loader and project reader gained the extension path.
+        # Bind their new hashes to the running code, and compare all other rules exactly.
+        root = Path(__file__).resolve().parents[2]
+        rules = dict(before["rules"])
+        rules.update(builder_sha256=file_sha256(root / "tools/prepare_general_replay_filter.py"),
+                     tool_failure_rules_sha256=file_sha256(Path(__file__)),
+                     project_checks_sha256=file_sha256(root / "tools/prepare_targeted_replay.py"))
+        if (canonical(rules) != canonical(after["rules"])
+                or before["stats"]["sft"]["ids_and_masks_sha256"] != after["stats"]["sft"]["ids_and_masks_sha256"]):
+            raise ValueError("general replay extension changed rules or SFT encoding")
+        if any(not offsets <= self._sft[name] for name, offsets in previous._sft.items()):
+            raise ValueError("general replay extension restored excluded SFT rows")
+        for (name, start), turns in previous._masks.items():
+            if not self.exclude_sft(name, start) and self.masked_turns(name, start) != turns:
+                raise ValueError("general replay extension restored masked SFT targets")
+        spans = set(zip(self._bounds[::2], self._bounds[1::2], strict=True))
+        if not spans.issuperset(zip(previous._bounds[::2], previous._bounds[1::2], strict=True)):
+            raise ValueError("general replay extension restored excluded CPT documents")
+        self._verified_parent = previous.content_sha256
+
+    def accepts_checkpoint(self, digest: str) -> bool:
+        return digest == self.content_sha256 or (self._verified_parent is not None and digest == self._verified_parent)
 
     def exclude_sft(self, bucket: str, byte_offset: int) -> bool:
         return byte_offset in self._sft[bucket]

@@ -187,6 +187,24 @@ def _record_turn_usage(
         summary["longest_correct_turn"] = max(summary.get("longest_correct_turn", 0), longest)
 
 
+def _curriculum_group_detail(
+    task: dict[str, Any], mode: str, turn_limit: int, practice: ReplayPractice | None,
+) -> dict[str, Any] | None:
+    """Log ordinary advanced math draws too, without adding them to the practice queue."""
+    source = task.get("source_kind")
+    tracked = practice is not None and source in practice.candidates
+    if "curriculum_band" not in task or (source != "advanced_math" and not tracked):
+        return None
+    return {
+        "task_id": task["task_id"], "template_id": task["template_id"],
+        "source_kind": source, "band": task["curriculum_band"], "mode": mode,
+        "turn_token_limit": turn_limit,
+        "in_replay": practice is not None and task["task_id"] in practice.covered,
+        "scheduled": bool(task.get("replay_practice")),
+        "replayed_templates": task.get("replay_practice", []),
+    }
+
+
 def _record_behavior(group: list[dict[str, Any]], track: str, *summaries: dict[str, Any]) -> None:
     """Count calls by outcome, then trajectories with each event and its intersection with reward."""
     totals = {
@@ -1582,12 +1600,31 @@ def _check_replay_filter_resume(
     if actual != expected or type(actual.get("targeted_max_failure_tokens", 0)) is not int:
         raise ValueError("RL checkpoint manifest disagrees with replay filter configuration")
     directory = getattr(args, "general_replay_filter", None)
-    if directory is not None and "general_replay_filter" in expected:
+    if directory is not None and "general_replay_filter" in expected and not getattr(args, "migrate_curriculum", False):
         if str(directory.resolve()) != expected["general_replay_filter"]["directory"]:
             raise ValueError("general replay filter directory changed across resume")
     limit = getattr(args, "targeted_max_failure_tokens", None)
     if limit is not None and limit != expected.get("targeted_max_failure_tokens", limit):
         raise ValueError("targeted replay failure limit changed across resume")
+
+
+def _check_advanced_replay_references(
+    references: dict[str, Any], admitted: Path, replay: TargetedReplay,
+) -> None:
+    sources, counts = references["sources"], references["unique_texts"]
+    expected = {"v7_train": 348, "v7_holdout": 36, "r14": 56}
+    if (sources["v7"]["advanced_train"] != expected["v7_train"]
+            or sources["v7"]["holdout"]["rows"] != expected["v7_holdout"]
+            or sources["r14"]["advanced_demos"] != expected["r14"]
+            or counts.get("r14_document") != expected["r14"]
+            or any(counts.get(group + suffix) != n for group, n in expected.items() for suffix in ("_prompt", "_question"))):
+        raise ValueError("incomplete advanced math prompt or demonstration audit")
+    if file_sha256(admitted / "advanced_math_holdout.jsonl") != sources["v7"]["holdout"]["sha256"]:
+        raise ValueError("advanced math holdout changed since the general replay overlap audit")
+    targeted = json.loads((replay.directory / "manifest.json").read_bytes())
+    if (targeted.get("parent") != {"content_sha256": sources["r12"]["content_sha256"]}
+            or Path(targeted["eval_jsonl"]).resolve() != (admitted / "eval.jsonl").resolve()):
+        raise ValueError("R14 replay points to a different parent or evaluation release")
 
 
 def _load_general_replay_filter(
@@ -1604,23 +1641,37 @@ def _load_general_replay_filter(
     directory = directory.resolve()
     if not (directory / "manifest.json").is_file():
         raise ValueError(f"general replay filter manifest missing under {directory}")
-    replay_filter = GeneralReplayFilter.load(
-        directory, sft_dir=args.sft_v3_dir, cpt_dir=args.cpt_dir, tokenizer_dir=args.tokenizer_dir,
-    )
-    manifest = json.loads((directory / "manifest.json").read_bytes())
-    references = manifest["references"]
+    corpus = dict(sft_dir=args.sft_v3_dir, cpt_dir=args.cpt_dir, tokenizer_dir=args.tokenizer_dir)
+    replay_filter = GeneralReplayFilter.load(directory, **corpus)
+    references = replay_filter.manifest["references"]
+    sources = references["sources"]
+    advanced = "v7" in sources
+    if advanced != ("r14" in sources) or advanced != ("parent_content_sha256" in references):
+        raise ValueError("incomplete advanced math replay references")
+    rl_key, targeted_key = ("v7", "r14") if advanced else ("v6", "r12")
     if (targeted_replay is not None
-            and targeted_replay.content_sha256 != references["sources"]["r12"]["content_sha256"]):
+            and targeted_replay.content_sha256 != sources[targeted_key]["content_sha256"]):
         raise ValueError("targeted replay changed since the general replay overlap audit")
     admitted = getattr(args, "admitted_rl_dir", None)
-    if admitted is not None and file_sha256(admitted / "manifest.json") != references["sources"]["v6"]["manifest_sha256"]:
+    if admitted is not None and file_sha256(admitted / "manifest.json") != sources[rl_key]["manifest_sha256"]:
         raise ValueError("admitted RL tasks changed since the general replay overlap audit")
+    if advanced:
+        if admitted is None or targeted_replay is None or (saved is None and getattr(args, "resume_checkpoint", None)):
+            raise ValueError("advanced math replay requires V7, R14 and the previous filter on resume")
+        _check_advanced_replay_references(references, admitted, targeted_replay)
     if (file_sha256(args.sft_v3_dir / "val.jsonl") != references["validation"]["sft_sha256"]
             or file_sha256(args.cpt_dir / "val_000.bin") != references["validation"]["cpt_sha256"]):
         raise ValueError("validation data changed since the general replay overlap audit")
     config = {"directory": str(directory), "content_sha256": replay_filter.content_sha256}
     if saved is not None and saved != config:
-        raise ValueError("general replay filter content changed across resume")
+        if not advanced or not getattr(args, "migrate_curriculum", False) or saved["directory"] == str(directory):
+            raise ValueError("general replay filter content changed across resume")
+        previous = GeneralReplayFilter.load(Path(saved["directory"]), **corpus)
+        if (previous.content_sha256 != saved["content_sha256"]
+                or file_sha256(args.rl_dir / "manifest.json") != sources["v6"]["manifest_sha256"]
+                or (round_state.get("targeted_replay") or {}).get("content_sha256") != sources["r12"]["content_sha256"]):
+            raise ValueError("general replay migration requires the audited V6 and R12 parent checkpoint")
+        replay_filter.verify_extension(previous)
     return replay_filter, config
 
 
@@ -1862,7 +1913,7 @@ def main() -> None:
     parser.add_argument("--cpt-replay-weight", type=float, default=0.05)
     parser.add_argument(
         "--general-replay-filter", type=Path, metavar="DIR",
-        help="Exclude indexed SFT rows and complete CPT documents from ordinary replay. Inherited on resume.",
+        help="Filter ordinary SFT/CPT replay. Inherited on resume. Only --migrate-curriculum may extend the index.",
     )
     parser.add_argument(
         "--targeted-replay-dir", type=Path,
@@ -2558,15 +2609,8 @@ def main() -> None:
                     long_prompts += int(grp[0]["prompt_tokens"] + cap > args.max_episode_tokens)
                     budget_counts = by_turn_budget.setdefault(str(cap), {})
                     breakdown = (counts, budget_counts, source_counts)
-                    if practice is not None and t_obj.get("source_kind") in practice.candidates:
-                        detail = {
-                            "task_id": t_obj["task_id"], "template_id": t_obj["template_id"],
-                            "source_kind": t_obj["source_kind"], "band": t_obj["curriculum_band"], "mode": mode,
-                            "turn_token_limit": cap,
-                            "in_replay": t_obj["task_id"] in practice.covered,
-                            "scheduled": bool(t_obj.get("replay_practice")),
-                            "replayed_templates": t_obj.get("replay_practice", []),
-                        }
+                    detail = _curriculum_group_detail(t_obj, mode, cap, practice)
+                    if detail is not None:
                         practice_groups.append(detail)
                         breakdown += (detail,)
                     if sig:
@@ -2778,7 +2822,7 @@ def main() -> None:
                     "mixed": band_mixed,
                     "available_buckets": sampler.band_counts(),
                 }
-                if practice is not None:
+                if practice is not None or practice_groups:
                     log_rec["curriculum"]["practice"] = practice_groups
             with metrics_path.open("a", encoding="utf-8") as mf:
                 mf.write(json.dumps(log_rec) + "\n")

@@ -42,6 +42,8 @@ from tools.build_verified_rl_tasks import (  # noqa: E402
 
 SCHEMA = "atsa-verified-rl-v1"
 FILES = [f"train/{name}" for name in TIER_FILES.values()] + ["eval.jsonl"]
+ADVANCED_HOLDOUT = "advanced_math_holdout.jsonl"
+_V6_MANIFEST_SHA256 = "310eb9140bbd1d0868a79e62b3f5fa38fc2ce94fda4bc0d0b204c281753d889f"
 Key = tuple[str, str]
 Task = dict[str, Any]
 
@@ -52,6 +54,15 @@ def _digest(text: str) -> str:
 
 def _canonical(data: Any) -> str:
     return json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def require_v6_manifest(manifest: dict) -> None:
+    """Pin all V6 metadata except the local name of its predecessor."""
+    extension = manifest.get("extension", {}).copy()
+    parent = extension.pop("base", None)
+    normalized = {**manifest, "extension": extension}
+    require(isinstance(parent, str) and parent and _digest(_canonical(normalized)) == _V6_MANIFEST_SHA256,
+            "expected the complete V6 project training release")
 
 
 def _problem_keys(prompt: str) -> set[Key]:
@@ -329,6 +340,8 @@ def _admit_training(
 
     def eligible() -> Iterator[Task]:
         for row in rows:
+            require(row.get("split") == "train" and row.get("math_role", "train") == "train",
+                    "non_training_candidate")
             keys = fingerprints(row)
             match = keys & forbidden
             if match:
@@ -342,7 +355,7 @@ def _admit_training(
     for row, reason in _validated(eligible(),workers):
         if reason is not None:
             if row.get("generation") or row.get("source_kind") in {
-                "derived_science", "derived_graph", "derived_quantitative",
+                "derived_science", "derived_graph", "derived_quantitative", "advanced_math",
             }:
                 raise RuntimeError(f"generated reference failed: {row['task_id']} ({reason})")
             excluded[f"{row['source_kind']}:{reason}"] += 1
@@ -404,7 +417,26 @@ def _check_disjoint(train: list[Task], evaluation: list[Task], prior_train: set[
         seen.update(_within(keys))
 
 
-def _publish(path: Path, train: list[Task], evaluation:list[Task], metadata:dict) -> None:
+def _holdout_summary(items: list[Task], file_info: dict) -> dict:
+    return {"file": ADVANCED_HOLDOUT, **file_info,
+            "by_level": dict(Counter(row["capability_level"] for row in items)),
+            "by_template": dict(Counter(row["template_id"] for row in items))}
+
+
+def read_advanced_math_holdout(path: Path, manifest: dict) -> list[Task]:
+    """Keep the standalone probe outside both the sampler and fixed six-track evaluation."""
+    from tools.verified_rl_advanced_math import advanced_math_holdout
+
+    loaded = {}
+    rows = list(_read(path / ADVANCED_HOLDOUT, loaded))
+    require(_canonical(rows) == _canonical(list(advanced_math_holdout())), "advanced_math_holdout_changed")
+    require(manifest.get("advanced_math_holdout") == _holdout_summary(rows, loaded[ADVANCED_HOLDOUT]),
+            "advanced_math_holdout_manifest_mismatch")
+    return rows
+
+
+def _publish(path: Path, train: list[Task], evaluation:list[Task], metadata:dict,
+             *, holdout: list[Task] | None = None) -> None:
     path.parent.mkdir(exist_ok=True,parents=True)
     with tempfile.TemporaryDirectory(dir=path.parent,prefix=f".{path.name}.staging-") as tmp:
         staging = Path(tmp)
@@ -415,6 +447,9 @@ def _publish(path: Path, train: list[Task], evaluation:list[Task], metadata:dict
             files[filename] = _write_rows(staging/filename, (r for r in train if r["difficulty_tier"]==tier))
         files["eval.jsonl"] = _write_rows(staging/"eval.jsonl",evaluation)
         metadata["files"] = files
+        if holdout:
+            summary = _write_rows(staging / ADVANCED_HOLDOUT, holdout)
+            metadata["advanced_math_holdout"] = _holdout_summary(holdout, summary)
         with (staging/"manifest.json").open("x",encoding="utf-8") as stream:
             json.dump(metadata,stream,ensure_ascii=False,indent=2,sort_keys=True)
             stream.write("\n")
@@ -457,6 +492,21 @@ def _upstream(args: argparse.Namespace,sources: dict) -> list[Task]:
                 "rows": len(tasks), "seed": args.seed, "split": "train", "created_on": created,
             }
             rows.extend(tasks)
+    if getattr(args, "advanced_math_input", None):
+        from tools import verified_rl_advanced_math as math
+
+        advanced = list(math.advanced_math_tasks(args.advanced_math_input))
+        require(len(advanced) == math.RL_COUNT, "incomplete_advanced_math_source")
+        counts = Counter(row["source_dataset"] for row in advanced)
+        sources[math.PUBLIC_SOURCE] = {
+            "rows": counts[math.PUBLIC_SOURCE], "split": "train", "revision": math.PUBLIC_REVISION,
+            "sha256": math.PUBLIC_SHA256, "subset": "counting_and_probability",
+        }
+        sources[math.SOURCE] = {
+            "rows": counts[math.SOURCE], "split": "train", "created_on": "2026-12-27",
+            "template_author": math.AUTHOR,
+        }
+        rows.extend(advanced)
     return rows
 
 
@@ -464,6 +514,7 @@ def _additions(upstream: list[Task], existing: list[Task]) -> Iterator[Task]:
     """Use the complete source snapshot but execute only the new training items."""
     imported = {r["task_id"]: r for r in existing if r.get("source_kind") in {
         "upstream_git_fix", "arithmetic_v2", "derived_science", "derived_graph", "derived_quantitative",
+        "advanced_math",
     }}
     for row in upstream:
         if row["task_id"] in imported:
@@ -487,17 +538,45 @@ def build(args: argparse.Namespace) -> dict:
     upstream = _upstream(args,sources)
     settings = {key: getattr(args, key) for key in ("seed", "train_per_family", "eval_per_track", "legacy_limit")}
     existing = []
+    holdout = []
+    demos = []
+    advanced = []
+    use_v6_snapshot = False
     if args.extend_dir:
         previous, existing, pool = _read_release(args.extend_dir)
         require(previous["settings"] == settings, "extension_changed_settings")
+        if getattr(args, "advanced_math_input", None):
+            from tools.verified_rl_advanced_math import advanced_math_demos, advanced_math_holdout
+
+            require_v6_manifest(previous)
+            holdout = list(advanced_math_holdout())
+            demos = list(advanced_math_demos())
+            advanced = [row for row in upstream if row.get("source_kind") == "advanced_math"]
+            require(holdout and all(row["split"] == "eval" for row in holdout), "missing_math_holdout")
+            # V6's source identities and per-shard digests are pinned above.
+            # When raw V6 inputs are supplied, recheck the complete snapshot as usual.
+            use_v6_snapshot = not any((args.swe_input, args.arithmetic_input, args.science, args.transfer))
+            if use_v6_snapshot:
+                for key, source in previous["sources"].items():
+                    if not key.startswith(("train/", "heldout/", "sft/")):
+                        sources[key] = source
     else:
         pool = [r for r in upstream if r["split"] == "eval"] + _fixed_pool(args.seed,args.eval_per_track)
     requested_keys = set().union(*(fingerprints(r) for r in pool))
+    if holdout:
+        probe_keys = set().union(*(fingerprints(r) for r in holdout))
+        require(not requested_keys.intersection(probe_keys), "math_probe_overlaps_fixed_evaluation")
+        requested_keys.update(probe_keys)
+        for row, reason in _validated(holdout, args.workers):
+            require(reason is None, f"invalid math probe {row['task_id']}: {reason}")
     print("[admission] checking archived training identities and held-out tasks",flush=True)
-    prior_train,prior_eval = _historical_guards(sources, requested_keys)
+    advanced_keys = set().union(*(fingerprints(row) for row in advanced + demos))
+    prior_train, prior_eval = _historical_guards(sources, requested_keys | advanced_keys)
+    if advanced_keys:
+        require(not advanced_keys.intersection(prior_train | prior_eval), "historical_advanced_math_overlap")
     if args.extend_dir:
         evaluation, fixed = pool, requested_keys
-        candidates = _additions(upstream, existing + evaluation)
+        candidates = upstream if use_v6_snapshot else _additions(upstream, existing + evaluation)
     else:
         evaluation, fixed = _select_eval(pool,prior_train|prior_eval,args.eval_per_track,excluded)
         for row, reason in _validated(evaluation,args.workers):
@@ -505,7 +584,7 @@ def build(args: argparse.Namespace) -> dict:
         candidates = _candidates(args, upstream, excluded)
     print(f"[admission] fixed={len(evaluation)} checks={len(prior_eval)}", flush=True)
     training = _admit_training(candidates, prior_eval | fixed, args.workers, excluded, existing=existing)
-    _check_disjoint(training,evaluation,prior_train,prior_eval)
+    _check_disjoint(training + demos, evaluation + holdout, prior_train, prior_eval)
     metadata = {
         "schema":SCHEMA,
         "settings": settings,
@@ -523,10 +602,12 @@ def build(args: argparse.Namespace) -> dict:
     if args.extend_dir:
         additions = training[len(existing):]
         require(additions, "empty_extension")
+        if holdout:
+            require(additions == advanced, f"incomplete_math_extension:{dict(excluded)}")
         metadata["extension"] = {
             "base": args.extend_dir.name, "base_files": previous["files"], "added": _statistics(additions),
         }
-    _publish(args.out_dir,training,evaluation,metadata)
+    _publish(args.out_dir, training, evaluation, metadata, holdout=holdout)
     return metadata
 
 
@@ -553,10 +634,23 @@ def verify(args: argparse.Namespace) -> dict:
     metadata, training, evaluation = _read_release(args.verify_dir)
     sources: dict = {}
     upstream = _upstream(args,sources)
-    keys = set().union(*(fingerprints(r) for r in evaluation))
-    prior_train,prior_eval = _historical_guards(sources,keys)
+    holdout = []
+    demos = []
+    advanced_keys = set()
+    if metadata["train"]["by_origin"].get("advanced_math"):
+        from tools.verified_rl_advanced_math import advanced_math_demos
+
+        holdout = read_advanced_math_holdout(args.verify_dir, metadata)
+        demos = list(advanced_math_demos())
+        expected = {r["task_id"]: r for r in upstream if r.get("source_kind") == "advanced_math"}
+        actual = {r["task_id"]: r for r in training if r.get("source_kind") == "advanced_math"}
+        require(expected == actual, "advanced_math_input_changed_or_missing")
+        advanced_keys = set().union(*(fingerprints(row) for row in [*actual.values(), *demos]))
+    keys = set().union(*(fingerprints(r) for r in evaluation + holdout))
+    prior_train, prior_eval = _historical_guards(sources, keys | advanced_keys)
+    require(not advanced_keys.intersection(prior_train | prior_eval), "historical_advanced_math_overlap")
     require(sources == metadata["sources"],"source_version_changed_or_missing_swe_input")
-    _check_disjoint(training,evaluation,prior_train,prior_eval)
+    _check_disjoint(training + demos, evaluation + holdout, prior_train, prior_eval)
     imported = {r["task_id"]:r for r in training+evaluation if "generation" not in r}
     for row in upstream:
         if imported.get(row["task_id"]) == row:
@@ -565,7 +659,7 @@ def verify(args: argparse.Namespace) -> dict:
         if imported.get(row["task_id"]) == row:
             del imported[row["task_id"]]
     require(not imported, "unmatched_imported_references")
-    for i,(row,reason) in enumerate(_validated(training+evaluation,args.workers),1):
+    for i,(row,reason) in enumerate(_validated(training + evaluation + holdout, args.workers),1):
         require(reason is None, f"failed revalidation {row['task_id']}: {reason}")
         if i % 1000 == 0:
             print(f"[verify] checked={i}", flush=True)
@@ -581,6 +675,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--extend-dir", type=Path,
                         help="Extend an admitted release with H2 training rows, keeping its evaluation and task IDs.")
     parser.add_argument("--arithmetic-input", type=Path, help="Pinned December v2 arithmetic training shard 0.")
+    parser.add_argument("--advanced-math-input", type=Path,
+                        help="Append checked math tasks to V6 using the pinned Hendrycks counting train Parquet. "
+                             "Write a separate advanced_math_holdout.jsonl for the three unseen families.")
     parser.add_argument("--science", action="store_true", help="Add the quantitative science curriculum.")
     parser.add_argument("--transfer", action="store_true",
                         help="Add exact modeling and finite graph tasks with independent checks.")
@@ -592,6 +689,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.extend_dir and args.verify_dir:
         parser.error("--extend-dir requires --out-dir")
+    if args.advanced_math_input and not (args.extend_dir or args.verify_dir):
+        parser.error("--advanced-math-input requires --extend-dir or --verify-dir")
     if min(args.eval_per_track,args.train_per_family,args.workers) < 1 or args.legacy_limit < 0:
         parser.error("positive sizes and a nonnegative legacy limit required")
     if not is_bwrap_available():

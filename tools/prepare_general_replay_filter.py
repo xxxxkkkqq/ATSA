@@ -29,12 +29,12 @@ from src.rl_v3.general_replay import (  # noqa: E402
     BUCKETS, MAX_FAILURE_TOKENS, GeneralReplayFilter, canonical, create_index, failed_sft_turns, file_sha256,
     replay_inputs,
 )
-from src.rl_v3.targeted_replay import replay_content_sha256  # noqa: E402
+from src.rl_v3.targeted_replay import TargetedReplay, replay_content_sha256  # noqa: E402
 from src.rl_v3.tasks import TIER_FILES, load_admitted_manifest  # noqa: E402
 from src.sft_loss_mask import MULTIMODAL_PAD_TOKEN_IDS  # noqa: E402
 from tools.phase2b_sources import has_lean_sorry_or_admit, is_frontier_model  # noqa: E402
 from tools.prepare_omni_dataset import is_synthetic_persona_sample, strip_ai_boilerplate  # noqa: E402
-from tools.prepare_targeted_replay import _instance  # noqa: E402
+from tools.prepare_targeted_replay import _instance, _require_training_extension  # noqa: E402
 
 EOS = 248044
 TARGET_SUFFIX = "Return a single exact number without units, as an integer or a fraction in lowest terms."
@@ -197,7 +197,7 @@ class References:
                         shapes[shape].add(group)
                 if group in ("paired_prompt", "paired_scenario", "paired_question"):
                     paired[_NUMBER.sub(b"#", key).translate(None, _NON_LETTERS)].add(group)
-                if group == "r12_document":  # Actual stored tokens are already in self.raw.
+                if group in ("r12_document", "r14_document"):  # Stored tokens are already in self.raw.
                     continue
                 for prefix in ("", " "):
                     ids = tokenizer.backend_tokenizer.encode(prefix + text, add_special_tokens=False).ids
@@ -288,6 +288,73 @@ def add_verified(ref: References, path: Path, instances: set[str]) -> None:
     if counts != {"train": 35684, "fixed": 72, "git": 80, "undemonstrated_git": 38}:
         raise ValueError("Incomplete V6 reference groups")
     ref.sources["v6"] = {"manifest_sha256": file_sha256(path / "manifest.json"), "rows": counts}
+
+
+def add_math_task(ref: References, group: str, task: dict) -> None:
+    from tools.verified_rl_advanced_math import _FORMAT
+
+    # The upstream public questions and earlier corpora need not include our answer-format suffix.
+    ref.add(group + "_question", task["prompt"].removesuffix(_FORMAT))
+    ref.add(group + "_prompt", task["prompt"])
+    for key in ("task_id", "source_id", "template_id"):
+        ref.add(group + "_id", task[key])
+
+
+def add_advanced_math(ref: References, args: argparse.Namespace, tokenizer) -> None:
+    """Certify the old prefixes and add only the disjoint training, demo and probe suffixes."""
+    from tools.audit_dataset_levels import _check_math_record
+    from tools.build_verified_rl import read_advanced_math_holdout, require_v6_manifest
+    from tools.verified_rl_advanced_math import RL_COUNT, advanced_math_demos, validate_advanced_math
+
+    rl = args.advanced_rl_dir
+    previous, current = _require_training_extension(
+        rl, args.rl_dir, count=RL_COUNT, eligible=validate_advanced_math, label="advanced math",
+    )
+    require_v6_manifest(previous)
+    for name in TIER_FILES.values():
+        with (rl / "train" / name).open("rb") as stream:
+            for i, line in enumerate(stream):
+                if i >= previous["files"]["train/" + name]["rows"]:
+                    add_math_task(ref, "v7_train", json.loads(line))
+    holdout = read_advanced_math_holdout(rl, current)
+    for task in holdout:
+        add_math_task(ref, "v7_holdout", task)
+    ref.sources["v7"] = {
+        "manifest_sha256": file_sha256(rl / "manifest.json"), "rows": current["train"]["rows"],
+        "advanced_train": RL_COUNT, "holdout": current["advanced_math_holdout"],
+    }
+
+    replay = TargetedReplay(args.advanced_replay_dir, EOS, max_failure_tokens=MAX_FAILURE_TOKENS)
+    base = TargetedReplay(args.targeted_replay_dir, EOS, max_failure_tokens=MAX_FAILURE_TOKENS)
+    replay._extend(base)
+    manifest = json.loads((replay.directory / "manifest.json").read_bytes())
+    original = json.loads((base.directory / "manifest.json").read_bytes())
+    if (base.content_sha256 != R12 or manifest.get("parent") != {"content_sha256": R12}
+            or Path(manifest["eval_jsonl"]).resolve() != (rl / "eval.jsonl").resolve()
+            or replay.pools.keys() != base.pools.keys()):
+        raise ValueError("unexpected R14 parent, fixed evaluation or replay pools")
+    demos = {task["task_id"]: task for task in advanced_math_demos()}
+    for name, old in original["pools"].items():
+        rows = manifest["pools"][name]
+        if canonical(rows[:len(old)]) != canonical(old):
+            raise ValueError("R14 changed original on-disk replay metadata")
+        for row in rows[len(old):]:
+            task = demos.pop(row.get("instance"), None)
+            if name != "sft_math" or row.get("recovery_kind") != "advanced_math" or task is None:
+                raise ValueError("unexpected R14 replay extension")
+            _check_math_record(row, task, replay.tokens)
+            add_math_task(ref, "r14", task)
+            ref.add("r14_id", row["sample_id"])
+            start = row["offset"]
+            tokens = replay.tokens[start:start + row["tokens"]]
+            ref.raw[tokens.tobytes()].add("r14_document")
+            ref.add("r14_document", tokenizer.backend_tokenizer.decode(tokens.tolist(), skip_special_tokens=False))
+    if demos:
+        raise ValueError("incomplete R14 math demonstrations")
+    ref.sources["r14"] = {
+        "content_sha256": replay.content_sha256, "rows": sum(map(len, replay.pools.values())),
+        "advanced_demos": len(ref.groups["r14_document"]),
+    }
 
 
 def add_paired(ref: References, path: Path) -> None:
@@ -888,11 +955,17 @@ def main() -> None:
     parser.add_argument("--tokenizer-dir", type=Path, default=runtime.DONOR_DIR)
     parser.add_argument("--rl-dir", type=Path, default=data / "rl-verified-v6-20261226-projects")
     parser.add_argument("--targeted-replay-dir", type=Path, default=data / "rl-targeted-replay-20261227-model-check-balanced")
+    parser.add_argument("--extend-dir", type=Path, help="Previous V6/R12 general replay index")
+    parser.add_argument("--advanced-rl-dir", type=Path, help="V7 training and independent holdout release")
+    parser.add_argument("--advanced-replay-dir", type=Path, help="R14 replay release extending R12")
     parser.add_argument("--hle-dir", type=Path, default=data / "benchmarks/heldout-hle-20261226")
     parser.add_argument("--paired", type=Path, default=ROOT / "tools/target_shift.json")
     parser.add_argument("--work-dir", type=Path, required=True, help="Private local cache of audited BPE blocks")
     parser.add_argument("--out-dir", type=Path, required=True, help="New directory for the index and manifest")
     args = parser.parse_args()
+    extension = (args.extend_dir, args.advanced_rl_dir, args.advanced_replay_dir)
+    if any(extension) and not all(extension):
+        parser.error("--extend-dir, --advanced-rl-dir and --advanced-replay-dir must be supplied together")
     if args.out_dir.exists():
         parser.error("--out-dir already exists")
     inputs = replay_inputs(args.sft_dir, args.cpt_dir, args.tokenizer_dir)
@@ -936,7 +1009,16 @@ def main() -> None:
     add_verified(ref, args.rl_dir, instances)
     add_paired(ref, args.paired)
     add_hle(ref, args.hle_dir)
+    corpus = dict(sft_dir=args.sft_dir, cpt_dir=args.cpt_dir, tokenizer_dir=args.tokenizer_dir)
+    previous = None
+    if args.extend_dir is not None:
+        previous = GeneralReplayFilter.load(args.extend_dir, **corpus)
+        if previous.manifest["references"]["sources"] != ref.sources:
+            raise ValueError("reference sources differ from the parent index")
+        add_advanced_math(ref, args, tokenizer)
     references = ref.compile(tokenizer)
+    if previous is not None:
+        references["parent_content_sha256"] = previous.content_sha256
     issues = swe_instances(args.sources_dir)
     references["swe_instances"] = {"rows": len(issues), "sha256": sha256(canonical(issues)).hexdigest()}
     audit = Audit(ref, issues)
@@ -949,11 +1031,16 @@ def main() -> None:
         if replay_inputs(args.sft_dir, args.cpt_dir, args.tokenizer_dir) != inputs:
             raise ValueError("Replay inputs changed during the scan")
 
-    create_index(args.out_dir, inputs=inputs, rules=rules, references=references, stats=audit.stats, records=records())
-    index = GeneralReplayFilter.load(args.out_dir, sft_dir=args.sft_dir, cpt_dir=args.cpt_dir,
-                                     tokenizer_dir=args.tokenizer_dir)
+    def validate(staging: Path) -> None:
+        index = GeneralReplayFilter.load(staging, **corpus)
+        if previous is not None:
+            index.verify_extension(previous)
+
+    create_index(args.out_dir, inputs=inputs, rules=rules, references=references, stats=audit.stats,
+                 records=records(), validate=validate)
+    digest = json.loads((args.out_dir / "manifest.json").read_bytes())["content_sha256"]
     result = {kind: audit.stats[kind]["total"] for kind in ("sft", "cpt")}
-    print(json.dumps({"content_sha256": index.content_sha256, **result}, sort_keys=True), flush=True)
+    print(json.dumps({"content_sha256": digest, **result}, sort_keys=True), flush=True)
 
 
 if __name__ == "__main__":

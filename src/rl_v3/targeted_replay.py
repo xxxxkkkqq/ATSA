@@ -25,7 +25,7 @@ from src.sft_loss_mask import THINK_END_TOKEN_ID, THINK_START_TOKEN_ID
 REPLAY_LIMIT = 4096
 REPLAY_SCHEMA = "atsa-targeted-replay-v1"
 GIT_CONTRACT_KINDS = ("git_contract", "git_contract_retry")
-_CHECKSUM_KINDS = (*MODEL_CHECK_KINDS, *GIT_CONTRACT_KINDS)
+_CHECKSUM_KINDS = (*MODEL_CHECK_KINDS, *GIT_CONTRACT_KINDS, "advanced_math")
 _CHECKSUM_PREFIXES = tuple(f"{kind}:" for kind in _CHECKSUM_KINDS)
 # Qwen3.5-0.8B-Base tokenizer.json. Replay reads the donor token stream directly.
 _FIRST_SPECIAL_ID = 248044
@@ -153,10 +153,10 @@ def _tool_assistant_spans(
 
 def _check_tool_mask(row: dict, spans: list[tuple[int, int]], failed: tuple[int, ...], origin: str | None) -> None:
     """The budget includes every close. Failure lengths count just the action body."""
-    if row["recovery_kind"] == "model_confirm" and any(key in row for key in (
+    if row["recovery_kind"] in ("model_confirm", "advanced_math") and any(key in row for key in (
         "failure_ranges", "failure_tokens", "failure_origin", "model_error", "error_type",
     )):
-        raise ValueError("unexpected failure labels on a confirmed draft")
+        raise ValueError("unexpected failure labels on a clean trajectory")
     limit = row.get("turn_limit")
     if (row.get("direct_answer") is not False or type(limit) is not int or not 0 < limit <= REPLAY_LIMIT
             or any(hi - lo > limit for lo, hi in spans)):
@@ -178,8 +178,13 @@ def _requires_tool_checks(row: dict) -> bool:
     # A model pair retains its dataset in both IDs even if its kind and sample ID change.
     for key in ("source", "instance", "pair_id"):
         value = row.get(key)
-        if isinstance(value, str) and value.startswith("atsa/model-check-"):
+        if isinstance(value, str) and value.startswith(("atsa/model-check-", "atsa/advanced-math-")):
             return True
+    template = row.get("template_id")
+    if row.get("source_kind") == "advanced_math" or (
+        isinstance(template, str) and template.startswith("math_tir.advanced.")
+    ):
+        return True
     if "model_error" in row:
         return True
     if "pair_id" in row or "target_index" in row:
@@ -203,7 +208,26 @@ def _check_tool_record(pool: str, row: dict, ids: list[int]) -> None:
     spans = _tool_assistant_spans(ids, _CHATML_HEADERS, _IM_END, (_NEWLINE,), check_donor_tokens=True)
     # task-v2 uses the starter files at write time to select the Git cap.
     limit = row.get("turn_limit")
-    if kind in MODEL_CHECK_KINDS:
+    if kind == "advanced_math":
+        tier = row.get("difficulty_tier")
+        level = row.get("capability_level")
+        source = "atsa/advanced-math-20261227"
+        identity, _, index = instance.rpartition(":")
+        family = identity.removeprefix(source + ":")
+        author = row.get("template_author")
+        if (pool != "sft_math" or len(spans) != 2 or row.get("track") != "math_tir"
+                or row.get("source_kind") != kind or row.get("source") != source
+                or row.get("source_date") != "2026-12-27" or row.get("generated_on") != "2026-12-27"
+                or row.get("authoring") != PROGRAMMATIC_TEMPLATE or row.get("tool_checked") is not True
+                or not isinstance(author, str) or not author.strip()
+                or not identity.startswith(source + ":") or not family or not index.isdecimal()
+                or template != f"math_tir.advanced.{family}"
+                or level not in ("L4", "L5", "L6") or type(tier) is not int
+                or (tier, limit) != ((3, 2048) if level == "L4" else (4, 4096))
+                or any(k in row for k in ("pair_id", "target_index", "teacher", "original_teacher"))):
+            raise ValueError(f"invalid advanced math trajectory in {pool}")
+        failed, origin = (), None
+    elif kind in MODEL_CHECK_KINDS:
         turns, failed, origin = MODEL_CHECK_LAYOUTS[kind]
         error = row.get("model_error")
         if (len(spans) != turns or limit != 1024 or instance != f"{row['pair_id']}:{row['target_index']}"

@@ -567,9 +567,24 @@ def _exact_final_value(response: str) -> str:
     return tail
 
 
-def _verify_exact_number(response: str, gold: str, *, integer: bool) -> float:
+def _single_number_field(response: str) -> str:
+    """Accept one complete numeric field, with an optional label and math markup."""
+    value = re.sub(
+        r"^(?:the\s+)?(?:final\s+)?(?:answer|value|result)\s*(?:is\b|=|:)\s*",
+        "", response.strip().removesuffix(".").strip(), flags=re.IGNORECASE,
+    )
+    for start, end in (("$$", "$$"), ("$", "$"), (r"\(", r"\)"), (r"\[", r"\]")):
+        if value.startswith(start) and value.endswith(end):
+            value = value[len(start):-len(end)].strip()
+            break
+    box = re.fullmatch(r"\\(?:boxed|fbox)\s*\{(.*)\}", value, re.DOTALL)
+    return box[1].strip() if box else value
+
+
+def _verify_exact_number(response: str, gold: str, *, integer: bool, single: bool = False) -> float:
     """Score integer literals or reduced p/q answers without float or symbolic fallback."""
-    value = _exact_final_value(response).replace("−", "-")
+    field = _single_number_field(response) if single else _exact_final_value(response)
+    value = field.replace("−", "-")
     if not value or len(value) > 256:
         return 0.0
     if integer:
@@ -1755,7 +1770,10 @@ def score_verifiable_task(
 
     if kind in ("math", "numeric"):
         if vp.get("exact_integer") or vp.get("exact_fraction"):
-            return _verify_exact_number(response_text, str(gold), integer=bool(vp.get("exact_integer")))
+            return _verify_exact_number(
+                response_text, str(gold), integer=bool(vp.get("exact_integer")),
+                single=vp.get("strict_single_answer") is True,
+            )
         return verify_math_answer(response_text, str(gold or ""))
     if kind in ("mcq", "short_qa", "chartqa", "vqa"):
         return verify_short_qa_or_mcq(response_text, str(gold or ""))

@@ -58,7 +58,7 @@ def _pack_pt_docs_to_gpu(
 def _check_replay_filter(state: dict[str, Any], replay_filter: GeneralReplayFilter | None) -> None:
     # A legacy cursor can opt in at its original physical position.
     if "general_replay_filter_sha256" in state and (
-        replay_filter is None or state["general_replay_filter_sha256"] != replay_filter.content_sha256
+        replay_filter is None or not replay_filter.accepts_checkpoint(state["general_replay_filter_sha256"])
     ):
         raise ValueError("general replay filter changed or was disabled across resume")
 

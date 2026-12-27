@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import hashlib
 from itertools import accumulate
 import json
 from pathlib import Path
@@ -17,11 +18,37 @@ import torch
 from src.core.blocks import build_packed_metadata
 from src.core.ce_loss import build_sweep2_schedule
 from src.omni_data import _extract_episode_targets
+from src.rl_v3.tasks import MODEL_CHECK_KINDS, PAIRED_REPLAY_KINDS
 from src.sft_loss_mask import THINK_END_TOKEN_ID, THINK_START_TOKEN_ID
 
 
 REPLAY_LIMIT = 4096
 REPLAY_SCHEMA = "atsa-targeted-replay-v1"
+GIT_CONTRACT_KINDS = ("git_contract", "git_contract_retry")
+_CHECKSUM_KINDS = (*MODEL_CHECK_KINDS, *GIT_CONTRACT_KINDS)
+_CHECKSUM_PREFIXES = tuple(f"{kind}:" for kind in _CHECKSUM_KINDS)
+# Qwen3.5-0.8B-Base tokenizer.json. Replay reads the donor token stream directly.
+_FIRST_SPECIAL_ID = 248044
+_IM_START, _IM_END, _NEWLINE = 248045, 248046, 198
+_CHATML_HEADERS = {
+    "system": (_IM_START, 8678, _NEWLINE),
+    "user": (_IM_START, 846, _NEWLINE),
+    "assistant": (_IM_START, 74455, _NEWLINE),
+    "tool": (_IM_START, 13766, _NEWLINE),
+}
+_TOOL_OPEN, _TOOL_CLOSE = 248058, 248059
+MODEL_CHECK_LAYOUTS = {
+    "model_check": (4, (0,), "wrong_model"),
+    "model_confirm": (4, (), None),
+}
+# Direct repairs use one or two read/edit pairs. Retries fail at the public
+# test or at the following boundary check, after an incomplete first edit.
+_GIT_MASKS = {
+    ("git_contract", 6): ((0,), "initial_public_test"),
+    ("git_contract", 8): ((0,), "initial_public_test"),
+    ("git_contract_retry", 9): ((0, 2, 3), "partial_public_test"),
+    ("git_contract_retry", 10): ((0, 2, 4), "partial_boundary_check"),
+}
 PROGRAMMATIC_TEMPLATE = "verified_programmatic_template"
 LOCAL_DEMO_TEACHER = "gpt-6.3-astra"
 LOCAL_DEMO_DATE = "2026-12-25"
@@ -45,6 +72,139 @@ _TRANSFER_TOPICS = ("quantitative", "graph", "science")
 _TOPIC_BY_SOURCE = {f"derived_{topic}": topic for topic in _TRANSFER_TOPICS}
 _TRANSFER_POOLS = {f"{stage}_{topic}" for topic in _TRANSFER_TOPICS for stage in ("sft", "cpt")}
 _ALL_WRONG_GROUPS = 10
+
+
+def _canonical_bytes(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def replay_content_sha256(manifest: dict, tokens: bytes | np.ndarray) -> str:
+    """Checksum the original manifest and token bytes independently of the local evaluation path."""
+    if not isinstance(tokens, bytes) and not (
+        isinstance(tokens, np.ndarray) and tokens.dtype == np.uint32 and tokens.flags.c_contiguous
+    ):
+        raise ValueError("expected replay token bytes or a contiguous uint32 array")
+    content = {k: v for k, v in manifest.items() if k not in ("content_sha256", "eval_jsonl")}
+    digest = hashlib.sha256(_canonical_bytes(content))
+    digest.update(tokens)
+    return digest.hexdigest()
+
+
+def _valid_ranges(ranges: Any, size: int) -> bool:
+    if not isinstance(ranges, list) or not ranges:
+        return False
+    previous_end = 1  # The first token has no predictor in this episode.
+    for span in ranges:
+        if not isinstance(span, list) or len(span) != 2:
+            return False
+        lo, hi = span
+        if type(lo) is not int or type(hi) is not int or not previous_end <= lo < hi <= size:
+            return False
+        previous_end = hi
+    return True
+
+
+def _tool_assistant_spans(
+    ids, headers, end: int, newline: tuple[int, ...], *, check_donor_tokens: bool = False,
+) -> list[tuple[int, int]]:
+    """Consume the complete ChatML trajectory before trusting any action boundaries."""
+    # Two prompt messages, one observation per call and one final answer.
+    turns = (ids.count(end) - 1) // 2
+    roles = ("system", "user") + ("assistant", "tool") * (turns - 1) + ("assistant",)
+    spans = []
+    cursor = 0
+    for role in roles:
+        header = headers[role]
+        start = cursor + len(header)
+        if tuple(ids[cursor:start]) != header:
+            raise ValueError(f"expected ChatML {role} header at token {cursor}")
+        close = ids.index(end, start)
+        cursor = close + 1 + len(newline)
+        body = ids[start:close]
+        if not body or header[0] in body or tuple(ids[close + 1:cursor]) != newline:
+            raise ValueError(f"invalid ChatML {role} turn at token {start}")
+        if check_donor_tokens:
+            if role == "assistant" and cursor < len(ids):
+                if len(body) < 5 or body[:2] != [_TOOL_OPEN, _NEWLINE] or body[-2:] != [_NEWLINE, _TOOL_CLOSE]:
+                    raise ValueError(f"invalid tool call boundaries at token {start}")
+                body = body[2:-2]
+            # System instructions quote tool tags when describing the call format.
+            allowed = (_TOOL_OPEN, _TOOL_CLOSE) if role == "system" else ()
+            if any(token >= _FIRST_SPECIAL_ID and token not in allowed for token in body):
+                raise ValueError(f"invalid token in ChatML {role} turn at token {start}")
+        if role == "assistant":
+            spans.append((start, close + 1))
+    if cursor != len(ids):
+        raise ValueError("unexpected tokens after final assistant turn")
+    return spans
+
+
+def _check_tool_mask(row: dict, spans: list[tuple[int, int]], failed: tuple[int, ...], origin: str | None) -> None:
+    """The budget includes every close. Failure lengths count just the action body."""
+    if row["recovery_kind"] == "model_confirm" and any(key in row for key in (
+        "failure_ranges", "failure_tokens", "failure_origin", "model_error", "error_type",
+    )):
+        raise ValueError("unexpected failure labels on a confirmed draft")
+    limit = row.get("turn_limit")
+    if (row.get("direct_answer") is not False or type(limit) is not int or not 0 < limit <= REPLAY_LIMIT
+            or any(hi - lo > limit for lo, hi in spans)):
+        raise ValueError("incomplete or overlong tool recovery trajectory")
+    failures = [(lo, hi - 1) for i, (lo, hi) in enumerate(spans) if i in failed]
+    targets = [span for i, span in enumerate(spans) if i not in failed]
+    # Manifest JSON treats writer tuples and saved lists alike, but distinguishes 1, 1.0 and true.
+    mask = (row.get("failure_ranges", ()), row.get("failure_tokens", ()), row.get("supervised_ranges"))
+    expected = (failures, [hi - lo for lo, hi in failures], targets)
+    if row.get("failure_origin") != origin or _canonical_bytes(mask) != _canonical_bytes(expected):
+        raise ValueError(f"invalid action mask for {row['instance']}")
+
+
+def _requires_tool_checks(row: dict) -> bool:
+    """Keep incomplete tool identities from falling back to legacy span validation."""
+    kind, sample = row.get("recovery_kind"), row.get("sample_id")
+    if kind in _CHECKSUM_KINDS or isinstance(sample, str) and sample.startswith(_CHECKSUM_PREFIXES):
+        return True
+    # A model pair retains its dataset in both IDs even if its kind and sample ID change.
+    for key in ("source", "instance", "pair_id"):
+        value = row.get(key)
+        if isinstance(value, str) and value.startswith("atsa/model-check-"):
+            return True
+    if "model_error" in row:
+        return True
+    if "pair_id" in row or "target_index" in row:
+        # R11 is the only older paired format. Its budgeted demonstrations start with a Python exception.
+        return kind != "program_repair" or ("turn_limit" in row and row.get("failure_origin") != "python_exception")
+    # Earlier upstream patches have no turn budget or failures. Local Git recovery
+    # examples carry the original teacher source instead of upstream provenance.
+    source = row.get("source")
+    upstream = (row.get("source_kind") == "upstream_git_fix" or "source_commit" in row
+                or isinstance(source, str) and source.startswith("github.com/")
+                and row.get("original_source") != LOCAL_REPAIR_SOURCE)
+    return upstream and any(key in row for key in ("turn_limit", "failure_ranges", "failure_tokens", "failure_origin"))
+
+
+def _check_tool_record(pool: str, row: dict, ids: list[int]) -> None:
+    kind, instance, template = row.get("recovery_kind"), row.get("instance"), row.get("template_id")
+    if (kind not in _CHECKSUM_KINDS or not isinstance(instance, str) or not instance
+            or not isinstance(template, str) or not template or row.get("sample_id") != f"{kind}:{instance}"
+            or "error_type" in row):
+        raise ValueError(f"invalid replay tool identity in {pool}")
+    spans = _tool_assistant_spans(ids, _CHATML_HEADERS, _IM_END, (_NEWLINE,), check_donor_tokens=True)
+    # task-v2 uses the starter files at write time to select the Git cap.
+    limit = row.get("turn_limit")
+    if kind in MODEL_CHECK_KINDS:
+        turns, failed, origin = MODEL_CHECK_LAYOUTS[kind]
+        error = row.get("model_error")
+        if (len(spans) != turns or limit != 1024 or instance != f"{row['pair_id']}:{row['target_index']}"
+                or (kind == "model_check" and (not isinstance(error, str) or not error))):
+            raise ValueError(f"invalid model check trajectory in {pool}")
+    else:
+        expected_pool = "sft_edit" if kind == "git_contract" else "sft_retry"
+        layout = _GIT_MASKS.get((kind, len(spans)))
+        if (pool != expected_pool or layout is None or limit not in (1024, 2048)
+                or any(k in row for k in ("pair_id", "target_index", "model_error"))):
+            raise ValueError(f"invalid Git contract trajectory in {pool}")
+        failed, origin = layout
+    _check_tool_mask(row, spans, failed, origin)
 
 
 def _transfer_template(pool: str, row: dict) -> bool:
@@ -154,7 +314,7 @@ def _normalize_template_provenance(pools: dict) -> None:
 
 
 def _starts_pair(row: dict) -> bool:
-    return row.get("recovery_kind") == "program_repair" and row["target_index"] == 0
+    return row.get("recovery_kind") in PAIRED_REPLAY_KINDS and row["target_index"] == 0
 
 
 def _check_program_pairs(pool: str, rows: list[dict]) -> None:
@@ -163,21 +323,23 @@ def _check_program_pairs(pool: str, rows: list[dict]) -> None:
     index = 0
     while index < len(rows):
         first = rows[index]
-        if first.get("recovery_kind") != "program_repair":
+        kind = first.get("recovery_kind")
+        if kind not in PAIRED_REPLAY_KINDS:
             index += 1
             continue
         pair = first.get("pair_id")
+        template = first.get("template_id")
         second = rows[index + 1] if index + 1 < len(rows) else {}
         first_target = first.get("target_index")
         second_target = second.get("target_index")
         if (
             pool not in ("sft_quantitative", "sft_science") or not isinstance(pair, str) or not pair or pair in pairs
-            or second.get("recovery_kind") != "program_repair" or second.get("pair_id") != pair
-            or second.get("template_id") != first.get("template_id")
+            or second.get("recovery_kind") != kind or second.get("pair_id") != pair
+            or not isinstance(template, str) or not template or second.get("template_id") != template
             or type(first_target) is not int or first_target != 0
             or type(second_target) is not int or second_target != 1
         ):
-            raise ValueError(f"invalid program repair target pair in {pool}")
+            raise ValueError(f"invalid {kind} target pair in {pool}")
         pairs.add(pair)
         index += 2
 
@@ -207,7 +369,8 @@ class TargetedReplay:
     def __init__(self, directory: Path, eos_id: int) -> None:
         self.directory = directory.resolve()
         manifest = json.loads((self.directory / "manifest.json").read_bytes())
-        if manifest.get("schema") != REPLAY_SCHEMA or manifest.get("eos_id") != eos_id:
+        if (not isinstance(manifest, dict) or manifest.get("schema") != REPLAY_SCHEMA
+                or type(manifest.get("eos_id")) is not int or manifest["eos_id"] != eos_id):
             raise ValueError("incompatible targeted replay schema or EOS token")
         self.inventory = {}
         for name in ("manifest.json", "tokens.bin"):
@@ -216,23 +379,32 @@ class TargetedReplay:
         self.tokens = np.memmap(self.directory / "tokens.bin", mode="r", dtype=np.uint32)
         if np.any(self.tokens == THINK_START_TOKEN_ID) or np.any(self.tokens == THINK_END_TOKEN_ID):
             raise ValueError("reasoning marker in targeted replay")
-        self.pools = manifest["pools"]
-        if self.pools.keys() not in (_BASE_POOLS, _BASE_POOLS | _TRANSFER_POOLS):
+        self.pools = manifest.get("pools")
+        if not isinstance(self.pools, dict) or self.pools.keys() not in (_BASE_POOLS, _BASE_POOLS | _TRANSFER_POOLS):
             raise ValueError("targeted replay requires complete SFT/CPT pool pairs")
+        for name, rows in self.pools.items():
+            if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+                raise ValueError(f"invalid targeted replay pool {name}")
+        # Check the on-disk attribution before normalizing legacy teacher labels in memory.
+        if "content_sha256" in manifest or any(
+            _requires_tool_checks(row) for rows in self.pools.values() for row in rows
+        ):
+            if manifest.get("content_sha256") != replay_content_sha256(manifest, self.tokens):
+                raise ValueError("missing or incorrect targeted replay content_sha256")
         _normalize_template_provenance(self.pools)
         self.has_transfer = _TRANSFER_POOLS.issubset(self.pools)
         self.all_wrong = dict.fromkeys(_TRANSFER_TOPICS, 0) if self.has_transfer else {}
         for pool, records in self.pools.items():
-            if not records:
-                raise ValueError(f"missing targeted replay pool {pool}")
             _check_program_pairs(pool, records)
             for record in records:
-                start, size = record["offset"], record["tokens"]
-                if not 2 <= size <= REPLAY_LIMIT or not 0 <= start <= len(self.tokens) - size:
+                start, size = record.get("offset"), record.get("tokens")
+                if (type(start) is not int or type(size) is not int
+                        or not 2 <= size <= REPLAY_LIMIT or not 0 <= start <= len(self.tokens) - size):
                     raise ValueError(f"invalid replay record bounds in {pool}")
-                if pool.startswith("sft_"):
-                    ranges = record["supervised_ranges"]
-                    if not ranges or not all(0 < lo < hi <= size for lo, hi in ranges):
+                if _requires_tool_checks(record):
+                    _check_tool_record(pool, record, self.tokens[start:start + size].tolist())
+                elif pool.startswith("sft_"):
+                    if not _valid_ranges(record.get("supervised_ranges"), size):
                         raise ValueError(f"invalid replay target span in {pool}")
                 else:
                     doc = self.tokens[start : start + size]
@@ -293,7 +465,8 @@ class TargetedReplay:
         appended = []
         for name, rows in self.pools.items():
             old = previous.pools.get(name, [])
-            if rows[:len(old)] != old:
+            # Ordinary Python equality conflates integer metadata with floats and booleans.
+            if _canonical_bytes(rows[:len(old)]) != _canonical_bytes(old):
                 raise ValueError("replay extension changed original records")
             appended.extend((row["offset"], row["tokens"]) for row in rows[len(old):])
         # A new record cannot reuse an earlier span, skip tokens or overlap a peer.
@@ -356,7 +529,7 @@ class TargetedReplay:
                 raise ValueError(f"targeted replay successors must form one cycle in {name}")
             for index, row in enumerate(self.pools[name]):
                 if _starts_pair(row) and links[index] != index + 1:
-                    raise ValueError(f"targeted replay successors split a program repair pair in {name}")
+                    raise ValueError(f"targeted replay successors split a target pair in {name}")
         self.successors = {name: links.copy() for name, links in successors.items()}
         self.all_wrong = streaks.copy()
         self.cursors = cursors.copy()

@@ -59,6 +59,8 @@ DEFAULT_TRACK_WEIGHTS: dict[str, float] = {
 
 SUCCESS_BAND_EDGES = (0.05, 0.20, 0.60, 0.90)
 SUCCESS_BAND_WEIGHTS = (0.10, 0.25, 0.45, 0.15, 0.05)
+MODEL_CHECK_KINDS = ("model_check", "model_confirm")
+PAIRED_REPLAY_KINDS = ("program_repair", *MODEL_CHECK_KINDS)
 
 
 def success_band(pass_rate: float) -> int:
@@ -269,7 +271,7 @@ class ReplayPractice:
 
     _GIT_DRAW_INTERVAL = 24
     _CALCULATION_KINDS = (
-        "exact_tool", "checked_calculation", "correct_calculation", "python_short", "python_retry", "program_repair",
+        "exact_tool", "checked_calculation", "correct_calculation", "python_short", "python_retry", *PAIRED_REPLAY_KINDS,
     )
     _MODULE_TEMPLATES = frozenset({
         "swe_workspace.shipping", "swe_workspace.quota", "swe_workspace.orders", "swe_workspace.ranking",
@@ -280,7 +282,8 @@ class ReplayPractice:
     _TRIGGERS = (
         ("sft_quantitative", _CALCULATION_KINDS, "derived_quantitative"),
         ("sft_science", _CALCULATION_KINDS, "derived_science"),
-        ("sft_edit", ("git_first_fix",), "upstream_git_fix"),
+        ("sft_edit", ("git_first_fix", "git_contract"), "upstream_git_fix"),
+        ("sft_retry", ("git_contract_retry",), "upstream_git_fix"),
         ("sft_edit", ("module_transfer_clean",), "generated_multifile"),
         ("sft_retry", ("module_edit_retry", "module_partial_retry", "module_transfer_retry"), "generated_multifile"),
     )
@@ -393,16 +396,21 @@ class ReplayPractice:
 
     def record_sft(self, records: list[dict[str, Any]]) -> None:
         batch: dict[str, set[str]] = {}
-        repairs: dict[str, set[str]] = {}
+        paired: dict[str, set[str]] = {}
         for row in records:
             demo = self.demos.get(row.get("sample_id"))
             if demo is not None and row == demo[1]:
+                # Replay preserves adjacency across batches and resume. Only the
+                # second model check target completes the demonstrated pair.
+                kind = row["recovery_kind"]
+                if kind in MODEL_CHECK_KINDS and row["target_index"] != 1:
+                    continue
                 batch.setdefault(demo[0], set()).add(row["template_id"])
-                if row["recovery_kind"] == "program_repair":
-                    repairs.setdefault(demo[0], set()).add(row["template_id"])
+                if kind in PAIRED_REPLAY_KINDS:
+                    paired.setdefault(demo[0], set()).add(row["template_id"])
         for source, templates in batch.items():
             # Prefer the paired targets within this batch, keeping older requests in place.
-            self.pending.setdefault(source, sorted(repairs.get(source, templates)))
+            self.pending.setdefault(source, sorted(paired.get(source, templates)))
 
     def take(
         self, by_track: dict[str, list[str]], buckets: dict[str, dict[str, _ShuffleBucket]],

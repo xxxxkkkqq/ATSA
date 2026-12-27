@@ -256,6 +256,34 @@ def summarize(records):
     return summary
 
 
+def atsa_settings(model_file, k):
+    """Read the stored key convention, including the unwrapped language parent."""
+    from safetensors import safe_open
+    from src.rl_v3.rollout import parse_k_schedule
+    from tools import eval_atsa_skill_exam as exam
+
+    schedule, = parse_k_schedule(k)
+    with safe_open(model_file, framework="pt") as source:
+        prefix = "engine." if "engine.core.embed_tokens.weight" in source.keys() else ""
+        if f"{prefix}core.embed_tokens.weight" not in source.keys():
+            raise ValueError("Missing language backbone")
+        if schedule.num_loops > 1 and f"{prefix}core.controller.loop_step_embed" not in source.keys():
+            raise ValueError("Use --k 1 for a checkpoint without trained loop slots")
+    settings = dict(k=k, num_loops=schedule.num_loops, early_stop_eps=schedule.early_stop_eps,
+                    precision_loader_sha256=_sha256(Path(exam.__file__)))
+    return settings, prefix
+
+
+def atsa_preflight_weights(model_file, prefix):
+    from safetensors import safe_open
+
+    with safe_open(model_file, framework="pt") as source:
+        return {
+            i: source.get_tensor(f"{prefix}core.procedure.{i}.mlp.down_proj.weight").clone()
+            for i in cycles.REFERENCE
+        }
+
+
 @torch.no_grad()
 def run(args):
     tok = _math_tokenizer()
@@ -270,6 +298,8 @@ def run(args):
             raise ValueError("The model and probe token IDs do not match")
     else:
         model_file = args.model / "model.safetensors"
+        settings, prefix = atsa_settings(model_file, args.k or "adaptive")
+        protocol.update(settings)
     report = dict(
         protocol=protocol,
         protocol_sha256=_digest(protocol),
@@ -283,14 +313,20 @@ def run(args):
     )
     edits = cycles.read_edits(args.diff, args.reference_dir)
     if args.preflight:
-        weights = cycles.cpu_weights(model_file, args.kind)
+        weights = (atsa_preflight_weights(model_file, prefix) if args.kind == "atsa"
+                   else cycles.cpu_weights(model_file, args.kind))
     else:
         torch.manual_seed(20261228)
         model = cycles.load_model(args.model, args.kind)
         weights = cycles.get_weights(model, args.kind)
         report.update(torch_version=torch.__version__, gpu=torch.cuda.get_device_name())
         if args.kind == "atsa":
-            report.update(k=model.sweep2_num_loops, eps=model.sweep2_early_stop_eps)
+            from tools.eval_atsa_skill_exam import restore_router_precision
+
+            model.sweep2_num_loops = protocol["num_loops"]
+            model.sweep2_early_stop_eps = protocol["early_stop_eps"]
+            report.update(k=model.sweep2_num_loops, eps=model.sweep2_early_stop_eps,
+                          restored_fp32_biases=restore_router_precision(model, args.model))
     report["weights"] = cycles.inspect_weights(weights, edits)
     for variant in args.variants:
         with cycles.temporary_columns(weights, edits, variant) as norms:
@@ -321,6 +357,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--kind", choices=("hf", "atsa"), required=True)
+    parser.add_argument("--k", choices=("1", "2", "4", "adaptive"), help="ATSA: use 1 before variable K")
     parser.add_argument("--reference-dir", type=Path, required=True)
     parser.add_argument("--diff", type=Path, required=True)
     arms = [a for a in cycles.ARMS if a not in cycles.ATSA_ONLY]
@@ -328,6 +365,8 @@ def main():
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.kind == "hf" and args.k:
+        parser.error("--k is only valid for ATSA")
     if args.variants[0] != "native" or len(set(args.variants)) != len(args.variants):
         parser.error("Require native followed by distinct intervention arms")
     if args.kind != "hf" and "published" in args.variants:

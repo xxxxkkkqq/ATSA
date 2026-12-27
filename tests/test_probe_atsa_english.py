@@ -71,3 +71,38 @@ def test_exact_denominators_and_malformed_answers():
     assert summary["explain"]["full"]["scored"] == 0
     assert summary["overall"]["full"]["scored"] == summary["overall"]["first"]["correct"] == 2
     assert summary["overall"]["boundaries"] == 0 and summary["overall"]["cuts"] == 0
+
+
+@pytest.mark.parametrize("prefix", ["", "engine."])
+def test_early_language_checkpoints_use_one_loop_and_exact_tensor_names(tmp_path, prefix):
+    import torch
+    from safetensors.torch import save_file
+
+    file = tmp_path / "model.safetensors"
+    values = {f"{prefix}core.embed_tokens.weight": torch.zeros(2, 2)}
+    for layer in [15, 19]:
+        values[f"{prefix}core.procedure.{layer}.mlp.down_proj.weight"] = torch.full((3, 4), float(layer))
+    save_file(values, file)
+    settings, found = probe.atsa_settings(file, "1")
+    assert found == prefix and settings["num_loops"] == 1 and settings["early_stop_eps"] == 0
+    assert len(settings["precision_loader_sha256"]) == 64
+    weights = probe.atsa_preflight_weights(file, found)
+    assert set(weights) == {15, 19}
+    for layer, matrix in weights.items():
+        assert torch.all(matrix == layer)
+    with pytest.raises(ValueError, match="--k 1"):
+        probe.atsa_settings(file, "adaptive")
+    values[f"{prefix}core.controller.loop_step_embed"] = torch.zeros(8, 4)
+    save_file(values, file)
+    settings, _ = probe.atsa_settings(file, "adaptive")
+    assert settings["num_loops"] == 4 and settings["early_stop_eps"] == 0.025
+
+
+def test_reject_bridge_only_checkpoint(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+
+    file = tmp_path / "model.safetensors"
+    save_file({"vision.merger.weight": torch.zeros(1)}, file)
+    with pytest.raises(ValueError, match="language backbone"):
+        probe.atsa_settings(file, "1")

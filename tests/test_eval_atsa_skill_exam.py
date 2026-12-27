@@ -17,6 +17,9 @@ class Tokenizer:
     def __len__(self):
         return 248077
 
+    def get_vocab(self):
+        return {"<|im_end|>": 248046, "<|endoftext|>": 248044}
+
     def encode(self, text, *, add_special_tokens):
         assert not add_special_tokens
         return [248046] if text == "<|im_end|>" else list(map(ord, text))
@@ -76,6 +79,9 @@ def test_terminal_status_precedes_numeric_credit():
 def test_direct_entrypoint_with_mock_graph_and_real_pair_inventory(tmp_path, monkeypatch):
     tok = Tokenizer()
     (tmp_path / "tokenizer.json").write_text("{}")
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "model": {"tensors": {"engine.core.controller.loop_step_embed": {"shape": [8, 1024]}}},
+    }))
     monkeypatch.setattr(runner.runtime, "DONOR_DIR", tmp_path)
     monkeypatch.setattr(runner.runtime, "configure_torch", lambda t: None)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda dev: 0)
@@ -130,3 +136,111 @@ def test_direct_entrypoint_with_mock_graph_and_real_pair_inventory(tmp_path, mon
     with pytest.raises(SystemExit):
         runner.main()
     assert len(seen) == 100
+
+
+def test_pre_cpt_moe_recovers_only_the_fp32_substep_biases(tmp_path):
+    from safetensors.torch import save_file
+
+    original = torch.tensor([[0.10001, 0.20002]], dtype=torch.float32)
+    rounded = original.bfloat16()
+    assert not torch.equal(original, rounded.float())
+    blocks = [SimpleNamespace(substep_bias=torch.nn.Parameter(rounded)) for _ in range(2)]
+    engine = SimpleNamespace(sweep2_moe=SimpleNamespace(blocks=blocks))
+    name = "engine.sweep2_moe.blocks.0.substep_bias"
+    save_file({name: original, "sweep2_moe.blocks.1.substep_bias": rounded}, tmp_path / "model.safetensors")
+    assert runner.restore_router_precision(engine, tmp_path) == [name]
+    assert torch.equal(blocks[0].substep_bias, original)
+    assert blocks[0].substep_bias.dtype == torch.float32
+    assert blocks[1].substep_bias.dtype == torch.bfloat16
+    assert torch.equal(blocks[1].substep_bias, rounded)
+
+
+@pytest.mark.parametrize("style", ["chat", "plain"])
+def test_cross_backend_prompts_and_stops_match(tmp_path, monkeypatch, style):
+    tok, peer = Tokenizer(), Tokenizer()
+    monkeypatch.setattr(runner.runtime, "DONOR_DIR", tmp_path)
+    (tmp_path / "tokenizer.json").write_text("{}")
+    spec = dict(per_module=10, k="adaptive", batch_size=32, max_new_tokens=64, style=style)
+    tasks, ids, protocol = runner.prepare(tok, **spec)
+    hf_tasks, hf_ids, hf_protocol = runner.prepare(tok, **spec, peer=peer)
+    assert hf_tasks == tasks and ids == hf_ids
+    for field in ("eos_ids", "blocked_ids", "subset_sha256", "prompt_sha256", "format", "max_new_tokens"):
+        assert protocol[field] == hf_protocol[field]
+    assert protocol["kind"] == "atsa" and hf_protocol["kind"] == "hf"
+    assert "k" not in hf_protocol and "num_loops" not in hf_protocol
+    if style == "plain":
+        assert tok.decode(ids[0], skip_special_tokens=False) == (
+            f"Question: {tasks[0]['prompt']}\n\n{runner.INSTRUCTION}\nAnswer:"
+        )
+    monkeypatch.setattr(peer, "encode", lambda *a, **kw: [42])
+    with pytest.raises(ValueError, match="HF prompt IDs differ"):
+        runner.prepare(tok, **spec, peer=peer)
+    monkeypatch.setattr(peer, "get_vocab", lambda: {})
+    with pytest.raises(ValueError, match="vocabularies differ"):
+        runner.prepare(tok, **spec, peer=peer)
+
+
+def test_hf_nothink_requires_an_empty_closed_template_prefix(tmp_path, monkeypatch):
+    tok, peer = Tokenizer(), Tokenizer()
+    monkeypatch.setattr(runner.runtime, "DONOR_DIR", tmp_path)
+    (tmp_path / "tokenizer.json").write_text("{}")
+    spec = dict(per_module=10, k="adaptive", batch_size=32, max_new_tokens=64, style="hf-nothink")
+    peer.chat_template = "stub"
+
+    def template(messages, *, add_generation_prompt, tokenize, enable_thinking):
+        assert add_generation_prompt and not tokenize and not enable_thinking
+        return runner.serialize_prompt(messages[0]["content"]) + "<think>\n\n</think>\n\n"
+
+    peer.apply_chat_template = template
+    _, ids, protocol = runner.prepare(tok, **spec, peer=peer)
+    assert protocol["chat_template_sha256"] == runner.sha256(b"stub").hexdigest()
+    assert tok.decode(ids[0], skip_special_tokens=False).endswith("<think>\n\n</think>\n\n")
+    peer.apply_chat_template = lambda *a, **kw: "<think>\n"
+    with pytest.raises(ValueError, match="Unexpected Qwen"):
+        runner.prepare(tok, **spec, peer=peer)
+
+
+def test_hf_left_padding_and_per_row_stop_boundaries():
+    protocol = dict(max_new_tokens=3, eos_ids=[248044, 248046], blocked_ids=[248068, 248069],
+                    pad_token_id=248044)
+    tail = [[52, 248046, 248044], [248068, 248044, 248044], [57, 58, 59]]
+
+    class Model(torch.nn.Module):
+        def generate(self, *, input_ids, attention_mask, generation_config):
+            assert input_ids.tolist() == [[248044, 1], [2, 3], [4, 5]]
+            assert attention_mask.tolist() == [[0, 1], [1, 1], [1, 1]]
+            assert generation_config.eos_token_id == [248044, 248046, 248068, 248069]
+            assert generation_config.max_new_tokens == 3 and not generation_config.do_sample
+            assert generation_config.num_beams == generation_config.num_return_sequences == 1
+            return torch.cat([input_ids, torch.tensor(tail)], dim=1)
+
+    model = Model()
+    model.weight = torch.nn.Parameter(torch.zeros(1))
+    inputs = [[1], [2, 3], [4, 5]]
+    assert runner._hf_generate(model, inputs, protocol) == [[52, 248046], [248068], [57, 58, 59]]
+    tail[0][-1] = 42
+    with pytest.raises(ValueError, match="Only HF padding"):
+        runner._hf_generate(model, inputs, protocol)
+
+
+def test_at_most_one_vocab_lookup_per_run(tmp_path, monkeypatch):
+    class Counted(Tokenizer):
+        calls = 0
+
+        def __len__(self):
+            self.calls += 1
+            return super().__len__()
+
+        def decode(self, ids, *, skip_special_tokens):
+            return "".join(map(chr, ids))
+
+    tok = Counted()
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda dev: 0)
+    tasks = runner.select_tasks(runner.exam.make_exam(), 10)
+    protocol = dict(batch_size=32, max_new_tokens=64, eos_ids=[248046], blocked_ids=[248068, 248069])
+
+    def generate(inputs):
+        return [[49, 50, 51, 248046] for _ in inputs]
+
+    report = runner._collect(tmp_path, {}, tok, tasks, [[1]] * 100, protocol, generate, {}, 0, "cpu")
+    assert tok.calls == 1 and report["summary"]["overall"]["valid"] == 100
